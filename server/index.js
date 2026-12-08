@@ -1,0 +1,353 @@
+import express from "express";
+import multer from "multer";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { probe } from "./ffmpeg.js";
+import { generateScript, researchPlot, normaliseScript, buildChatPrompt, importChatReply, jsonSchema } from "./script.js";
+import { listOllamaModels, runOllama } from "./ollama.js";
+import { fetchWikipediaPlot } from "./wiki.js";
+import { transcribeMovie, whisperStatus } from "./transcribe.js";
+import { renderRecap } from "./render.js";
+import { VOICES, synthesize } from "./tts.js";
+import { rewriteScene, polishScript } from "./scene.js";
+import { aiStatus, startLogin } from "./auth.js";
+import { ENGINES, availableEngines, runCli } from "./cli.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(here, "..");
+const WORKSPACE = process.env.WORKSPACE_DIR || path.join(ROOT, "workspace");
+const UPLOADS = path.join(WORKSPACE, "uploads");
+const OUTPUTS = path.join(WORKSPACE, "outputs");
+fs.mkdirSync(UPLOADS, { recursive: true });
+fs.mkdirSync(OUTPUTS, { recursive: true });
+
+const app = express();
+app.use(express.json({ limit: "20mb" }));
+
+// ---------- jobs (in memory) ----------
+const jobs = new Map();
+function startJob(kind, fn) {
+  const id = crypto.randomUUID();
+  const job = { id, kind, status: "running", step: "Starting", progress: 0, log: [], result: null, error: null };
+  jobs.set(id, job);
+  const update = ({ step, progress, log }) => {
+    if (step) job.step = step;
+    if (progress != null) job.progress = progress;
+    if (log) job.log.push(log);
+    if (step) job.log.push(step);
+    if (job.log.length > 200) job.log.splice(0, job.log.length - 200);
+  };
+  fn(update)
+    .then((result) => Object.assign(job, { status: "done", progress: 1, step: "Done", result }))
+    .catch((err) => {
+      console.error(err);
+      Object.assign(job, { status: "error", error: err.message || String(err) });
+    });
+  return id;
+}
+
+app.get("/api/jobs/:id", (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: "No such job" });
+  res.json(job);
+});
+
+app.get("/api/voices", (_req, res) => res.json(VOICES));
+// Short voice preview so the speed can be tuned without a full render.
+app.post("/api/voice/sample", async (req, res) => {
+  try {
+    const { text, voice, speed = 0 } = req.body;
+    const clean = String(text || "").trim().slice(0, 400);
+    if (!clean) return res.status(400).json({ error: "No text to speak." });
+    const dir = path.join(WORKSPACE, "samples", crypto.randomUUID());
+    const [file] = await synthesize(clean, dir, { voice, ratePercent: Number(speed) || 0 });
+    res.type("audio/mpeg").sendFile(file, () => fs.rm(dir, { recursive: true, force: true }, () => {}));
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+app.get("/api/ai/status", async (_req, res) => res.json(await aiStatus()));
+app.post("/api/ai/login", (req, res) => {
+  try {
+    startLogin(req.body.engine);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+app.get("/api/engines", (_req, res) => res.json(availableEngines()));
+app.get("/api/ollama/models", async (_req, res) => res.json(await listOllamaModels()));
+app.get("/api/whisper", (_req, res) => res.json(whisperStatus()));
+
+// No SRT? Make one from the movie's audio with Whisper.
+app.post("/api/transcribe", (req, res) => {
+  const { moviePath, language } = req.body;
+  if (!moviePath || !fs.existsSync(moviePath)) return res.status(400).json({ error: "Load the movie first." });
+  const id = startJob("transcribe", async (update) => {
+    const r = await transcribeMovie(moviePath, { language, update });
+    const name = `${path.basename(moviePath).replace(/\.[^.]+$/, "")}.${r.language}.srt`;
+    fs.mkdirSync(path.join(OUTPUTS, "subtitles"), { recursive: true });
+    fs.writeFileSync(path.join(OUTPUTS, "subtitles", name), r.srtText);
+    update({ log: `Made ${r.cues} subtitle lines.` });
+    return { ...r, name, url: `/files/subtitles/${encodeURIComponent(name)}` };
+  });
+  res.json({ jobId: id });
+});
+
+// ---------- movie input ----------
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: UPLOADS,
+    filename: (_req, file, cb) => cb(null, `${Date.now()}_${file.originalname.replace(/[^\w.\-]+/g, "_")}`),
+  }),
+});
+
+// Already uploaded the same movie (same name and size)? Reuse it instead of copying again.
+app.post("/api/movie/find", async (req, res) => {
+  const safe = String(req.body.name || "").replace(/[^\w.\-]+/g, "_");
+  const size = Number(req.body.size);
+  const hit = fs.readdirSync(UPLOADS).find((f) => f.replace(/^\d+_/, "") === safe && fs.statSync(path.join(UPLOADS, f)).size === size);
+  if (!hit) return res.json({ found: false });
+  try {
+    const p = path.join(UPLOADS, hit);
+    res.json({ found: true, path: p, name: req.body.name, ...(await probe(p)) });
+  } catch {
+    res.json({ found: false });
+  }
+});
+
+app.post("/api/movie/upload", upload.single("movie"), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: "No file" });
+    const info = await probe(req.file.path);
+    res.json({ path: req.file.path, name: req.file.originalname, ...info });
+  } catch (e) {
+    res.status(400).json({ error: `Could not read the video: ${e.message}` });
+  }
+});
+
+// Use a file already on this computer (no copy, good for multi-GB movies).
+app.post("/api/movie/local", async (req, res) => {
+  try {
+    const p = path.resolve(String(req.body.path || "").replace(/^~(?=$|\/)/, process.env.HOME));
+    if (!fs.existsSync(p)) return res.status(400).json({ error: "File not found" });
+    const info = await probe(p);
+    res.json({ path: p, name: path.basename(p), ...info });
+  } catch (e) {
+    res.status(400).json({ error: `Could not read the video: ${e.message}` });
+  }
+});
+
+// Open the Mac's own Finder "choose file" window, so the movie is used in place (no copy).
+app.post("/api/choose", (req, res) => {
+  const kind = req.body.kind === "srt" ? "srt" : "movie";
+  if (process.platform !== "darwin") return res.status(400).json({ error: "The file picker works on macOS only. Paste the path instead." });
+  const types = kind === "srt" ? '{"srt", "public.plain-text"}' : '{"public.movie", "public.video", "org.matroska.mkv", "mkv", "mp4", "mov", "avi", "webm", "m4v"}';
+  const where = kind === "srt" ? "path to downloads folder" : "path to movies folder";
+  const prompt = kind === "srt" ? "Choose the subtitles (.srt) file" : "Choose the movie file";
+  const script = `activate
+set f to choose file with prompt "${prompt}" of type ${types} default location (${where})
+return POSIX path of f`;
+  execFile("osascript", ["-e", script], { timeout: 10 * 60 * 1000 }, async (err, stdout, stderr) => {
+    if (err) {
+      if (/-128|User canceled/i.test(stderr || err.message)) return res.json({ cancelled: true });
+      return res.status(500).json({ error: `Could not open the file picker: ${(stderr || err.message).trim()}` });
+    }
+    const p = stdout.trim();
+    try {
+      if (kind === "srt") {
+        return res.json({ path: p, name: path.basename(p), text: fs.readFileSync(p, "utf8") });
+      }
+      const info = await probe(p);
+      res.json({ path: p, name: path.basename(p), ...info });
+    } catch (e) {
+      res.status(400).json({ error: `Could not read ${path.basename(p)}: ${e.message}` });
+    }
+  });
+});
+
+// ---------- script ----------
+app.post("/api/script", (req, res) => {
+  const b = req.body;
+  if (!b.srtText && !b.useOnline) return res.status(400).json({ error: "Add an SRT file or turn on online story search." });
+  if (b.useOnline && !b.title) return res.status(400).json({ error: "Movie title is needed for online search." });
+  const targetSeconds = Math.round((Number(b.targetMinutes) || 8) * 60);
+  const engine = b.engine || "api";
+  const id = startJob("script", async (update) => {
+    const log = (m) => update({ log: m });
+    if (engine === "ollama") {
+      // Local model: can't browse, so the app fetches the plot from Wikipedia itself.
+      let plotText = b.plotText || "";
+      if (b.useOnline && !plotText) {
+        update({ step: "Fetching the story from Wikipedia", progress: 0.05 });
+        plotText = (await fetchWikipediaPlot(b, log)).plot;
+      }
+      if (!b.ollamaModel) throw new Error("Pick a local model.");
+      update({ step: `Writing Tamil script with ${b.ollamaModel} (local)`, progress: 0.15 });
+      const prompt = buildChatPrompt({ ...b, plotText, targetSeconds, searchInChat: false });
+      const out = await runOllama(b.ollamaModel, prompt, { schema: jsonSchema, log });
+      update({ step: "Reading the reply", progress: 0.95 });
+      const script = importChatReply(out, { movieDuration: b.movieDuration });
+      log(`Script ready: ${script.scenes.length} scenes.`);
+      return { script, plotText };
+    }
+    if (engine !== "api") {
+      // CLI engines: one prompt; the CLI does its own web search when online search is on.
+      update({ step: `Writing Tamil script with ${ENGINES[engine]?.label || engine}`, progress: 0.2 });
+      const prompt = buildChatPrompt({ ...b, targetSeconds, searchInChat: !!b.useOnline });
+      const out = await runCli(engine, prompt, { web: !!b.useOnline, log, schema: jsonSchema });
+      update({ step: "Reading the reply", progress: 0.9 });
+      const script = importChatReply(out, { movieDuration: b.movieDuration });
+      log(`Script ready: ${script.scenes.length} scenes.`);
+      return { script };
+    }
+    let plotText = b.plotText || "";
+    if (b.useOnline && !plotText) {
+      update({ step: "Searching online for the story", progress: 0.1 });
+      plotText = await researchPlot(b, log);
+    }
+    update({ step: "Writing Tamil narration script", progress: 0.4 });
+    const script = await generateScript({ ...b, plotText, targetSeconds, movieDuration: b.movieDuration }, log);
+    return { script, plotText };
+  });
+  res.json({ jobId: id });
+});
+
+// No-key mode: the prompt to paste into Claude / Gemini / Grok in the browser.
+app.post("/api/script/prompt", (req, res) => {
+  const b = req.body;
+  if (!b.srtText && !b.useOnline) return res.status(400).json({ error: "Add an SRT file or turn on online story search." });
+  if (b.useOnline && !b.title) return res.status(400).json({ error: "Movie title is needed for online search." });
+  const targetSeconds = Math.round((Number(b.targetMinutes) || 8) * 60);
+  res.json({ prompt: buildChatPrompt({ ...b, targetSeconds, searchInChat: !!b.useOnline }) });
+});
+
+// No-key mode: turn the pasted chat reply into a script.
+app.post("/api/script/import", (req, res) => {
+  try {
+    res.json(importChatReply(req.body.text, { movieDuration: req.body.movieDuration }));
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// Rewrite one scene, or write a new one, with the chosen AI.
+app.post("/api/scene/rewrite", async (req, res) => {
+  try {
+    const b = req.body;
+    if (!b.script?.scenes?.[b.index]) return res.status(400).json({ error: "Scene not found." });
+    res.json(await rewriteScene(b, (m) => console.log("[scene]", m)));
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Continuity pass over the whole script (runs as a job: it can take a few minutes locally).
+app.post("/api/script/polish", (req, res) => {
+  const b = req.body;
+  if (!b.script?.scenes?.length) return res.status(400).json({ error: "No script to polish." });
+  const id = startJob("polish", async (update) => {
+    update({ step: "Smoothing the story flow between scenes", progress: 0.2 });
+    const script = await polishScript(b, (m) => update({ log: m }));
+    return { script };
+  });
+  res.json({ jobId: id });
+});
+
+// Re-apply clip defaults after manual edits (e.g. user cleared clips of a scene).
+app.post("/api/script/normalise", (req, res) => {
+  res.json(normaliseScript(req.body.script, { movieDuration: req.body.movieDuration }));
+});
+
+// ---------- render ----------
+app.post("/api/render", (req, res) => {
+  const { moviePath, script, config } = req.body;
+  if (!moviePath || !fs.existsSync(moviePath)) return res.status(400).json({ error: "Movie file missing." });
+  if (!script?.scenes?.length) return res.status(400).json({ error: "Script has no scenes." });
+  const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  const outDir = path.join(OUTPUTS, runId);
+  const id = startJob("render", async (update) => {
+    const r = await renderRecap({ moviePath, script, config, outDir, update });
+    return { ...r, base: `/files/${runId}/` };
+  });
+  res.json({ jobId: id });
+});
+
+// Past renders, newest first, so a finished video can be reopened and re-rendered.
+const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return null; } };
+app.get("/api/runs", (_req, res) => {
+  const dirs = fs.existsSync(OUTPUTS) ? fs.readdirSync(OUTPUTS).filter((d) => fs.existsSync(path.join(OUTPUTS, d, "script.json"))) : [];
+  res.json(dirs.sort().reverse().map((id) => {
+    const s = readJson(path.join(OUTPUTS, id, "script.json"));
+    const run = readJson(path.join(OUTPUTS, id, "run.json"));
+    return { id, title: s?.movie_title || id, voiceRate: run?.result?.voiceRate, hasMovie: !!run?.moviePath && fs.existsSync(run.moviePath) };
+  }));
+});
+app.get("/api/runs/:id", (req, res) => {
+  const dir = path.join(OUTPUTS, path.basename(req.params.id));
+  const script = readJson(path.join(dir, "script.json"));
+  if (!script) return res.status(404).json({ error: "That video's script is missing." });
+  const run = readJson(path.join(dir, "run.json")) || {};
+  let result = run.result;
+  if (!result) {
+    // Older runs have no run.json: rebuild the output list from the files.
+    const files = fs.readdirSync(dir);
+    const outputs = files.filter((f) => /^(recap|part_\d+)\.mp4$/.test(f)).sort((a, b) => (a === "recap.mp4" ? -1 : b === "recap.mp4" ? 1 : a.localeCompare(b, undefined, { numeric: true })))
+      .map((name) => ({ name, captions: name.replace(".mp4", ".ta.srt"), duration: 0, label: name === "recap.mp4" ? "Full recap" : name.replace("part_", "Part ").replace(".mp4", "") }));
+    result = { outputs, youtube: "youtube.txt" };
+  }
+  const movieOk = run.moviePath && fs.existsSync(run.moviePath);
+  res.json({ script, config: run.config || null, movie: movieOk ? { path: run.moviePath } : null, result: { ...result, base: `/files/${path.basename(dir)}/` } });
+});
+
+// Delete one past video (its whole folder).
+app.delete("/api/runs/:id", (req, res) => {
+  const dir = path.join(OUTPUTS, path.basename(req.params.id));
+  if (!fs.existsSync(path.join(dir, "script.json"))) return res.status(404).json({ error: "Video not found." });
+  fs.rmSync(dir, { recursive: true, force: true });
+  res.json({ ok: true });
+});
+
+// Disk used by the app, and clearing it.
+function dirSize(p) {
+  if (!fs.existsSync(p)) return 0;
+  const st = fs.statSync(p);
+  if (!st.isDirectory()) return st.size;
+  return fs.readdirSync(p).reduce((a, f) => a + dirSize(path.join(p, f)), 0);
+}
+const STORE = {
+  videos: { dir: OUTPUTS, keep: (f) => f === "subtitles" },
+  subtitles: { dir: path.join(OUTPUTS, "subtitles"), keep: () => false },
+  uploads: { dir: UPLOADS, keep: () => false },
+};
+app.get("/api/storage", (_req, res) => {
+  const out = {};
+  for (const [k, { dir, keep }] of Object.entries(STORE)) {
+    const items = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => !keep(f) && !f.startsWith(".")) : [];
+    out[k] = { count: items.length, bytes: items.reduce((a, f) => a + dirSize(path.join(dir, f)), 0) };
+  }
+  res.json(out);
+});
+app.delete("/api/storage/:kind", (req, res) => {
+  const s = STORE[req.params.kind];
+  if (!s) return res.status(400).json({ error: "Unknown storage kind." });
+  if (fs.existsSync(s.dir)) {
+    for (const f of fs.readdirSync(s.dir)) if (!s.keep(f)) fs.rmSync(path.join(s.dir, f), { recursive: true, force: true });
+  }
+  res.json({ ok: true });
+});
+
+app.use("/files", express.static(OUTPUTS));
+
+// Production: serve the built React app.
+const dist = path.join(ROOT, "dist");
+if (fs.existsSync(dist)) {
+  app.use(express.static(dist));
+  app.get(/^\/(?!api|files).*/, (_req, res) => res.sendFile(path.join(dist, "index.html")));
+}
+
+const PORT = Number(process.env.API_PORT) || 5174;
+app.listen(PORT, () => console.log(`API on http://localhost:${PORT}  (outputs in ${OUTPUTS})`));

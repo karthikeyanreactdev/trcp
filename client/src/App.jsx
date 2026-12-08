@@ -1,0 +1,1031 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, fmt, waitForJob } from "./api.js";
+import Icon from "./Icon.jsx";
+import { ScriptEditor } from "./ScriptEditor.jsx";
+
+export const WPS = 1.6; // Tamil words spoken per second at normal speed (estimate)
+
+const DEFAULT_CFG = {
+  targetMinutes: 8,
+  style: "engaging and suspenseful, like a friend telling the story",
+  langStyle: "tanglish",
+  voice: "ta-IN-PallaviNeural",
+  aspect: "16:9",
+  resolution: 1080,
+  fit: "pad",
+  shortsSplitSeconds: 0,
+  bgVolume: 0.12,
+  matchLength: true,
+  voiceSpeed: 15,
+  engine: "ollama",
+  ollamaModel: "gemma3:12b",
+};
+const EMPTY_META = { title: "", year: "", language: "Tamil", useOnline: false, notes: "" };
+
+const TONES = [
+  "engaging and suspenseful, like a friend telling the story",
+  "dramatic and cinematic",
+  "light and funny",
+  "calm and documentary-like",
+];
+
+const STEPS = [
+  { id: 1, label: "Movie & story", icon: "source" },
+  { id: 2, label: "Write script", icon: "script" },
+  { id: 3, label: "Edit scenes", icon: "edit" },
+  { id: 4, label: "Voice & video", icon: "mic" },
+];
+
+function load(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    if (!v) return fallback;
+    const parsed = JSON.parse(v);
+    return fallback && typeof fallback === "object" && !Array.isArray(fallback) ? { ...fallback, ...parsed } : parsed;
+  } catch {
+    return fallback;
+  }
+}
+function save(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* storage unavailable */
+  }
+}
+export function words(t) {
+  return String(t || "").split(/\s+/).filter(Boolean).length;
+}
+function bytes(n) {
+  if (n > 1e9) return `${(n / 1e9).toFixed(1)} GB`;
+  if (n > 1e6) return `${Math.round(n / 1e6)} MB`;
+  return `${Math.round(n / 1e3)} KB`;
+}
+
+export default function App() {
+  const [voices, setVoices] = useState({});
+  const [engines, setEngines] = useState([]);
+  const [ollama, setOllama] = useState({ running: false, models: [] });
+  const [whisper, setWhisper] = useState({ installed: false, model: false });
+  const [movie, setMovie] = useState(() => load("recap.movie", null));
+  const [srt, setSrt] = useState({ name: "", text: "" });
+  const [meta, setMeta] = useState(() => load("recap.meta", EMPTY_META));
+  const [cfg, setCfg] = useState(() => load("recap.cfg", DEFAULT_CFG));
+  const [script, setScriptRaw] = useState(() => load("recap.script", { script: null }).script);
+  const [step, setStep] = useState(() => load("recap.step", 1));
+  const [job, setJob] = useState(null);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [result, setResult] = useState(null);
+  const [runId, setRunId] = useState("");
+  const [runs, setRuns] = useState([]);
+  const [storage, setStorage] = useState(null);
+  const [dialog, setDialog] = useState(null);
+  const ask = (opts) => new Promise((resolve) => setDialog({ danger: true, ...opts, resolve }));
+  const closeDialog = (answer) => {
+    dialog?.resolve(answer);
+    setDialog(null);
+  };
+  const undoStack = useRef([]);
+  const [undoCount, setUndoCount] = useState(0);
+
+  // Script edits go through here so they can be undone.
+  const setScript = (next, { undoable = true } = {}) => {
+    if (undoable && script) {
+      undoStack.current = [...undoStack.current.slice(-39), script];
+      setUndoCount(undoStack.current.length);
+    }
+    setScriptRaw(next);
+  };
+  const undo = () => {
+    const prev = undoStack.current.pop();
+    setUndoCount(undoStack.current.length);
+    if (prev) setScriptRaw(prev);
+  };
+
+  useEffect(() => {
+    let stop = false;
+    (async () => {
+      for (let i = 0; i < 10 && !stop; i++) {
+        try {
+          setVoices(await api.voices());
+          setEngines(await fetch("/api/engines").then((r) => r.json()));
+          setOllama(await fetch("/api/ollama/models").then((r) => r.json()));
+          setWhisper(await fetch("/api/whisper").then((r) => r.json()));
+          // The remembered movie may have been deleted or moved since last time.
+          const saved = load("recap.movie", null);
+          if (saved?.path) api.localMovie(saved.path).then(setMovie).catch(() => setMovie(null));
+          return;
+        } catch {
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
+    })();
+    return () => (stop = true);
+  }, []);
+
+  const refreshLibrary = () => {
+    fetch("/api/runs").then((r) => r.json()).then(setRuns).catch(() => {});
+    fetch("/api/storage").then((r) => r.json()).then(setStorage).catch(() => {});
+  };
+  useEffect(refreshLibrary, [busy]);
+
+  useEffect(() => save("recap.meta", meta), [meta]);
+  useEffect(() => save("recap.cfg", cfg), [cfg]);
+  useEffect(() => save("recap.script", { script }), [script]);
+  useEffect(() => save("recap.step", step), [step]);
+  useEffect(() => save("recap.movie", movie), [movie]);
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(""), 3500);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  const setM = (k) => (e) => setMeta({ ...meta, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
+  const setC = (k, num) => (e) =>
+    setCfg({ ...cfg, [k]: e.target.type === "checkbox" ? e.target.checked : num ? Number(e.target.value) : e.target.value });
+
+  async function runJob(label, url, body, onDone) {
+    setError("");
+    setBusy(label);
+    setJob(null);
+    try {
+      const { jobId } = await api.post(url, body);
+      const r = await waitForJob(jobId, setJob);
+      onDone(r);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function openRun(id) {
+    setError("");
+    try {
+      const r = await fetch(`/api/runs/${encodeURIComponent(id)}`).then((x) => x.json());
+      if (r.error) throw new Error(r.error);
+      setScript(r.script);
+      setResult(r.result);
+      setRunId(id);
+      if (r.config) {
+        const { targetSeconds, ...rest } = r.config;
+        setCfg((c) => ({ ...c, ...rest, ...(targetSeconds ? { targetMinutes: Math.round(targetSeconds / 30) / 2 } : {}) }));
+      }
+      if (r.movie) setMovie(await api.localMovie(r.movie.path));
+      else setNotice("Script opened. Load the same movie in step 1 to re-render it.");
+      setStep(4);
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+
+  async function deleteRun(r) {
+    const ok = await ask({
+      title: "Delete this video?",
+      message: `"${r.title}" from ${r.id.slice(0, 10)}, with its Shorts parts and captions, will be removed from this computer. This can't be undone.`,
+      confirm: "Delete video",
+    });
+    if (!ok) return;
+    await fetch(`/api/runs/${encodeURIComponent(r.id)}`, { method: "DELETE" });
+    if (r.id === runId) {
+      setResult(null);
+      setRunId("");
+    }
+    setNotice("Video deleted.");
+    refreshLibrary();
+  }
+
+  async function clearStorage(kind, label) {
+    const ok = await ask({
+      title: `Delete all ${label}?`,
+      message:
+        kind === "uploads"
+          ? "The copies of movies you uploaded are removed. Movies you picked by file path are not touched. This can't be undone."
+          : kind === "videos"
+            ? "Every finished video in the library, with its Shorts parts and captions, is removed. This can't be undone."
+            : "Subtitles made with Whisper are removed. This can't be undone.",
+      confirm: "Delete all",
+    });
+    if (!ok) return;
+    await fetch(`/api/storage/${kind}`, { method: "DELETE" });
+    if (kind === "videos") {
+      setResult(null);
+      setRunId("");
+    }
+    if (kind === "uploads" && movie?.path?.includes("/workspace/uploads/")) setMovie(null);
+    if (kind === "subtitles" && srt.url) setSrt({ name: "", text: "" });
+    setNotice(`Cleared ${label}.`);
+    refreshLibrary();
+  }
+
+  async function newProject() {
+    if (
+      script &&
+      !(await ask({
+        title: "Start a new project?",
+        message: "The current script and settings for this movie are cleared from the editor. Finished videos stay in the library.",
+        confirm: "Start new",
+        danger: false,
+      }))
+    )
+      return;
+    setScriptRaw(null);
+    undoStack.current = [];
+    setUndoCount(0);
+    setMeta(EMPTY_META);
+    setSrt({ name: "", text: "" });
+    setMovie(null);
+    setResult(null);
+    setRunId("");
+    setStep(1);
+  }
+
+  const transcribe = () =>
+    runJob("transcribe", "/api/transcribe", { moviePath: movie.path, language: meta.language }, (r) =>
+      setSrt({ name: r.name, text: r.srtText, url: r.url })
+    );
+
+  const generate = () =>
+    runJob(
+      "script",
+      "/api/script",
+      {
+        ...meta,
+        srtText: srt.text,
+        targetMinutes: cfg.targetMinutes,
+        style: cfg.style,
+        langStyle: cfg.langStyle,
+        movieDuration: movie?.duration,
+        engine: cfg.engine,
+        ollamaModel: cfg.ollamaModel,
+      },
+      (r) => {
+        setScript(r.script);
+        setResult(null);
+        setRunId("");
+        setStep(3);
+      }
+    );
+
+  const render = () =>
+    runJob(
+      "render",
+      "/api/render",
+      { moviePath: movie.path, script, config: { ...cfg, targetSeconds: Math.round(cfg.targetMinutes * 60) } },
+      (r) => {
+        setResult(r);
+        setRunId(r.base.split("/").filter(Boolean).pop());
+      }
+    );
+
+  const estSeconds = useMemo(() => {
+    if (!script) return 0;
+    const w = words(script.hook) + words(script.outro) + script.scenes.reduce((a, s) => a + words(s.narration), 0);
+    return w / WPS / (1 + (cfg.voiceSpeed ?? 15) / 100);
+  }, [script, cfg.voiceSpeed]);
+
+  const canScript = (srt.text || (meta.useOnline && meta.title)) && !busy;
+  const ai = {
+    engine: cfg.engine,
+    ollamaModel: cfg.ollamaModel,
+    langStyle: cfg.langStyle,
+    srtText: srt.text,
+    movieDuration: movie?.duration,
+  };
+  const done = { 1: !!(movie && (srt.text || meta.useOnline)), 2: !!script, 3: !!script, 4: !!result };
+  const reachable = (id) => id <= 2 || !!script;
+
+  return (
+    <div className="shell">
+      <aside className="side">
+        <div className="brand">
+          <div className="logo"><Icon name="film" size={18} /></div>
+          <div>
+            <b>Tamil Recap</b>
+            <span>Studio</span>
+          </div>
+        </div>
+        <button className="ghost newbtn" onClick={newProject} disabled={!!busy}>
+          <Icon name="new" /> New project
+        </button>
+
+        <nav className="steps">
+          {STEPS.map((s) => (
+            <button
+              key={s.id}
+              className={`stepbtn${step === s.id ? " on" : ""}`}
+              disabled={!reachable(s.id)}
+              onClick={() => setStep(s.id)}
+            >
+              <span className={`dot${done[s.id] ? " done" : ""}`}>{done[s.id] ? <Icon name="check" size={13} /> : s.id}</span>
+              <span>{s.label}</span>
+              <Icon name={s.icon} className="stepicon" />
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidehead">
+          <span>Library</span>
+          <span className="count">{runs.length}</span>
+        </div>
+        <div className="library">
+          {runs.length === 0 && <p className="empty">Finished videos appear here.</p>}
+          {runs.map((r) => (
+            <div key={r.id} className={`libitem${r.id === runId ? " on" : ""}`}>
+              <button className="libopen" onClick={() => openRun(r.id)} disabled={!!busy} title="Open to edit and re-render">
+                <b>{r.title}</b>
+                <span>
+                  {r.id.slice(5, 10)} {r.id.slice(11, 16).replace("-", ":")}
+                  {r.voiceRate != null && ` · voice ${r.voiceRate >= 0 ? "+" : ""}${r.voiceRate}%`}
+                </span>
+              </button>
+              <button className="iconbtn danger" onClick={() => deleteRun(r)} disabled={!!busy} title="Delete this video">
+                <Icon name="trash" />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        {storage && (
+          <details className="storage">
+            <summary><Icon name="disk" /> Storage · {bytes(storage.videos.bytes + storage.uploads.bytes + storage.subtitles.bytes)}</summary>
+            {[
+              ["videos", "finished videos", storage.videos],
+              ["uploads", "uploaded movie copies", storage.uploads],
+              ["subtitles", "made subtitles", storage.subtitles],
+            ].map(([k, label, s]) => (
+              <div key={k} className="storerow">
+                <span>
+                  {label[0].toUpperCase() + label.slice(1)}
+                  <small>{s.count} · {bytes(s.bytes)}</small>
+                </span>
+                <button className="ghost sm" onClick={() => clearStorage(k, label)} disabled={!s.count || !!busy}>Clear</button>
+              </div>
+            ))}
+          </details>
+        )}
+      </aside>
+
+      {dialog && <ConfirmDialog {...dialog} onClose={closeDialog} />}
+      <main className="main">
+        {error && (
+          <div className="toast err">
+            <span>{error}</span>
+            <button className="iconbtn" onClick={() => setError("")} title="Dismiss"><Icon name="x" /></button>
+          </div>
+        )}
+        {notice && <div className="toast ok">{notice}</div>}
+
+        {step === 1 && (
+          <Panel title="Movie & story" sub="Load the movie, then give the AI the story: subtitles, Wikipedia, or both.">
+            <MovieSource movie={movie} setMovie={setMovie} meta={meta} setMeta={setMeta} setError={setError} />
+            <div className="card">
+              <h3>Subtitles</h3>
+              <div className="grid2">
+                <div className="field">
+                  <label>Have an .srt file?</label>
+                  <label className="btn ghost">
+                    <Icon name="folder" /> Choose .srt file…
+                    <input type="file" accept=".srt" hidden onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (f) setSrt({ name: f.name, text: await f.text() });
+                      e.target.value = "";
+                    }} />
+                  </label>
+                  <p className="hint">Gives exact scene times so clips match the narration. English or Tamil.</p>
+                </div>
+                <div className="field">
+                  <label>No subtitles? Make them from the audio</label>
+                  <button className="ghost" onClick={transcribe} disabled={!movie || !!busy || !whisper.installed || !whisper.model}>
+                    <Icon name="wand" /> {busy === "transcribe" ? "Making subtitles…" : "Make subtitles with Whisper"}
+                  </button>
+                  <p className="hint">
+                    {!movie ? "Load the movie first." : !whisper.installed || !whisper.model ? "Whisper isn't set up yet." : "Runs on this Mac, about 10-20 min for a full movie."}
+                  </p>
+                </div>
+              </div>
+              {srt.name && (
+                <div className="pill ok">
+                  <Icon name="check" /> {srt.name} · {srt.text.split("-->").length - 1} lines
+                  {srt.url && <> · <a href={srt.url} download>download</a></>}
+                  <button className="iconbtn" onClick={() => setSrt({ name: "", text: "" })} title="Remove"><Icon name="x" /></button>
+                </div>
+              )}
+              {busy === "transcribe" && job && <JobStatus job={job} />}
+            </div>
+            <div className="card">
+              <h3>Story details</h3>
+              <div className="grid3">
+                <div className="field">
+                  <label>Movie title</label>
+                  <input value={meta.title} onChange={setM("title")} placeholder="e.g. Vikram Vedha" />
+                </div>
+                <div className="field">
+                  <label>Year</label>
+                  <input value={meta.year} onChange={setM("year")} placeholder="2017" />
+                </div>
+                <div className="field">
+                  <label>Original language</label>
+                  <input value={meta.language} onChange={setM("language")} />
+                </div>
+              </div>
+              <label className="check">
+                <input type="checkbox" checked={meta.useOnline} onChange={setM("useOnline")} />
+                Also get the full story online (Wikipedia), so the ending and plot are correct
+              </label>
+              <div className="field">
+                <label>Extra instructions (optional)</label>
+                <textarea rows={2} value={meta.notes} onChange={setM("notes")} placeholder="e.g. Focus on the villain's backstory; explain the interval twist clearly" />
+              </div>
+            </div>
+            <StepNav next={() => setStep(2)} nextLabel="Next: write script" />
+          </Panel>
+        )}
+
+        {step === 2 && (
+          <Panel title="Write the script" sub="Pick the length and style, then let the AI write the scenes.">
+            <div className="card">
+              <div className="grid3">
+                <div className="field">
+                  <label>Recap length <b>{cfg.targetMinutes} min</b></label>
+                  <input type="range" min={1} max={15} step={0.5} value={cfg.targetMinutes} onChange={setC("targetMinutes", true)} />
+                </div>
+                <div className="field">
+                  <label>Language style</label>
+                  <div className="seg">
+                    <button className={cfg.langStyle === "tanglish" ? "on" : ""} onClick={() => setCfg({ ...cfg, langStyle: "tanglish" })}>Tanglish</button>
+                    <button className={cfg.langStyle === "tamil" ? "on" : ""} onClick={() => setCfg({ ...cfg, langStyle: "tamil" })}>Pure Tamil</button>
+                  </div>
+                </div>
+                <div className="field">
+                  <label>Tone</label>
+                  <select value={cfg.style} onChange={setC("style")}>
+                    {TONES.map((t) => <option key={t}>{t}</option>)}
+                  </select>
+                </div>
+              </div>
+              <p className="hint">
+                {cfg.langStyle === "tanglish"
+                  ? "Tanglish: Tamil sentences with everyday English words (hero, police, twist, climax), like most Tamil recap channels."
+                  : "Pure Tamil: Tamil words only."}
+              </p>
+            </div>
+            <div className="card">
+              <h3>Who writes it</h3>
+              <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={meta} />
+              {cfg.engine !== "chat" ? (
+                <>
+                  <div className="actions">
+                    <button onClick={generate} disabled={!canScript}>
+                      <Icon name="sparkle" /> {busy === "script" ? "Writing script…" : script ? "Write a new script" : "Write Tamil script"}
+                    </button>
+                    {!srt.text && !meta.useOnline && <span className="hint warn">Add subtitles or turn on the online story in step 1.</span>}
+                    {script && !busy && <span className="hint">This replaces the current script (you can undo in the editor).</span>}
+                  </div>
+                  {busy === "script" && job && <JobStatus job={job} />}
+                </>
+              ) : (
+                <ChatScript
+                  body={{ ...meta, srtText: srt.text, targetMinutes: cfg.targetMinutes, style: cfg.style, langStyle: cfg.langStyle, movieDuration: movie?.duration }}
+                  ready={!!canScript}
+                  movieDuration={movie?.duration}
+                  setError={setError}
+                  onScript={(s) => {
+                    setScript(s);
+                    setResult(null);
+                    setStep(3);
+                  }}
+                />
+              )}
+            </div>
+            <StepNav back={() => setStep(1)} next={script ? () => setStep(3) : null} nextLabel="Next: edit scenes" />
+          </Panel>
+        )}
+
+        {step === 3 && script && (
+          <Panel title="Edit scenes" sub="Rewrite any scene with AI, add or remove scenes, and fix the flow before making the video.">
+            <ScriptEditor
+              script={script}
+              setScript={setScript}
+              undo={undo}
+              canUndo={undoCount > 0}
+              estSeconds={estSeconds}
+              target={cfg.targetMinutes * 60}
+              speed={cfg.voiceSpeed ?? 15}
+              movieDuration={movie?.duration}
+              ai={ai}
+              busy={busy}
+              runJob={runJob}
+              job={job}
+              setError={setError}
+            />
+            <StepNav back={() => setStep(2)} next={() => setStep(4)} nextLabel="Next: voice & video" />
+          </Panel>
+        )}
+
+        {step === 4 && script && (
+          <Panel title="Voice & video" sub="Choose the voice and format, then render. Change anything and render again as often as you like.">
+            <div className="card">
+              <h3>Voice</h3>
+              <VoiceControls cfg={cfg} setCfg={setCfg} voices={voices} script={script} busy={busy} setError={setError} />
+            </div>
+            <div className="card">
+              <h3>Video</h3>
+              <div className="grid3">
+                <div className="field">
+                  <label>Format</label>
+                  <div className="seg">
+                    <button className={cfg.aspect === "16:9" ? "on" : ""} onClick={() => setCfg({ ...cfg, aspect: "16:9", fit: "pad" })}>16:9 YouTube</button>
+                    <button className={cfg.aspect === "9:16" ? "on" : ""} onClick={() => setCfg({ ...cfg, aspect: "9:16", fit: "blur" })}>9:16 Shorts</button>
+                  </div>
+                </div>
+                <div className="field">
+                  <label>Fill frame</label>
+                  <select value={cfg.fit} onChange={setC("fit")}>
+                    {cfg.aspect === "9:16" ? (
+                      <>
+                        <option value="blur">Blurred background</option>
+                        <option value="crop">Crop to fill</option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="pad">Letterbox</option>
+                        <option value="crop">Crop to fill</option>
+                      </>
+                    )}
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Resolution</label>
+                  <select value={cfg.resolution} onChange={setC("resolution", true)}>
+                    <option value={1080}>1080p</option>
+                    <option value={720}>720p (faster)</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Split into Shorts parts</label>
+                  <select value={cfg.shortsSplitSeconds} onChange={setC("shortsSplitSeconds", true)}>
+                    <option value={0}>No, one video</option>
+                    <option value={60}>≤ 60 s parts</option>
+                    <option value={90}>≤ 90 s parts</option>
+                    <option value={175}>≤ 3 min parts</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label>Movie sound under voice <b>{Math.round(cfg.bgVolume * 100)}%</b></label>
+                  <input type="range" min={0} max={0.5} step={0.01} value={cfg.bgVolume} onChange={setC("bgVolume", true)} />
+                </div>
+                <div className="field">
+                  <label>Length</label>
+                  <label className="check tight">
+                    <input type="checkbox" checked={cfg.matchLength} onChange={setC("matchLength")} />
+                    Speed up voice if longer than {cfg.targetMinutes} min
+                  </label>
+                </div>
+              </div>
+              {cfg.targetMinutes > 3 && cfg.aspect === "9:16" && !cfg.shortsSplitSeconds && (
+                <p className="hint warn">Shorts can be at most 3 minutes. Pick a split option to post this as a Shorts series.</p>
+              )}
+            </div>
+            <div className="renderbar">
+              <div>
+                <b>{script.movie_title || meta.title || "Recap"}</b>
+                <span className="muted"> · {script.scenes.length} scenes · about {fmt(estSeconds)}</span>
+                {!movie && <div className="hint warn">Load the movie file in step 1 first.</div>}
+              </div>
+              <button className="big" onClick={render} disabled={!movie || !!busy}>
+                <Icon name="play" /> {busy === "render" ? "Rendering…" : result ? "Render again" : "Render video"}
+              </button>
+            </div>
+            {busy === "render" && job && <JobStatus job={job} />}
+            {result && <Results result={result} />}
+            <StepNav back={() => setStep(3)} />
+          </Panel>
+        )}
+
+        <footer className="foot">
+          Runs on this Mac: script by your chosen AI, subtitles by Whisper, Tamil voice by Microsoft Edge, video by ffmpeg.
+          Movie footage is copyrighted; YouTube may claim recaps with long clips.
+        </footer>
+      </main>
+    </div>
+  );
+}
+
+function ConfirmDialog({ title, message, confirm = "OK", danger, onClose }) {
+  useEffect(() => {
+    const onKey = (e) => e.key === "Escape" && onClose(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose(false)}>
+      <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dlg-title">
+        <div className={`dlgicon${danger ? " danger" : ""}`}><Icon name={danger ? "trash" : "new"} size={20} /></div>
+        <h2 id="dlg-title">{title}</h2>
+        <p>{message}</p>
+        <div className="dlgactions">
+          <button className="ghost" onClick={() => onClose(false)}>Cancel</button>
+          <button className={danger ? "dangerbtn" : ""} onClick={() => onClose(true)} autoFocus>{confirm}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Panel({ title, sub, children }) {
+  return (
+    <section className="panel">
+      <header className="panelhead">
+        <h1>{title}</h1>
+        <p>{sub}</p>
+      </header>
+      {children}
+    </section>
+  );
+}
+
+function StepNav({ back, next, nextLabel = "Next" }) {
+  return (
+    <div className="stepnav">
+      {back ? <button className="ghost" onClick={back}>Back</button> : <span />}
+      {next && <button onClick={next}>{nextLabel}</button>}
+    </div>
+  );
+}
+
+function MovieSource({ movie, setMovie, meta, setMeta, setError }) {
+  const [localPath, setLocalPath] = useState("");
+  const [uploadPct, setUploadPct] = useState(null);
+
+  async function pickMovieFile(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError("");
+    setUploadPct(0);
+    try {
+      const known = await api.post("/api/movie/find", { name: file.name, size: file.size });
+      setMovie(known.found ? known : await api.uploadMovie(file, setUploadPct));
+      if (!meta.title) setMeta({ ...meta, title: file.name.replace(/\.[^.]+$/, "").replace(/[._]+/g, " ") });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUploadPct(null);
+    }
+  }
+  const [picking, setPicking] = useState(false);
+  async function choose() {
+    setError("");
+    setPicking(true);
+    try {
+      const m = await api.post("/api/choose", { kind: "movie" });
+      if (m.cancelled) return;
+      setMovie(m);
+      if (!meta.title) setMeta({ ...meta, title: m.name.replace(/\.[^.]+$/, "").replace(/[._]+/g, " ") });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPicking(false);
+    }
+  }
+  async function useLocal() {
+    setError("");
+    try {
+      setMovie(await api.localMovie(localPath.trim().replace(/^['"]|['"]$/g, "")));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  return (
+    <div className="card">
+      <h3>Movie file</h3>
+      {movie ? (
+        <div className="moviebox">
+          <Icon name="film" size={22} />
+          <div>
+            <b>{movie.name}</b>
+            <span>{fmt(movie.duration)} · {movie.width}×{movie.height}{!movie.hasAudio && " · no audio track"}</span>
+          </div>
+          <button className="ghost sm" onClick={() => setMovie(null)}>Change</button>
+        </div>
+      ) : (
+        <>
+          <div className="pickrow">
+            <label className={`btn big${uploadPct != null ? " disabled" : ""}`}>
+              <Icon name="folder" /> {uploadPct != null ? "Loading movie…" : "Choose movie file…"}
+              <input type="file" accept="video/*,.mkv" onChange={pickMovieFile} disabled={uploadPct != null} hidden />
+            </label>
+            <span className="hint">The app keeps its own copy. The same movie is only copied once.</span>
+          </div>
+          {uploadPct != null && <Progress value={uploadPct} label={`Copying into the app ${Math.round(uploadPct * 100)}%`} />}
+          <details className="more">
+            <summary>Other ways: use the file where it is (no copy)</summary>
+            <div className="grid2">
+              <div className="field">
+                <label>File path</label>
+                <div className="row">
+                  <input placeholder="/Users/you/Movies/movie.mkv" value={localPath} onChange={(e) => setLocalPath(e.target.value)} />
+                  <button onClick={useLocal} disabled={!localPath}>Use</button>
+                </div>
+              </div>
+              <div className="field">
+                <label>Pick with Finder</label>
+                <button className="ghost" onClick={choose} disabled={picking}>
+                  <Icon name="folder" /> {picking ? "Choose in the Finder window…" : "Open Finder…"}
+                </button>
+              </div>
+            </div>
+          </details>
+        </>
+      )}
+    </div>
+  );
+}
+
+function EnginePicker({ cfg, setCfg, engines, ollama, meta }) {
+  const [auth, setAuth] = useState({});
+  const [waiting, setWaiting] = useState("");
+  const loadAuth = () => fetch("/api/ai/status").then((r) => r.json()).then(setAuth).catch(() => {});
+  useEffect(() => {
+    loadAuth();
+  }, []);
+  // After "Sign in", check every few seconds until the tool reports signed in.
+  useEffect(() => {
+    if (!waiting) return;
+    const t = setInterval(async () => {
+      const a = await fetch("/api/ai/status").then((r) => r.json()).catch(() => null);
+      if (!a) return;
+      setAuth(a);
+      if (a[waiting]?.signedIn) setWaiting("");
+    }, 4000);
+    const stop = setTimeout(() => setWaiting(""), 5 * 60 * 1000);
+    return () => {
+      clearInterval(t);
+      clearTimeout(stop);
+    };
+  }, [waiting]);
+  async function signIn(id) {
+    try {
+      await api.post("/api/ai/login", { engine: id });
+      setWaiting(id);
+    } catch (e) {
+      alert(e.message);
+    }
+  }
+  const cliSub = (e) => {
+    if (!e.installed) return "Not installed";
+    const a = auth[e.id];
+    if (!a) return "Checking…";
+    if (a.signedIn) return "Signed in";
+    return a.noLogin ? "Needs API key" : "Not signed in";
+  };
+  const options = [
+    { id: "ollama", label: "Local Gemma", sub: "On this Mac, no login", ok: ollama.running },
+    ...engines.map((e) => ({ id: e.id, label: e.label, sub: cliSub(e), ok: e.installed, signed: auth[e.id]?.signedIn })),
+    { id: "chat", label: "Copy / paste", sub: "Any chat website", ok: true },
+    { id: "api", label: "Claude API", sub: "API key", ok: true },
+  ];
+  return (
+    <>
+      <div className="engines">
+        {options.map((o) => (
+          <button
+            key={o.id}
+            className={`engine${cfg.engine === o.id ? " on" : ""}`}
+            disabled={!o.ok && o.id !== "ollama"}
+            onClick={() => setCfg({ ...cfg, engine: o.id })}
+          >
+            <b>{o.label}</b>
+            <span className={o.signed ? "okt" : ""}>{o.signed && <Icon name="check" size={12} />} {o.sub}</span>
+          </button>
+        ))}
+      </div>
+      {(() => {
+        const a = auth[cfg.engine];
+        if (!a || a.signedIn || !a.installed) return null;
+        if (a.noLogin) return <p className="hint warn">{a.detail}. Pick Grok, Claude or Local Gemma instead.</p>;
+        return (
+          <div className="signin">
+            <div>
+              <b>{options.find((o) => o.id === cfg.engine)?.label} isn't signed in</b>
+              <span>
+                {waiting === cfg.engine
+                  ? "A Terminal window opened. Finish signing in in the browser page; this updates by itself."
+                  : "Opens a Terminal window and your browser to sign in with your own account. The app never sees your password."}
+              </span>
+            </div>
+            <button onClick={() => signIn(cfg.engine)} disabled={waiting === cfg.engine}>
+              {waiting === cfg.engine ? "Waiting for sign-in…" : "Sign in"}
+            </button>
+          </div>
+        );
+      })()}
+      {cfg.engine === "ollama" &&
+        (!ollama.running ? (
+          <p className="hint warn">Ollama isn't running. Open the Ollama app, then reload this page.</p>
+        ) : (
+          <div className="field narrow">
+            <label>Local model</label>
+            <select value={cfg.ollamaModel} onChange={(e) => setCfg({ ...cfg, ollamaModel: e.target.value })}>
+              {!ollama.models.some((m) => m.name === cfg.ollamaModel) && (
+                <option value={cfg.ollamaModel}>{cfg.ollamaModel} (not downloaded)</option>
+              )}
+              {ollama.models.map((m) => (
+                <option key={m.name} value={m.name}>{m.name} · {(m.size / 1e9).toFixed(1)} GB</option>
+              ))}
+            </select>
+            <p className="hint">About 5-10 minutes for a full movie.{meta.useOnline && " The story is fetched from Wikipedia first."}</p>
+          </div>
+        ))}
+      {cfg.engine === "chat" && <p className="hint">Scene rewrites in the editor use the local model when this is selected.</p>}
+    </>
+  );
+}
+
+const CHATS = [
+  ["Claude", "https://claude.ai/new"],
+  ["Gemini", "https://gemini.google.com/app"],
+  ["Grok", "https://grok.com/"],
+];
+
+function ChatScript({ body, ready, movieDuration, setError, onScript }) {
+  const [prompt, setPrompt] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [reply, setReply] = useState("");
+
+  async function makePrompt() {
+    setError("");
+    try {
+      const { prompt: p } = await api.post("/api/script/prompt", body);
+      setPrompt(p);
+      try {
+        await navigator.clipboard.writeText(p);
+        setCopied(true);
+      } catch {
+        setCopied(false);
+      }
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+  function download() {
+    const url = URL.createObjectURL(new Blob([prompt], { type: "text/plain;charset=utf-8" }));
+    const a = Object.assign(document.createElement("a"), { href: url, download: "tamil-recap-prompt.txt" });
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+  async function loadReply() {
+    setError("");
+    try {
+      onScript(await api.post("/api/script/import", { text: reply, movieDuration }));
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+  const kb = Math.round(new Blob([prompt]).size / 1024);
+  return (
+    <div className="chat">
+      <div className="chatstep">
+        <span className="dot">1</span>
+        <div>
+          <b>Copy the prompt</b>
+          <div className="row">
+            <button onClick={makePrompt} disabled={!ready}>Copy prompt</button>
+            {prompt && <button className="ghost" onClick={download}>Download .txt</button>}
+            {prompt && <span className="hint">{copied ? "Copied" : "Clipboard blocked: download it"} · {kb} KB{kb > 60 && " · attach the file instead of pasting"}</span>}
+          </div>
+        </div>
+      </div>
+      <div className="chatstep">
+        <span className="dot">2</span>
+        <div>
+          <b>Paste it into a chat and wait for the full answer</b>
+          <div className="row">
+            {CHATS.map(([name, url]) => (
+              <a key={name} className="btn ghost" href={url} target="_blank" rel="noreferrer">Open {name}</a>
+            ))}
+          </div>
+        </div>
+      </div>
+      <div className="chatstep">
+        <span className="dot">3</span>
+        <div>
+          <b>Paste the whole reply here</b>
+          <textarea rows={4} value={reply} onChange={(e) => setReply(e.target.value)} placeholder='```json { "movie_title": ... } ```' />
+          <button onClick={loadReply} disabled={!reply.trim()}>Load script</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function Progress({ value, label }) {
+  return (
+    <div className="progress">
+      <div className="bar"><div style={{ width: `${Math.round(value * 100)}%` }} /></div>
+      {label && <span>{label}</span>}
+    </div>
+  );
+}
+
+export function JobStatus({ job }) {
+  return (
+    <div className="job">
+      <Progress value={job.progress || 0} label={job.step} />
+      <details>
+        <summary>Details</summary>
+        <pre>{job.log.join("\n")}</pre>
+      </details>
+    </div>
+  );
+}
+
+function VoiceControls({ cfg, setCfg, voices, script, busy, setError }) {
+  const [sample, setSample] = useState("");
+  const [loading, setLoading] = useState(false);
+  const speed = cfg.voiceSpeed ?? 15;
+
+  async function listen() {
+    setLoading(true);
+    setError("");
+    try {
+      const text = script.hook || script.scenes?.[0]?.narration || "";
+      const r = await fetch("/api/voice/sample", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, voice: cfg.voice, speed }),
+      });
+      if (!r.ok) throw new Error((await r.json()).error || "Voice sample failed");
+      if (sample) URL.revokeObjectURL(sample);
+      setSample(URL.createObjectURL(await r.blob()));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <div className="grid3">
+      <div className="field">
+        <label>Voice</label>
+        <select value={cfg.voice} onChange={(e) => setCfg({ ...cfg, voice: e.target.value })}>
+          {Object.entries(voices).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+        </select>
+      </div>
+      <div className="field">
+        <label>Speed <b>{speed >= 0 ? "+" : ""}{speed}%</b></label>
+        <input type="range" min={-10} max={50} step={5} value={speed} onChange={(e) => setCfg({ ...cfg, voiceSpeed: Number(e.target.value) })} />
+      </div>
+      <div className="field">
+        <label>Preview</label>
+        <button className="ghost" onClick={listen} disabled={loading || !!busy}>
+          <Icon name="play" /> {loading ? "Making sample…" : "Listen to the opening"}
+        </button>
+        {sample && <audio src={sample} controls autoPlay />}
+      </div>
+    </div>
+  );
+}
+
+function Results({ result }) {
+  const [main, ...parts] = result.outputs;
+  return (
+    <div className="card results">
+      <div className="reshead">
+        <h3>Your video</h3>
+        <span className="hint">
+          {result.voiceRate != null && <>Voice {result.voiceRate >= 0 ? "+" : ""}{result.voiceRate}% · </>}
+          <a href={result.base + result.youtube} target="_blank" rel="noreferrer">YouTube title & description</a>
+        </span>
+      </div>
+      <Output o={main} base={result.base} big />
+      {parts.length > 0 && (
+        <>
+          <h3>Shorts parts</h3>
+          <div className="parts">
+            {parts.map((o) => <Output key={o.name} o={o} base={result.base} />)}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function Output({ o, base, big }) {
+  return (
+    <div className={big ? "out big" : "out"}>
+      <video src={base + o.name} controls preload="metadata" />
+      <div className="out-meta">
+        <div><b>{o.label}</b>{o.duration ? ` · ${fmt(o.duration)}` : ""}</div>
+        <div className="row">
+          <a className="btn sm" href={base + o.name} download><Icon name="download" /> Video</a>
+          <a className="btn ghost sm" href={base + o.captions} download>Captions .srt</a>
+        </div>
+      </div>
+    </div>
+  );
+}

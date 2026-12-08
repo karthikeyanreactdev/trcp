@@ -1,0 +1,8 @@
+node_modules
+dist
+workspace
+tts-env
+.env
+.env.*
+.DS_Store
+*.log
