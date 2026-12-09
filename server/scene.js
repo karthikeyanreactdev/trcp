@@ -20,7 +20,7 @@ const sceneSchema = {
         type: "object",
         additionalProperties: false,
         required: ["start", "end"],
-        properties: { start: { type: "string" }, end: { type: "string" } },
+        properties: { start: { type: "string" }, end: { type: "string" }, speaker: { type: "string" } },
       },
     },
   },
@@ -121,10 +121,10 @@ export async function rewriteScene(opts, log = () => {}) {
   const data = parseReply(out);
   const D = movieDuration || 0;
   let clips = (data.clips || [])
-    .map((c) => ({ start: tsToSeconds(c.start), end: tsToSeconds(c.end) }))
+    .map((c) => ({ start: tsToSeconds(c.start), end: tsToSeconds(c.end), ...(c.speaker ? { speaker: String(c.speaker).trim() } : {}) }))
     .filter((c) => Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > c.start && c.end - c.start <= 30)
     .filter((c) => !D || c.start < D)
-    .map((c) => (D ? { start: c.start, end: Math.min(c.end, D) } : c));
+    .map((c) => (D ? { ...c, end: Math.min(c.end, D) } : c));
   if (!clips.length) {
     // Keep the old clips, or for a new scene take a few short clips from the gap between neighbours.
     const old = script.scenes[index]?.clips;

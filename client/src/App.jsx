@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { getItem, setItem } from "./store.js";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
 import { ScriptEditor } from "./ScriptEditor.jsx";
 import { toSrt } from "./subs.js";
 import { ChapterStudio } from "./ChapterStudio.jsx";
+import { ShortsStudio } from "./ShortsStudio.jsx";
 import { LanguagePicker } from "./LanguagePicker.jsx";
 
 export const WPS = 1.6; // Tamil words spoken per second at normal speed (estimate)
@@ -71,22 +73,14 @@ function geminiEstimate(script, now = new Date()) {
 }
 const rupees = (x) => (x < 1 ? `₹${x.toFixed(2)}` : `₹${Math.round(x)}`);
 
+// Saved on the Mac (workspace/state.json) through store.js, not in the browser.
 function load(key, fallback) {
-  try {
-    const v = localStorage.getItem(key);
-    if (!v) return fallback;
-    const parsed = JSON.parse(v);
-    return fallback && typeof fallback === "object" && !Array.isArray(fallback) ? { ...fallback, ...parsed } : parsed;
-  } catch {
-    return fallback;
-  }
+  const v = getItem(key);
+  if (v == null) return fallback;
+  return fallback && typeof fallback === "object" && !Array.isArray(fallback) ? { ...fallback, ...v } : v;
 }
 function save(key, value) {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    /* storage unavailable */
-  }
+  setItem(key, value);
 }
 export function words(t) {
   return String(t || "").split(/\s+/).filter(Boolean).length;
@@ -120,8 +114,8 @@ export default function App() {
   const [dialog, setDialog] = useState(null);
   const [modelsOpen, setModelsOpen] = useState(false);
   // Which tool is open: the recap steps, or YouTube chapters for a full video.
-  const [mode, setMode] = useState(() => localStorage.getItem("app.mode") || "recap");
-  useEffect(() => localStorage.setItem("app.mode", mode), [mode]);
+  const [mode, setMode] = useState(() => (location.hash.startsWith("#shorts") ? "shorts" : load("app.mode", "recap")));
+  useEffect(() => save("app.mode", mode), [mode]);
   const ask = (opts) => new Promise((resolve) => setDialog({ danger: true, ...opts, resolve }));
   const closeDialog = (answer) => {
     dialog?.resolve(answer);
@@ -353,6 +347,7 @@ export default function App() {
     return w / wpsFor(cfg.langStyle) / (1 + (cfg.voiceSpeed ?? (ownPace(cfg.voice) ? 0 : 15)) / 100) + moments;
   }, [script, cfg.voiceSpeed, cfg.langStyle]);
 
+  const speakerCount = script ? script.scenes.reduce((a, s) => a + (s.clips || []).filter((c) => c.speaker).length, 0) : 0;
   const momentCount = script ? script.scenes.filter((s) => Number(s.movieMoment?.seconds) > 0).length : 0;
 
   const canScript = (srt.text || (meta.useOnline && meta.title)) && !busy;
@@ -367,7 +362,7 @@ export default function App() {
   const done = { 1: !!(movie && (srt.text || meta.useOnline)), 2: !!script, 3: !!script && (step === 4 || !!result), 4: !!result };
   const reachable = (id) => id <= 2 || !!script;
   // Which step a running job belongs to, so the sidebar can show its progress.
-  const busyStep = { transcribe: 1, script: 2, polish: 3, render: 4 }[busy];
+  const busyStep = { transcribe: 1, script: 2, polish: 3, speakers: 3, render: 4 }[busy];
   const nextStep = STEPS.find((s) => s.id > step && !done[s.id])?.id;
   const stepState = (id) =>
     id === step && mode === "recap" ? "current" : done[id] ? "done" : !reachable(id) ? "locked" : id === nextStep ? "next" : "todo";
@@ -422,6 +417,9 @@ export default function App() {
 
         <button className={`ghost modelsbtn chaptersbtn${mode === "chapters" ? " on" : ""}`} onClick={() => setMode(mode === "chapters" ? "recap" : "chapters")} title="Chapters, thumbnails and transcript for a full video">
           <Icon name="list" /> Chapters
+        </button>
+        <button className={`ghost modelsbtn chaptersbtn${mode === "shorts" ? " on" : ""}`} onClick={() => setMode(mode === "shorts" ? "recap" : "shorts")} title="A vertical Short from a talk, pitch or interview: cards, speaker framing, captions, name straps">
+          <Icon name="phone" /> Shorts v2
         </button>
         <button className="ghost modelsbtn" onClick={() => setModelsOpen(true)}>
           <Icon name="download" /> Models
@@ -492,6 +490,12 @@ export default function App() {
         {mode === "chapters" && (
           <Panel title="Chapters" sub="For a full video of your own: chapters with thumbnails and a transcript that follows along, ready to paste into YouTube.">
             <ChapterStudio cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} whisper={whisper} setError={setError} setNotice={setNotice} />
+          </Panel>
+        )}
+
+        {mode === "shorts" && (
+          <Panel title="Shorts v2" sub="A vertical Short from a talk, pitch, panel or interview: cards before and after, the speaker kept in frame, big captions and a name strap. Saved on this Mac.">
+            <ShortsStudio cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} whisper={whisper} setError={setError} setNotice={setNotice} />
           </Panel>
         )}
 
@@ -686,6 +690,7 @@ export default function App() {
                       <>
                         <option value="blur">Blurred background</option>
                         <option value="crop">Crop to fill</option>
+                        <option value="speaker">Follow the speaker</option>
                       </>
                     ) : (
                       <>
@@ -694,6 +699,9 @@ export default function App() {
                       </>
                     )}
                   </select>
+                  {cfg.aspect === "9:16" && cfg.fit === "speaker" && (
+                    <span className="hint">Keeps the person who is talking in frame, by finding faces in each clip. Shots with nobody clear to follow use the blurred background.</span>
+                  )}
                 </div>
                 <div className="field">
                   <label>Resolution</label>
@@ -726,6 +734,18 @@ export default function App() {
                     <input type="checkbox" checked={cfg.matchLength} onChange={setC("matchLength")} />
                     Speed up voice if longer than {cfg.targetMinutes} min
                   </label>
+                </div>
+                <div className="field">
+                  <label>Name tags</label>
+                  <label className="check tight">
+                    <input type="checkbox" checked={!!cfg.nameTags} onChange={setC("nameTags")} />
+                    Show who's speaking (name and company)
+                  </label>
+                  <span className="hint">
+                    {speakerCount
+                      ? `${speakerCount} clips have a speaker name. A tag shows for a few seconds when a new person starts talking.`
+                      : "Uses the speaker names in Edit scenes (Find who's speaking). No names yet, so no tags."}
+                  </span>
                 </div>
               </div>
               {cfg.targetMinutes > 3 && cfg.aspect === "9:16" && !cfg.shortsSplitSeconds && (

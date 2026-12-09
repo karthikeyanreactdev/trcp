@@ -11,6 +11,8 @@ export default defineConfig({
       "/api": `http://localhost:${process.env.API_PORT || 5174}`,
       "/files": `http://localhost:${process.env.API_PORT || 5174}`,
       "/chapter-files": `http://localhost:${process.env.API_PORT || 5174}`,
+      "/shorts-files": `http://localhost:${process.env.API_PORT || 5174}`,
+      "/shorts-tpl": `http://localhost:${process.env.API_PORT || 5174}`,
     },
   },
 });

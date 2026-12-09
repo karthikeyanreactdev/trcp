@@ -17,6 +17,10 @@ import { allVoices, synthesize } from "./tts.js";
 import { modelList, startModelDownload } from "./models.js";
 import { PARLER_PAGE, parlerStatus, saveHfToken, startHfLogin, startParlerDownload } from "./parler.js";
 import { rewriteScene, polishScript } from "./scene.js";
+import { labelSpeakers } from "./speakers.js";
+import { createShortsStore, draftShort, fillGraphics, renderShort, previewCard, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment } from "./shorts.js";
+import { styleList } from "./graphics.js";
+import { createTemplateStore } from "./card-templates.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
 import { ENGINES, availableEngines, runCli } from "./cli.js";
 
@@ -349,6 +353,17 @@ app.post("/api/script/polish", (req, res) => {
   res.json({ jobId: id });
 });
 
+// Name who is talking in every clip (talks, pitches, panels), from the transcript.
+app.post("/api/script/speakers", (req, res) => {
+  const b = req.body;
+  if (!b.script?.scenes?.length) return res.status(400).json({ error: "No script yet." });
+  const id = startJob("speakers", async (update) => {
+    update({ step: "The AI is working out who speaks in each clip", progress: 0.2 });
+    return labelSpeakers(b, (m) => update({ log: m }));
+  });
+  res.json({ jobId: id });
+});
+
 // Re-apply clip defaults after manual edits (e.g. user cleared clips of a scene).
 app.post("/api/script/normalise", (req, res) => {
   res.json(normaliseScript(req.body.script, { movieDuration: req.body.movieDuration }));
@@ -502,6 +517,135 @@ app.get("/api/chapters/:id/video", (req, res) => {
   }
 });
 app.use("/chapter-files", express.static(chapterStore.root));
+
+// ---------- What the page has open (step, script, settings…), kept on disk, not in the browser ----------
+const STATE_FILE = path.join(WORKSPACE, "state.json");
+const readState = () => {
+  try {
+    return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+  } catch {
+    return {};
+  }
+};
+app.get("/api/state", (_req, res) => res.json(readState()));
+app.put("/api/state/:key", (req, res) => {
+  const key = String(req.params.key);
+  if (!/^[\w.-]{1,60}$/.test(key)) return res.status(400).json({ error: "Bad key." });
+  const st = readState();
+  if (req.body.value === null || req.body.value === undefined) delete st[key];
+  else st[key] = req.body.value;
+  const tmp = `${STATE_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(st));
+  fs.renameSync(tmp, STATE_FILE); // never leaves a half-written file
+  res.json({ ok: true });
+});
+
+// ---------- Shorts v2: a vertical Short cut from a full video ----------
+// Everything is kept on disk in workspace/shorts/<id>/ (the browser stores nothing).
+const shortsStore = createShortsStore(path.join(WORKSPACE, "shorts"));
+const shortJobs = new Map();
+const shortJob = (id) => {
+  const j = shortJobs.get(id);
+  return j && jobs.get(j)?.status === "running" ? j : null;
+};
+const startShortJob = (id, kind, fn) => {
+  if (shortJob(id)) return { jobId: shortJob(id) };
+  const jobId = startJob(kind, fn);
+  shortJobs.set(id, jobId);
+  return { jobId };
+};
+app.get("/api/shorts", chapterRoute(() => shortsStore.list()));
+app.post("/api/shorts", chapterRoute((req) => shortsStore.create(req.body.path, req.body.name)));
+app.get("/api/shorts/:id/cues", chapterRoute((req) => shortsStore.cues(req.params.id)));
+app.get("/api/shorts/:id", chapterRoute((req) => {
+  const p = shortsStore.get(req.params.id);
+  const jobId = shortJob(p.id);
+  return { ...p, job: jobId ? { id: jobId, kind: jobs.get(jobId)?.kind } : null };
+}));
+app.get("/api/shorts/:id/transcript", chapterRoute((req) => ({ text: shortsStore.load(req.params.id).srtText || "" })));
+app.patch("/api/shorts/:id", chapterRoute((req) => shortsStore.rename(req.params.id, req.body.title)));
+app.delete("/api/shorts/:id", chapterRoute((req) => (shortsStore.remove(req.params.id), { ok: true })));
+app.put("/api/shorts/:id/transcript", chapterRoute((req) => shortsStore.setTranscript(req.params.id, req.body.name, String(req.body.text || ""))));
+app.put("/api/shorts/:id/short", chapterRoute((req) => shortsStore.setShort(req.params.id, req.body.short)));
+app.post("/api/shorts/:id/asset", chapterRoute((req) => shortsStore.addAsset(req.params.id, req.body.name, req.body.data)));
+// Card designs: built-in covers plus the user's own saved templates.
+const cardTemplates = createTemplateStore(path.join(WORKSPACE, "shorts-templates"));
+app.get("/api/shorts-templates", chapterRoute(() => cardTemplates.list()));
+app.post("/api/shorts-templates", chapterRoute((req) => {
+  const p = shortsStore.load(req.body.projectId);
+  return cardTemplates.save(shortsStore.dirOf(p.id), req.body);
+}));
+app.patch("/api/shorts-templates/:tid", chapterRoute((req) => (cardTemplates.rename(req.params.tid, req.body.name), { ok: true })));
+app.delete("/api/shorts-templates/:tid", chapterRoute((req) => (cardTemplates.remove(req.params.tid), { ok: true })));
+app.use("/shorts-tpl", express.static(cardTemplates.files));
+// Use a template in a project: its pictures are copied into the project.
+app.post("/api/shorts/:id/apply-template", chapterRoute((req) => cardTemplates.copyIntoProject(req.body.card || {}, shortsStore.dirOf(shortsStore.load(req.params.id).id))));
+app.get("/api/shorts/:id/frame", async (req, res) => {
+  try {
+    const p = shortsStore.load(req.params.id);
+    res.sendFile(await frameAt(p, shortsStore.dirOf(p.id), req.query.t));
+  } catch {
+    res.status(404).end();
+  }
+});
+app.get("/api/shorts-styles", chapterRoute(() => styleList()));
+// Clears earlier style previews, then renders a new one (a few seconds of video and 3 stills).
+app.post("/api/shorts/:id/style-preview", chapterRoute(async (req) => {
+  const dir = shortsStore.dirOf(req.params.id);
+  const pv = path.join(dir, "previews");
+  for (const f of (fs.existsSync(pv) ? fs.readdirSync(pv, { withFileTypes: true }) : []).filter((d) => d.isDirectory() && d.name.startsWith("style-"))) fs.rmSync(path.join(dir, "previews", f.name), { recursive: true, force: true });
+  return previewStyle(shortsStore.load(req.params.id), dir, req.body.look || {});
+}));
+app.post("/api/shorts/:id/card-preview", chapterRoute((req) => previewCard(shortsStore.load(req.params.id), shortsStore.dirOf(req.params.id), req.body.card || {}, req.body.look || {})));
+app.delete("/api/shorts/:id/renders/:rid", chapterRoute((req) => shortsStore.removeRender(req.params.id, req.params.rid)));
+app.post("/api/shorts/:id/transcribe", chapterRoute((req) => {
+  const p = shortsStore.load(req.params.id);
+  if (!fs.existsSync(p.videoPath)) throw new Error("The video file is missing.");
+  return startShortJob(p.id, "shorts-transcribe", async (update) => {
+    const r = await transcribeMovie(p.videoPath, { language: req.body.language || "", update });
+    return shortsStore.setTranscript(p.id, `Whisper (${r.language})`, r.srtText);
+  });
+}));
+app.post("/api/shorts/:id/draft", chapterRoute((req) => {
+  const p = shortsStore.load(req.params.id);
+  return startShortJob(p.id, "shorts-draft", async (update) => {
+    const short = await draftShort(p, req.body, update);
+    return shortsStore.setShort(p.id, short);
+  });
+}));
+app.post("/api/shorts/:id/fill-graphics", chapterRoute((req) => {
+  const p = shortsStore.load(req.params.id);
+  return startShortJob(p.id, "shorts-graphics", async (update) => {
+    const short = await fillGraphics(p, req.body, update);
+    return shortsStore.setShort(p.id, short);
+  });
+}));
+// The clip editor (like Edit scenes): one clip's text by AI (answers directly), and jobs that
+// change the clips (speakers, narration flow, a new clip found by description).
+app.post("/api/shorts/:id/clip-ai", chapterRoute((req) => rewriteClipText(shortsStore.load(req.params.id), req.body)));
+for (const [route, kind, fn] of [["find-speakers", "shorts-speakers", findClipSpeakers], ["polish", "shorts-polish", polishClips], ["find-moment", "shorts-moment", findMoment]]) {
+  app.post(`/api/shorts/:id/${route}`, chapterRoute((req) => {
+    const p = shortsStore.load(req.params.id);
+    return startShortJob(p.id, kind, async (update) => shortsStore.setShort(p.id, await fn(p, req.body, update)));
+  }));
+}
+app.post("/api/shorts/:id/render", chapterRoute((req) => {
+  const p = shortsStore.load(req.params.id);
+  return startShortJob(p.id, "shorts-render", async (update) => {
+    const r = await renderShort(shortsStore.load(p.id), shortsStore.dirOf(p.id), update);
+    return shortsStore.addRender(p.id, r);
+  });
+}));
+app.get("/api/shorts/:id/video", (req, res) => {
+  try {
+    const p = shortsStore.load(req.params.id);
+    if (!fs.existsSync(p.videoPath)) return res.status(404).end();
+    res.sendFile(p.videoPath);
+  } catch {
+    res.status(404).end();
+  }
+});
+app.use("/shorts-files", express.static(shortsStore.root));
 
 // Production: serve the built React app.
 const dist = path.join(ROOT, "dist");

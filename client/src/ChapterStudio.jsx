@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
+import { getItem, setItem } from "./store.js";
 import { EnginePicker, JobStatus, MovieSource } from "./App.jsx";
 import { Chapters, ytTime } from "./Chapters.jsx";
 import { Transcript } from "./Transcript.jsx";
@@ -22,13 +23,13 @@ const LANGS = [
 
 export function ChapterStudio({ cfg, setCfg, engines, ollama, whisper, setError, setNotice }) {
   const [projects, setProjects] = useState([]);
-  const [openId, setOpenId] = useState(() => localStorage.getItem("chapters.open") || null);
+  const [openId, setOpenId] = useState(() => getItem("chapters.open") || null);
   const refresh = () => api.get("/api/chapters").then(setProjects).catch(() => {});
   useEffect(() => {
     refresh();
   }, [openId]);
   useEffect(() => {
-    openId ? localStorage.setItem("chapters.open", openId) : localStorage.removeItem("chapters.open");
+    setItem("chapters.open", openId || null);
   }, [openId]);
 
   async function create(m) {

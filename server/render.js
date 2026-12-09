@@ -5,6 +5,15 @@ import path from "node:path";
 import { ownPaceVoice, synthesize } from "./tts.js";
 import { concatAudio, concatCopy, duration, probe, run } from "./ffmpeg.js";
 import { buildSrt, tsToSeconds } from "./srt.js";
+import { spawn } from "node:child_process";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PY = path.join(ROOT, "tts-env", "bin", "python");
+const FACE_MODEL = path.join(os.homedir(), ".cache", "recap-faces", "face_detection_yunet_2023mar.onnx");
+const FONT_BOLD = "/System/Library/Fonts/Supplemental/Arial Bold.ttf";
+const FONT_ANY = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"; // names in Tamil and other scripts
 
 const TAIL = 0.4; // seconds of breathing room after each scene's narration
 
@@ -24,7 +33,7 @@ export function narrationScenes(script) {
 // Stretch or shrink the chosen clips so they last exactly `need` seconds.
 export function planClips(clips, need, movieDur) {
   let list = clips
-    .map((c) => ({ start: Math.max(0, c.start), end: Math.min(c.end, movieDur || c.end) }))
+    .map((c) => ({ start: Math.max(0, c.start), end: Math.min(c.end, movieDur || c.end), speaker: c.speaker || "" }))
     .filter((c) => c.end - c.start > 0.5)
     .sort((a, b) => a.start - b.start);
   if (!list.length) list = [{ start: 0, end: Math.min(need, movieDur || need) }];
@@ -32,13 +41,13 @@ export function planClips(clips, need, movieDur) {
   const total = list.reduce((a, c) => a + (c.end - c.start), 0);
   if (total > need) {
     const k = need / total;
-    list = list.map((c) => ({ start: c.start, end: c.start + (c.end - c.start) * k }));
+    list = list.map((c) => ({ ...c, end: c.start + (c.end - c.start) * k }));
     // Very short pieces look like flicker; drop pieces under 1s when there are several.
     if (list.length > 1) {
       const kept = list.filter((c) => c.end - c.start >= 1);
       if (kept.length) {
         const t2 = kept.reduce((a, c) => a + (c.end - c.start), 0);
-        list = kept.map((c) => ({ start: c.start, end: c.start + (c.end - c.start) * (need / t2) }));
+        list = kept.map((c) => ({ ...c, end: c.start + (c.end - c.start) * (need / t2) }));
       }
     }
   } else if (total < need) {
@@ -55,11 +64,34 @@ export function planClips(clips, need, movieDur) {
       list[0].start = Math.max(0, list[0].start - deficit);
     }
   }
-  return list.map((c) => ({ start: c.start, len: Math.max(0.5, c.end - c.start) }));
+  return list.map((c) => ({ start: c.start, len: Math.max(0.5, c.end - c.start), speaker: c.speaker || "" }));
 }
 
-function fitFilter(inLabel, outLabel, aspect, fit, W, H, tag) {
-  if (aspect === "9:16" && fit === "blur") {
+// x position (pixels) of a 9:16 window that follows the speaker: a piecewise-linear path
+// through the face positions found by scripts/faces.py, kept inside the picture.
+function followExpr(track, W) {
+  const pts = [];
+  track.t.forEach((t, k) => {
+    const x = track.x[k];
+    // keep only the points where the path bends
+    if (k === 0 || k === track.t.length - 1 || x !== track.x[k - 1] || x !== track.x[k + 1]) pts.push([t, x]);
+  });
+  const at = (k) => `(${pts[k][1]}*iw-${W / 2})`;
+  let e = at(pts.length - 1);
+  for (let k = pts.length - 2; k >= 0; k--) {
+    const [t0, x0] = pts[k];
+    const [t1, x1] = pts[k + 1];
+    const seg = x0 === x1 ? at(k) : `(${x0}+(${x1 - x0})*(t-${t0})/${Math.max(0.01, t1 - t0)})*iw-${W / 2}`;
+    e = `if(lt(t,${t1}),${seg},${e})`;
+  }
+  return `max(0,min(iw-${W},${e}))`;
+}
+
+function fitFilter(inLabel, outLabel, aspect, fit, W, H, tag, track) {
+  if (aspect === "9:16" && fit === "speaker" && track && !track.wide) {
+    return `[${inLabel}]scale=-2:${H},crop=${W}:${H}:x='${followExpr(track, W)}':y=0,fps=30,setsar=1,format=yuv420p[${outLabel}]`;
+  }
+  if (aspect === "9:16" && (fit === "blur" || fit === "speaker")) {
     const w4 = Math.round(W / 4 / 2) * 2;
     const h4 = Math.round(H / 4 / 2) * 2;
     return (
@@ -80,6 +112,54 @@ const ENCODE = [
   "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
 ];
 
+// Lower-third name tag ("Priya Raman" / "GXS Bank") for the first seconds of a clip where a
+// new person starts talking. Text goes through files so names need no escaping.
+async function nameTag(speaker, outFile, k, W, H) {
+  const [name, ...rest] = String(speaker).split(",");
+  const role = rest.join(",").trim();
+  const base = outFile.replace(/\.mp4$/, "");
+  await fs.writeFile(`${base}_n${k}.txt`, name.trim());
+  if (role) await fs.writeFile(`${base}_r${k}.txt`, role);
+  const font = (t) => (/^[\x00-\x7F]*$/.test(t) ? FONT_BOLD : FONT_ANY);
+  const vertical = H > W;
+  const size = Math.round((vertical ? W : H) / (vertical ? 19 : 22));
+  const x = Math.round(W * (vertical ? 0.06 : 0.045));
+  const y = Math.round(H * (vertical ? 0.77 : 0.78));
+  const show = "enable='lt(t,4.5)':alpha='if(lt(t,0.35),t/0.35,if(gt(t,4.1),(4.5-t)/0.4,1))'";
+  let tag =
+    `drawtext=fontfile='${font(name)}':textfile='${base}_n${k}.txt':fontsize=${size}:fontcolor=white:` +
+    `box=1:boxcolor=black@0.62:boxborderw=${Math.round(size * 0.35)}:x=${x}:y=${y}:${show}`;
+  if (role) {
+    const rs = Math.round(size * 0.62);
+    tag +=
+      `,drawtext=fontfile='${font(role)}':textfile='${base}_r${k}.txt':fontsize=${rs}:fontcolor=0xF2C46D:` +
+      `box=1:boxcolor=black@0.62:boxborderw=${Math.round(size * 0.3)}:x=${x}:y=${y + Math.round(size * 1.55)}:${show}`;
+  }
+  return tag;
+}
+
+// Where the speaking person is in every clip (scripts/faces.py), for 9:16 "follow the speaker".
+export function findFaces(moviePath, clips) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(PY, [path.join(ROOT, "scripts", "faces.py")], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    p.on("error", reject);
+    p.on("close", (code) => {
+      try {
+        const r = JSON.parse(out);
+        if (r.error) return reject(new Error(r.error));
+        resolve(r);
+      } catch {
+        reject(new Error(`Finding faces failed (${code}): ${err.split("\n").filter((l) => !/WARN/.test(l)).slice(-3).join(" ")}`));
+      }
+    });
+    p.stdin.end(JSON.stringify({ video: moviePath, model: FACE_MODEL, clips: clips.map((c) => ({ start: c.start, len: c.len })), step: 0.5 }));
+  });
+}
+
 // A scene's "movie moment": after the voice-over, the movie plays with its own sound
 // for a few seconds (a punch dialogue, a song line). Returns the clip to play, or null.
 export function movieMoment(scene, clips, movieDur) {
@@ -95,7 +175,7 @@ export function movieMoment(scene, clips, movieDur) {
   return { start, len };
 }
 
-export async function renderSegment({ moviePath, movieInfo, clips, narrationWav, need, outFile, cfg, moment }) {
+export async function renderSegment({ moviePath, movieInfo, clips, narrationWav, need, outFile, cfg, moment, tracks = [] }) {
   const [W, H] = SIZES[cfg.aspect][cfg.resolution];
   const fade = Math.max(0.05, Number(cfg.momentFade ?? 0.8));
   const total = need + (moment ? moment.len : 0);
@@ -106,10 +186,13 @@ export async function renderSegment({ moviePath, movieInfo, clips, narrationWav,
   args.push("-i", narrationWav);
 
   const f = [];
-  clips.forEach((_, k) => {
-    f.push(fitFilter(`${k}:v`, `v${k}`, cfg.aspect, cfg.fit, W, H, k));
+  for (let k = 0; k < clips.length; k++) {
+    const c = clips[k];
+    const tag = cfg.nameTags && c.tag ? await nameTag(c.speaker, outFile, k, W, H) : "";
+    f.push(fitFilter(`${k}:v`, tag ? `f${k}` : `v${k}`, cfg.aspect, cfg.fit, W, H, k, tracks[k]));
+    if (tag) f.push(`[f${k}]${tag}[v${k}]`);
     if (movieInfo.hasAudio) f.push(`[${k}:a]aresample=48000,aformat=channel_layouts=stereo[a${k}]`);
-  });
+  }
   if (movieInfo.hasAudio) {
     f.push(`${clips.map((_, k) => `[v${k}][a${k}]`).join("")}concat=n=${clips.length}:v=1:a=1[vc][ac]`);
     // Movie sound sits low under the voice, then rises to full for the movie moment.
@@ -177,6 +260,7 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
     aspect: "16:9",
     resolution: 1080,
     fit: "pad",
+    nameTags: false,
     bgVolume: 0.12,
     narrationGain: 1.5,
     targetSeconds: 480,
@@ -257,14 +341,44 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
   }
 
   // 2. One video segment per scene.
+  const plans = scenes.map((sc, i) => {
+    const need = audio[i].dur + TAIL;
+    const clips = planClips(sc.clips, need, movieInfo.duration);
+    return { need, clips, moment: movieMoment(sc, clips, movieInfo.duration) };
+  });
+  // Name tags: only where a different person starts talking, not on every clip.
+  let lastSpeaker = "";
+  for (const pl of plans)
+    for (const c of pl.clips) {
+      c.tag = !!c.speaker && c.speaker !== lastSpeaker;
+      lastSpeaker = c.speaker || lastSpeaker;
+    }
+  // Follow the speaker (9:16): find the faces in every clip once, before cutting.
+  let faceTracks = null;
+  if (cfg.aspect === "9:16" && cfg.fit === "speaker") {
+    update({ step: "Finding the speaker in each clip", progress: 0.33 });
+    const all = plans.flatMap((pl) => [...pl.clips, ...(pl.moment ? [pl.moment] : [])]);
+    try {
+      const t = await findFaces(moviePath, all);
+      faceTracks = [];
+      let k = 0;
+      for (const pl of plans) {
+        const n2 = pl.clips.length + (pl.moment ? 1 : 0);
+        faceTracks.push(t.slice(k, k + n2));
+        k += n2;
+      }
+      const followed = t.filter((x) => !x.wide).length;
+      update({ log: `Following the speaker in ${followed} of ${t.length} clips; the rest show the whole frame.` });
+    } catch (e) {
+      update({ log: `Couldn't find faces (${e.message}); using the blurred-edges fit instead.` });
+    }
+  }
   const segs = [];
   for (let i = 0; i < n; i++) {
     update({ step: `Cutting clips: scene ${i + 1}/${n}`, progress: 0.35 + 0.55 * (i / n) });
-    const need = audio[i].dur + TAIL;
-    const clips = planClips(scenes[i].clips, need, movieInfo.duration);
-    const moment = movieMoment(scenes[i], clips, movieInfo.duration);
+    const { need, clips, moment } = plans[i];
     const seg = path.join(work, `seg_${String(i).padStart(3, "0")}.mp4`);
-    await renderSegment({ moviePath, movieInfo, clips, narrationWav: audio[i].wav, need, outFile: seg, cfg, moment });
+    await renderSegment({ moviePath, movieInfo, clips, narrationWav: audio[i].wav, need, outFile: seg, cfg, moment, tracks: faceTracks?.[i] || [] });
     segs.push({ file: seg, dur: await duration(seg) });
   }
 

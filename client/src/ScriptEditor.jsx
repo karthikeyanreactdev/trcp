@@ -90,6 +90,16 @@ export function ScriptEditor({ script, setScript, undo, canUndo, estSeconds, tar
 
   const polish = () =>
     runJob("polish", "/api/script/polish", { ...ai, script }, (r) => setScript(r.script));
+  const findSpeakers = () =>
+    runJob("speakers", "/api/script/speakers", { ...ai, script }, (r) => setScript(r.script));
+  // Fixing a name's spelling once fixes it in every clip where that person speaks.
+  const renameSpeaker = (from, to) =>
+    setScript(
+      { ...script, scenes: script.scenes.map((sc) => ({ ...sc, clips: (sc.clips || []).map((c) => (c.speaker === from ? { ...c, speaker: to } : c)) })) },
+      { undoable: true }
+    );
+  const hasSpeakers = script.scenes.some((s) => (s.clips || []).some((c) => c.speaker));
+  const showSpeakers = hasSpeakers || String(ai?.style || "").startsWith("conversation");
 
   const aiBusy = aiAt !== null || !!busy;
 
@@ -125,13 +135,18 @@ export function ScriptEditor({ script, setScript, undo, canUndo, estSeconds, tar
           <button className="ghost sm" onClick={undo} disabled={!canUndo || aiBusy} title="Undo last change">
             <Icon name="undo" /> Undo
           </button>
+          {showSpeakers && (
+            <button className="ghost sm" onClick={findSpeakers} disabled={aiBusy || !ai?.srtText} title={ai?.srtText ? "The AI reads the transcript and names who is talking in every clip" : "Needs the subtitles or transcript from step 1"}>
+              <Icon name="mic" /> {busy === "speakers" ? "Finding speakers…" : hasSpeakers ? "Find speakers again" : "Find who's speaking"}
+            </button>
+          )}
           <button className="sm" onClick={polish} disabled={aiBusy} title="Rewrite all scenes so the story flows as one">
             <Icon name="sparkle" /> {busy === "polish" ? "Polishing…" : "Polish story flow"}
           </button>
         </div>
       </div>
       {finding && <FindReplace script={script} setScript={setScript} onClose={() => setFinding(false)} disabled={aiBusy} />}
-      {busy === "polish" && job && <JobStatus job={job} />}
+      {(busy === "polish" || busy === "speakers") && job && <JobStatus job={job} />}
 
       <div className="card bookend">
         <label>Opening hook</label>
@@ -178,6 +193,7 @@ export function ScriptEditor({ script, setScript, undo, canUndo, estSeconds, tar
               onBlur={() => setScript({ ...script }, { undoable: true })}
             />
             <ClipField clips={s.clips} onChange={(clips) => updScene(i, { clips })} movieDuration={movieDuration} />
+            {showSpeakers && <SpeakerField clips={s.clips} onChange={(clips) => updScene(i, { clips })} onRenameAll={renameSpeaker} />}
             <MomentField moment={s.movieMoment} onChange={(movieMoment) => updScene(i, { movieMoment })} movieDuration={movieDuration} />
 
             {openTools === i && (
@@ -317,8 +333,60 @@ function ClipField({ clips, onChange, movieDuration }) {
   return (
     <div className="clips">
       <label>Clips shown <span className="muted">HH:MM:SS-HH:MM:SS, comma separated</span></label>
-      <input value={text} onChange={(e) => setText(e.target.value)} onBlur={() => onChange(textToClips(text))} className={bad ? "bad" : ""} />
+      <input
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={() => {
+          // Keep each clip's speaker name when its times are edited (same start, or same position).
+          const old = clips || [];
+          onChange(
+            textToClips(text).map((c, k) => {
+              const was = old.find((o) => Math.abs(o.start - c.start) < 0.5) || old[k];
+              return was?.speaker ? { ...c, speaker: was.speaker } : c;
+            })
+          );
+        }}
+        className={bad ? "bad" : ""}
+      />
     </div>
+  );
+}
+
+// Who is talking in each clip (talks, pitches, panels). Shown as a name tag in the video
+// when "Name tags" is on in Voice & video. Write it as "Name, role or company".
+function SpeakerField({ clips, onChange, onRenameAll }) {
+  const list = clips || [];
+  if (!list.length) return null;
+  return (
+    <div className="speakers">
+      <label title="Fixing a name changes it in every clip where it appears. To give one clip a different person, clear it first, then type the new name.">
+        Who's speaking <span className="muted">Name, company · fixing a name fixes it everywhere</span>
+      </label>
+      <div className="spklist">
+        {list.map((c, k) => (
+          <SpeakerInput
+            key={`${c.start}-${k}`}
+            at={fmt(c.start)}
+            value={c.speaker || ""}
+            onSave={(v) =>
+              c.speaker && v
+                ? onRenameAll(c.speaker, v)
+                : onChange(list.map((x, j) => (j === k ? (v ? { ...x, speaker: v } : (({ speaker, ...rest }) => rest)(x)) : x)))
+            }
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+function SpeakerInput({ at, value, onSave }) {
+  const [v, setV] = useState(value);
+  useEffect(() => setV(value), [value]);
+  return (
+    <span className={`spk${v ? " on" : ""}`}>
+      <small>{at}</small>
+      <input value={v} placeholder="—" onChange={(e) => setV(e.target.value)} onBlur={() => v.trim() !== value && onSave(v.trim())} />
+    </span>
   );
 }
 

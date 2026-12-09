@@ -17,7 +17,7 @@ export const langName = (langStyle) => (langStyle === "english" ? "English" : "T
 const SceneSchema = z.object({
   heading: z.string(),
   narration: z.string(),
-  clips: z.array(z.object({ start: z.string(), end: z.string() })),
+  clips: z.array(z.object({ start: z.string(), end: z.string(), speaker: z.string().optional() })),
 });
 
 const ScriptSchema = z.object({
@@ -56,7 +56,11 @@ export const jsonSchema = {
               type: "object",
               additionalProperties: false,
               required: ["start", "end"],
-              properties: { start: { type: "string" }, end: { type: "string" } },
+              properties: {
+                start: { type: "string" },
+                end: { type: "string" },
+                speaker: { type: "string", description: "Talks and events only: who is speaking in this clip, as \"Name, role or company\"; empty if unknown." },
+              },
             },
           },
         },
@@ -222,6 +226,11 @@ function buildRequest(opts) {
     parts.push(`No subtitles are available, so return an empty clips array for every scene; the editor will place clips automatically in story order.`);
   }
   if (notes) parts.push(`Extra instructions from the creator: ${notes}`);
+  if (isEvent && cues.length) {
+    parts.push(
+      `For each clip also give "speaker": who is talking in that clip, as "Name, role or company" (for example "Priya Raman, GXS Bank" or "Moderator"), worked out from introductions and context in the subtitles. Use exactly the same spelling every time the same person appears. Leave it empty ("") if nobody can be identified or only a slide is shown.`
+    );
+  }
   if (opts.searchInChat) {
     parts.push(
       `Before writing, search the web (Wikipedia and other reliable sources) for the complete plot of this movie, including the ending, and base the story on it${
@@ -234,7 +243,7 @@ function buildRequest(opts) {
   return { userText: parts.join("\n\n"), words, sceneCount, hasSrt: cues.length > 0 };
 }
 
-const jsonExample = (langStyle) => {
+const jsonExample = (langStyle, event = false) => {
   const en = langStyle === "english";
   return `{
   "movie_title": "...",
@@ -243,7 +252,7 @@ const jsonExample = (langStyle) => {
     {
       "heading": "Short English label",
       "narration": "${en ? "Narration for this scene in English..." : "இந்த காட்சிக்கான தமிழ் விவரிப்பு..."}",
-      "clips": [{ "start": "00:05:12", "end": "00:05:20" }]
+      "clips": [{ "start": "00:05:12", "end": "00:05:20"${event ? ', "speaker": "Name, company"' : ""} }]
     }
   ],
   "outro": "${en ? "Closing line in English..." : "தமிழில் முடிவு வரி..."}",
@@ -260,7 +269,7 @@ ${userText}
 
 OUTPUT FORMAT
 Reply with ONLY one JSON object, inside a single \`\`\`json code block, no other text. Use exactly this shape:
-${jsonExample(opts.langStyle)}
+${jsonExample(opts.langStyle, kindOf(opts.style) !== "movie")}
 Write the whole script in one reply; do not stop early or ask questions.`;
 }
 
@@ -316,13 +325,15 @@ export function countWords(script) {
 // Convert clip times to seconds, clamp to the movie, and fill in clips when none were given.
 export function normaliseScript(script, { movieDuration }) {
   const D = movieDuration || 0;
+  // Keep everything else on a scene (movie moments, speaker names) through edits.
   const scenes = script.scenes.map((s) => ({
+    ...s,
     heading: s.heading,
     narration: s.narration,
     clips: (s.clips || [])
-      .map((c) => ({ start: tsToSeconds(c.start), end: tsToSeconds(c.end) }))
+      .map((c) => ({ start: tsToSeconds(c.start), end: tsToSeconds(c.end), ...(c.speaker ? { speaker: String(c.speaker).trim() } : {}) }))
       .filter((c) => Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > c.start)
-      .map((c) => (D ? { start: Math.min(c.start, D - 1), end: Math.min(c.end, D) } : c)),
+      .map((c) => (D ? { ...c, start: Math.min(c.start, D - 1), end: Math.min(c.end, D) } : c)),
   }));
 
   // Scenes without clips: spread them over the movie in story order,
