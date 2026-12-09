@@ -24,12 +24,26 @@ export const api = {
     }),
   post: (url, body) =>
     fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(json),
+  get: (url) => fetch(url).then(json),
+  del: (url) => fetch(url, { method: "DELETE" }).then(json),
+  patch: (url, body) =>
+    fetch(url, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(json),
+  put: (url, body) =>
+    fetch(url, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(json),
   job: (id) => fetch(`/api/jobs/${id}`).then(json),
 };
 
 export async function waitForJob(id, onUpdate) {
   for (;;) {
-    const job = await api.job(id);
+    let job;
+    try {
+      job = await api.job(id);
+    } catch (e) {
+      // The server keeps jobs in memory: after it restarts, the job is gone.
+      if (/No such job/.test(e.message))
+        throw new Error("The app's server restarted, so this job stopped. Start it again: voiced scenes are saved and won't be voiced twice.");
+      throw e;
+    }
     onUpdate(job);
     if (job.status === "done") return job.result;
     if (job.status === "error") throw new Error(job.error);

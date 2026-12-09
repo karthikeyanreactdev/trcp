@@ -2,8 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
 import { ScriptEditor } from "./ScriptEditor.jsx";
+import { toSrt } from "./subs.js";
+import { ChapterStudio } from "./ChapterStudio.jsx";
+import { LanguagePicker } from "./LanguagePicker.jsx";
 
 export const WPS = 1.6; // Tamil words spoken per second at normal speed (estimate)
+export const wpsFor = (langStyle) => (langStyle === "english" ? 2.4 : WPS); // English is faster in words
 
 const DEFAULT_CFG = {
   targetMinutes: 8,
@@ -22,12 +26,20 @@ const DEFAULT_CFG = {
 };
 const EMPTY_META = { title: "", year: "", language: "Tamil", useOnline: false, notes: "" };
 
+// [value sent to the AI, label]. "conversation-…" values switch the AI to retelling an event
+// (a talk, or a moderator with speakers) instead of a movie story.
 const TONES = [
-  "engaging and suspenseful, like a friend telling the story",
-  "dramatic and cinematic",
-  "light and funny",
-  "calm and documentary-like",
+  ["engaging and suspenseful, like a friend telling the story", "Engaging and suspenseful"],
+  ["dramatic and cinematic", "Dramatic and cinematic"],
+  ["light and funny", "Light and funny"],
+  ["calm and documentary-like", "Calm, documentary-like"],
+  ["conversation-talk", "Conversation · single presentation"],
+  ["conversation-panel", "Conversation · moderator & speakers"],
 ];
+const TONE_NOTES = {
+  "conversation-talk": "A narrator retells one person's talk or presentation: who they are, each main point, the examples and numbers, and the conclusion.",
+  "conversation-panel": "A narrator retells a discussion: who the moderator and speakers are, what's asked, how each one answers, and where they agree or differ.",
+};
 
 const STEPS = [
   { id: 1, label: "Movie & story", icon: "source" },
@@ -35,6 +47,29 @@ const STEPS = [
   { id: 3, label: "Edit scenes", icon: "edit" },
   { id: 4, label: "Voice & video", icon: "mic" },
 ];
+
+// Parler and Gemini voices have no speed setting of their own (speed is applied afterwards),
+// so they default to 0%; Edge voices sound best a little faster than normal.
+const ownPace = (v) => typeof v === "string" && (v.startsWith("parler:") || v.startsWith("gemini:"));
+
+// Rough Gemini voice cost for a script, in rupees. Google charges for the audio it returns:
+// US$0.00225 per 10 s until 31 Dec 2026, US$0.0045 from 1 Jan 2027 (Flash TTS, paid tier).
+// Text input costs almost nothing. One request per scene (two for a very long scene); the
+// hook is spoken with the first scene and the outro with the last, as the render does.
+const INR_PER_USD = 90; // approximate; the bill shows the real rupee amount
+function geminiEstimate(script, now = new Date()) {
+  const narr = script.scenes.map((s) => s.narration || "");
+  if (narr.length) {
+    narr[0] = `${script.hook || ""} ${narr[0]}`;
+    narr[narr.length - 1] += ` ${script.outro || ""}`;
+  }
+  const requests = narr.reduce((n, t) => n + Math.max(1, Math.ceil(t.length / 1500)), 0);
+  const seconds = narr.reduce((a, t) => a + words(t), 0) / WPS; // Gemini speaks at its own pace
+  const usdPer10s = now < new Date("2027-01-01T00:00:00") ? 0.00225 : 0.0045;
+  const inr = (seconds / 10) * usdPer10s * INR_PER_USD;
+  return { requests, inr, inrGst: inr * 1.18 };
+}
+const rupees = (x) => (x < 1 ? `₹${x.toFixed(2)}` : `₹${Math.round(x)}`);
 
 function load(key, fallback) {
   try {
@@ -84,6 +119,9 @@ export default function App() {
   const [storage, setStorage] = useState(null);
   const [dialog, setDialog] = useState(null);
   const [modelsOpen, setModelsOpen] = useState(false);
+  // Which tool is open: the recap steps, or YouTube chapters for a full video.
+  const [mode, setMode] = useState(() => localStorage.getItem("app.mode") || "recap");
+  useEffect(() => localStorage.setItem("app.mode", mode), [mode]);
   const ask = (opts) => new Promise((resolve) => setDialog({ danger: true, ...opts, resolve }));
   const closeDialog = (answer) => {
     dialog?.resolve(answer);
@@ -153,7 +191,8 @@ export default function App() {
     setBusy(label);
     setJob(null);
     try {
-      const { jobId } = await api.post(url, body);
+      const { jobId, already } = await api.post(url, body);
+      if (already) setNotice("A render is already running. Showing its progress instead of starting another.");
       const r = await waitForJob(jobId, setJob);
       onDone(r);
     } catch (err) {
@@ -271,28 +310,57 @@ export default function App() {
       }
     );
 
+  const onRendered = (r) => {
+    setResult(r);
+    setRunId(r.base.split("/").filter(Boolean).pop());
+  };
+  // After a reload (or in another tab), pick up a render that is still running on the server
+  // instead of showing an idle page that invites a second, duplicate render.
+  useEffect(() => {
+    let stop = false;
+    fetch("/api/render/active")
+      .then((r) => r.json())
+      .then(async ({ jobId }) => {
+        if (!jobId || stop) return;
+        setBusy("render");
+        if (script) setStep(4); // the sidebar shows the progress either way
+        try {
+          onRendered(await waitForJob(jobId, (j) => !stop && setJob(j)));
+        } catch (e) {
+          if (!stop) setError(e.message);
+        } finally {
+          if (!stop) setBusy("");
+        }
+      })
+      .catch(() => {});
+    return () => {
+      stop = true;
+    };
+  }, []);
+
   const render = () =>
     runJob(
       "render",
       "/api/render",
       { moviePath: movie.path, script, config: { ...cfg, targetSeconds: Math.round(cfg.targetMinutes * 60) } },
-      (r) => {
-        setResult(r);
-        setRunId(r.base.split("/").filter(Boolean).pop());
-      }
+      onRendered
     );
 
   const estSeconds = useMemo(() => {
     if (!script) return 0;
     const w = words(script.hook) + words(script.outro) + script.scenes.reduce((a, s) => a + words(s.narration), 0);
-    return w / WPS / (1 + (cfg.voiceSpeed ?? 15) / 100);
-  }, [script, cfg.voiceSpeed]);
+    const moments = script.scenes.reduce((a, s) => a + (Number(s.movieMoment?.seconds) || 0), 0);
+    return w / wpsFor(cfg.langStyle) / (1 + (cfg.voiceSpeed ?? (ownPace(cfg.voice) ? 0 : 15)) / 100) + moments;
+  }, [script, cfg.voiceSpeed, cfg.langStyle]);
+
+  const momentCount = script ? script.scenes.filter((s) => Number(s.movieMoment?.seconds) > 0).length : 0;
 
   const canScript = (srt.text || (meta.useOnline && meta.title)) && !busy;
   const ai = {
     engine: cfg.engine,
     ollamaModel: cfg.ollamaModel,
     langStyle: cfg.langStyle,
+    style: cfg.style,
     srtText: srt.text,
     movieDuration: movie?.duration,
   };
@@ -302,15 +370,15 @@ export default function App() {
   const busyStep = { transcribe: 1, script: 2, polish: 3, render: 4 }[busy];
   const nextStep = STEPS.find((s) => s.id > step && !done[s.id])?.id;
   const stepState = (id) =>
-    id === step ? "current" : done[id] ? "done" : !reachable(id) ? "locked" : id === nextStep ? "next" : "todo";
-  const STATE_TEXT = { current: "You are here", done: "Completed", next: "Next", locked: "Locked", todo: "To do" };
+    id === step && mode === "recap" ? "current" : done[id] ? "done" : !reachable(id) ? "locked" : id === nextStep ? "next" : "todo";
+  const STATE_TEXT = { current: "Open", done: "Done", next: "Up next", locked: "Needs a script", todo: "Not started" };
 
   return (
     <div className="shell">
       <aside className="side">
         <div className="brandrow">
           <div className="brand">
-            <div className="logo"><Icon name="film" size={18} /></div>
+            <div className="logo" aria-hidden="true">த</div>
             <div>
               <b>Tamil Recap</b>
               <span>Studio</span>
@@ -332,8 +400,11 @@ export default function App() {
                 key={s.id}
                 className={`stepbtn ${st}${working ? " working" : ""}`}
                 disabled={!reachable(s.id)}
-                onClick={() => setStep(s.id)}
-                aria-current={st === "current" ? "step" : undefined}
+                onClick={() => {
+                  setMode("recap");
+                  setStep(s.id);
+                }}
+                aria-current={st === "current" && mode === "recap" ? "step" : undefined}
               >
                 <span className="dot">
                   {st === "done" && !working ? <Icon name="check" size={13} /> : st === "locked" ? <Icon name="lock" size={12} /> : s.id}
@@ -349,6 +420,9 @@ export default function App() {
           })}
         </nav>
 
+        <button className={`ghost modelsbtn chaptersbtn${mode === "chapters" ? " on" : ""}`} onClick={() => setMode(mode === "chapters" ? "recap" : "chapters")} title="Chapters, thumbnails and transcript for a full video">
+          <Icon name="list" /> Chapters
+        </button>
         <button className="ghost modelsbtn" onClick={() => setModelsOpen(true)}>
           <Icon name="download" /> Models
         </button>
@@ -415,23 +489,35 @@ export default function App() {
         )}
         {notice && <div className="toast ok">{notice}</div>}
 
-        {step === 1 && (
+        {mode === "chapters" && (
+          <Panel title="Chapters" sub="For a full video of your own: chapters with thumbnails and a transcript that follows along, ready to paste into YouTube.">
+            <ChapterStudio cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} whisper={whisper} setError={setError} setNotice={setNotice} />
+          </Panel>
+        )}
+
+        {mode === "recap" && step === 1 && (
           <Panel title="Movie & story" sub="Load the movie, then give the AI the story: subtitles, Wikipedia, or both.">
             <MovieSource movie={movie} setMovie={setMovie} meta={meta} setMeta={setMeta} setError={setError} />
             <div className="card">
               <h3>Subtitles</h3>
               <div className="grid2">
                 <div className="field">
-                  <label>Have an .srt file?</label>
+                  <label>Have a subtitles file?</label>
                   <label className="btn ghost">
-                    <Icon name="folder" /> Choose .srt file…
-                    <input type="file" accept=".srt" hidden onChange={async (e) => {
+                    <Icon name="folder" /> Choose .srt, .vtt or .txt…
+                    <input type="file" accept=".srt,.vtt,.txt,text/vtt,text/plain" hidden onChange={async (e) => {
                       const f = e.target.files?.[0];
-                      if (f) setSrt({ name: f.name, text: await f.text() });
                       e.target.value = "";
+                      if (!f) return;
+                      try {
+                        setError("");
+                        setSrt({ name: f.name, text: toSrt(f.name, await f.text()) });
+                      } catch (err) {
+                        setError(err.message);
+                      }
                     }} />
                   </label>
-                  <p className="hint">Gives exact scene times so clips match the narration. English or Tamil.</p>
+                  <p className="hint">Gives exact scene times so clips match the narration. English or Tamil. A .txt needs a time on each line.</p>
                 </div>
                 <div className="field">
                   <label>No subtitles? Make them from the audio</label>
@@ -466,7 +552,7 @@ export default function App() {
                 </div>
                 <div className="field">
                   <label>Original language</label>
-                  <input value={meta.language} onChange={setM("language")} />
+<LanguagePicker value={meta.language} onChange={(language) => setMeta({ ...meta, language })} />
                 </div>
               </div>
               <label className="check">
@@ -482,7 +568,7 @@ export default function App() {
           </Panel>
         )}
 
-        {step === 2 && (
+        {mode === "recap" && step === 2 && (
           <Panel title="Write the script" sub="Pick the length and style, then let the AI write the scenes.">
             <fieldset className="card lock" disabled={busy === "script"}>
               <div className="grid3">
@@ -495,19 +581,29 @@ export default function App() {
                   <div className="seg">
                     <button className={cfg.langStyle === "tanglish" ? "on" : ""} onClick={() => setCfg({ ...cfg, langStyle: "tanglish" })}>Tanglish</button>
                     <button className={cfg.langStyle === "tamil" ? "on" : ""} onClick={() => setCfg({ ...cfg, langStyle: "tamil" })}>Pure Tamil</button>
+                    <button className={cfg.langStyle === "english" ? "on" : ""} onClick={() => setCfg({ ...cfg, langStyle: "english" })}>English</button>
                   </div>
                 </div>
                 <div className="field">
                   <label>Tone</label>
                   <select value={cfg.style} onChange={setC("style")}>
-                    {TONES.map((t) => <option key={t}>{t}</option>)}
+                    <optgroup label="Movie recap">
+                      {TONES.filter(([v]) => !v.startsWith("conversation")).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    </optgroup>
+                    <optgroup label="Conversation (talks, events)">
+                      {TONES.filter(([v]) => v.startsWith("conversation")).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    </optgroup>
+                    {!TONES.some(([v]) => v === cfg.style) && <option value={cfg.style}>{cfg.style}</option>}
                   </select>
                 </div>
               </div>
               <p className="hint">
                 {cfg.langStyle === "tanglish"
                   ? "Tanglish: Tamil sentences with everyday English words (hero, police, twist, climax), like most Tamil recap channels."
-                  : "Pure Tamil: Tamil words only."}
+                  : cfg.langStyle === "english"
+                    ? "English: the whole recap in simple spoken English. Pick an English voice in step 4."
+                    : "Pure Tamil: Tamil words only."}
+                {TONE_NOTES[cfg.style] && <><br />{TONE_NOTES[cfg.style]}</>}
               </p>
               {busy === "script" && <p className="hint locknote"><Icon name="lock" size={13} /> Locked while the script is being written.</p>}
             </fieldset>
@@ -520,7 +616,7 @@ export default function App() {
                 <>
                   <div className="actions">
                     <button onClick={generate} disabled={!canScript}>
-                      <Icon name="sparkle" /> {busy === "script" ? "Writing script…" : script ? "Write a new script" : "Write Tamil script"}
+                      <Icon name="sparkle" /> {busy === "script" ? "Writing script…" : script ? "Write a new script" : cfg.langStyle === "english" ? "Write English script" : "Write Tamil script"}
                     </button>
                     {!srt.text && !meta.useOnline && <span className="hint warn">Add subtitles or turn on the online story in step 1.</span>}
                     {script && !busy && <span className="hint">This replaces the current script (you can undo in the editor).</span>}
@@ -545,7 +641,7 @@ export default function App() {
           </Panel>
         )}
 
-        {step === 3 && script && (
+        {mode === "recap" && step === 3 && script && (
           <Panel title="Edit scenes" sub="Rewrite any scene with AI, add or remove scenes, and fix the flow before making the video.">
             <ScriptEditor
               script={script}
@@ -554,7 +650,8 @@ export default function App() {
               canUndo={undoCount > 0}
               estSeconds={estSeconds}
               target={cfg.targetMinutes * 60}
-              speed={cfg.voiceSpeed ?? 15}
+              speed={cfg.voiceSpeed ?? (ownPace(cfg.voice) ? 0 : 15)}
+              wps={wpsFor(cfg.langStyle)}
               movieDuration={movie?.duration}
               ai={ai}
               busy={busy}
@@ -566,7 +663,7 @@ export default function App() {
           </Panel>
         )}
 
-        {step === 4 && script && (
+        {mode === "recap" && step === 4 && script && (
           <Panel title="Voice & video" sub="Choose the voice and format, then render. Change anything and render again as often as you like.">
             <div className="card">
               <h3>Voice</h3>
@@ -619,6 +716,11 @@ export default function App() {
                   <input type="range" min={0} max={0.5} step={0.01} value={cfg.bgVolume} onChange={setC("bgVolume", true)} />
                 </div>
                 <div className="field">
+                  <label>Movie moments fade in <b>{cfg.momentFade ?? 0.8} s</b></label>
+                  <input type="range" min={0.2} max={2} step={0.1} value={cfg.momentFade ?? 0.8} onChange={setC("momentFade", true)} />
+                  <span className="hint">{momentCount ? `${momentCount} scene${momentCount > 1 ? "s" : ""} let the movie speak. Set them in Edit scenes.` : "Let the movie speak after a scene: set it under that scene in Edit scenes."}</span>
+                </div>
+                <div className="field">
                   <label>Length</label>
                   <label className="check tight">
                     <input type="checkbox" checked={cfg.matchLength} onChange={setC("matchLength")} />
@@ -634,6 +736,24 @@ export default function App() {
               <div>
                 <b>{script.movie_title || meta.title || "Recap"}</b>
                 <span className="muted"> · {script.scenes.length} scenes · about {fmt(estSeconds)}</span>
+                {cfg.voice?.startsWith("gemini:") && (() => {
+                  const g = geminiEstimate(script);
+                  return (
+                    <div className="cost">
+                      <span>
+                        Gemini voice: about <b>{rupees(g.inr)}</b> ({rupees(g.inrGst)} with 18% GST) on a paid key, ₹0 on a free key
+                        {" · "}{g.requests} request{g.requests === 1 ? "" : "s"}
+                      </span>
+                      {g.requests > 10 && (
+                        <span className="warn">
+                          Free keys allow 10 requests a day, so this needs a paid key or {Math.ceil(g.requests / 10)} days.
+                          Voiced scenes are saved: rendering again later only requests the rest.
+                        </span>
+                      )}
+                      <span className="faint">Estimate for a first render at about ₹{INR_PER_USD}/US$. Re-renders reuse saved scenes and cost nothing; each preview is one request.</span>
+                    </div>
+                  );
+                })()}
                 {!movie && <div className="hint warn">Load the movie file in step 1 first.</div>}
               </div>
               <button className="big" onClick={render} disabled={!movie || !!busy}>
@@ -847,7 +967,20 @@ function ModelsDialog({ onClose }) {
                 </div>
                 {!m.present && m.setup === "signin" ? null : !m.present && m.setup === "terms" ? (
                   <span className="mact">
-                    <a className="btn" href={m.link} target="_blank" rel="noreferrer" onClick={() => setWaitingHf(true)}>Accept terms</a>
+                    <a
+                      className="btn"
+                      href={m.link}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={(e) => {
+                        // Open it in the Mac's own browser (signed in to Hugging Face); fall back to a new tab.
+                        e.preventDefault();
+                        setWaitingHf(true);
+                        api.post("/api/parler/open-terms", {}).catch(() => window.open(m.link, "_blank", "noreferrer"));
+                      }}
+                    >
+                      Accept terms
+                    </a>
                     <button className="ghost" onClick={() => load(true)}>Check again</button>
                   </span>
                 ) : !m.present && (
@@ -887,7 +1020,7 @@ function StepNav({ back, next, nextLabel = "Next" }) {
   );
 }
 
-function MovieSource({ movie, setMovie, meta, setMeta, setError }) {
+export function MovieSource({ movie, setMovie, meta, setMeta, setError, heading = "Movie file", what = "movie" }) {
   const [localPath, setLocalPath] = useState("");
   const [uploadPct, setUploadPct] = useState(null);
 
@@ -904,6 +1037,23 @@ function MovieSource({ movie, setMovie, meta, setMeta, setError }) {
       setError(err.message);
     } finally {
       setUploadPct(null);
+    }
+  }
+  const [link, setLink] = useState("");
+  const [dl, setDl] = useState(null); // download job while it runs
+  async function useLink() {
+    setError("");
+    setDl({ progress: 0, step: "Connecting…" });
+    try {
+      const { jobId } = await api.post("/api/movie/url", { url: link.trim() });
+      const m = await waitForJob(jobId, setDl);
+      setMovie(m);
+      setLink("");
+      if (!meta.title) setMeta({ ...meta, title: m.name.replace(/^\d+_/, "").replace(/\.[^.]+$/, "").replace(/[._]+/g, " ") });
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setDl(null);
     }
   }
   const [picking, setPicking] = useState(false);
@@ -932,7 +1082,7 @@ function MovieSource({ movie, setMovie, meta, setMeta, setError }) {
 
   return (
     <div className="card">
-      <h3>Movie file</h3>
+      <h3>{heading}</h3>
       {movie ? (
         <div className="moviebox">
           <Icon name="film" size={22} />
@@ -946,12 +1096,32 @@ function MovieSource({ movie, setMovie, meta, setMeta, setError }) {
         <>
           <div className="pickrow">
             <label className={`btn big${uploadPct != null ? " disabled" : ""}`}>
-              <Icon name="folder" /> {uploadPct != null ? "Loading movie…" : "Choose movie file…"}
+              <Icon name="folder" /> {uploadPct != null ? `Loading ${what}…` : `Choose ${what} file…`}
               <input type="file" accept="video/*,.mkv" onChange={pickMovieFile} disabled={uploadPct != null} hidden />
             </label>
-            <span className="hint">The app keeps its own copy. The same movie is only copied once.</span>
+            <span className="hint">The app keeps its own copy. The same {what} is only copied once.</span>
           </div>
           {uploadPct != null && <Progress value={uploadPct} label={`Copying into the app ${Math.round(uploadPct * 100)}%`} />}
+          <div className="field linkrow">
+            <label>Or paste a video link</label>
+            <div className="row">
+              <input
+                placeholder="https://…/movie.mp4, or a Google Drive / Dropbox share link"
+                value={link}
+                onChange={(e) => setLink(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && link.trim() && !dl && useLink()}
+                disabled={!!dl}
+              />
+              <button onClick={useLink} disabled={!link.trim() || !!dl || uploadPct != null}>
+                <Icon name="download" /> {dl ? "Downloading…" : "Download"}
+              </button>
+            </div>
+            {dl ? (
+              <Progress value={dl.progress || 0} label={dl.step} />
+            ) : (
+              <span className="hint">The app downloads the {what} and keeps a copy. The same link is only downloaded once. Web pages like YouTube don't work.</span>
+            )}
+          </div>
           <details className="more">
             <summary>Other ways: use the file where it is (no copy)</summary>
             <div className="grid2">
@@ -1015,7 +1185,7 @@ function KeyBox({ engine, status, onSaved }) {
       <div className="keyhead">
         <div>
           <b>Gemini needs an API key</b>
-          <span>Google ended free sign-in for Gemini CLI. A free key from Google AI Studio works.</span>
+          <span>Used for the Gemini script writer and Gemini voices. A free key from Google AI Studio works.</span>
         </div>
         <a className="btn ghost" href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">
           <Icon name="sparkle" size={14} /> Get a free key
@@ -1042,7 +1212,7 @@ function KeyBox({ engine, status, onSaved }) {
   );
 }
 
-function EnginePicker({ cfg, setCfg, engines, ollama, meta }) {
+export function EnginePicker({ cfg, setCfg, engines, ollama, meta, exclude = [] }) {
   const [auth, setAuth] = useState({});
   const [waiting, setWaiting] = useState("");
   const [signErr, setSignErr] = useState({}); // sign-in errors per engine, shown in its box
@@ -1086,7 +1256,7 @@ function EnginePicker({ cfg, setCfg, engines, ollama, meta }) {
     ...engines.map((e) => ({ id: e.id, label: e.label, sub: cliSub(e), ok: e.installed, signed: auth[e.id]?.signedIn })),
     { id: "chat", label: "Copy / paste", sub: "Any chat website", ok: true },
     { id: "api", label: "Claude API", sub: "API key", ok: true },
-  ];
+  ].filter((o) => !exclude.includes(o.id));
   return (
     <>
       <div className="engines">
@@ -1256,7 +1426,8 @@ export function JobStatus({ job }) {
 function VoiceControls({ cfg, setCfg, voices, script, busy, setError }) {
   const [sample, setSample] = useState("");
   const [loading, setLoading] = useState(false);
-  const speed = cfg.voiceSpeed ?? 15;
+  // Edge voices sound best a little faster than normal; Parler sounds best at its own pace.
+  const speed = cfg.voiceSpeed ?? (ownPace(cfg.voice) ? 0 : 15);
 
   async function listen() {
     setLoading(true);
@@ -1279,18 +1450,30 @@ function VoiceControls({ cfg, setCfg, voices, script, busy, setError }) {
   }
 
   const parler = cfg.voice?.startsWith("parler:");
+  const gemini = cfg.voice?.startsWith("gemini:");
   const list = Object.entries(voices);
   return (
     <>
     <div className="grid3">
       <div className="field">
         <label>Voice</label>
-        <select value={cfg.voice} onChange={(e) => setCfg({ ...cfg, voice: e.target.value })}>
+        <select
+          value={cfg.voice}
+          onChange={(e) => {
+            const v = e.target.value;
+            // Switching to or from an Edge voice resets the speed to what suits that kind of voice.
+            const kindChanged = ownPace(v) !== ownPace(cfg.voice);
+            setCfg({ ...cfg, voice: v, ...(kindChanged ? { voiceSpeed: ownPace(v) ? 0 : 15 } : {}) });
+          }}
+        >
           <optgroup label="Realistic · on this Mac (Parler, slower)">
             {list.filter(([id]) => id.startsWith("parler:")).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </optgroup>
+          <optgroup label="Gemini · online, natural (needs API key)">
+            {list.filter(([id]) => id.startsWith("gemini:")).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </optgroup>
           <optgroup label="Microsoft Edge · online, instant">
-            {list.filter(([id]) => !id.startsWith("parler:")).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            {list.filter(([id]) => !id.startsWith("parler:") && !id.startsWith("gemini:")).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </optgroup>
         </select>
       </div>
@@ -1308,6 +1491,28 @@ function VoiceControls({ cfg, setCfg, voices, script, busy, setError }) {
       </div>
     </div>
     {parler && <ParlerSetup />}
+    {gemini && <GeminiVoiceSetup />}
+    </>
+  );
+}
+
+// Gemini voices use the same API key as the Gemini script writer. Shows the key box until
+// one is saved, then a short note on what the voice sends to Google.
+function GeminiVoiceSetup() {
+  const [status, setStatus] = useState(null);
+  const load = () => fetch("/api/ai/status").then((r) => r.json()).then((a) => setStatus(a["gemini-cli"])).catch(() => {});
+  useEffect(() => {
+    load();
+  }, []);
+  if (!status) return null;
+  return (
+    <>
+      <KeyBox engine="gemini-cli" status={status} onSaved={load} />
+      <p className="hint">
+        Gemini voices send the narration text to Google to be spoken. Each scene is voiced once and kept, so
+        re-rendering or changing the speed doesn't call Google again. Free keys work; Google may use free-tier
+        requests to improve its products.
+      </p>
     </>
   );
 }
@@ -1445,10 +1650,10 @@ function Results({ result }) {
   );
 }
 
-function Output({ o, base, big }) {
+function Output({ o, base, big, videoRef }) {
   return (
     <div className={big ? "out big" : "out"}>
-      <video src={base + o.name} controls preload="metadata" />
+      <video ref={videoRef} src={base + o.name} controls preload="metadata" />
       <div className="out-meta">
         <div><b>{o.label}</b>{o.duration ? ` · ${fmt(o.duration)}` : ""}</div>
         <div className="row">

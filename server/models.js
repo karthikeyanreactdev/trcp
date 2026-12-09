@@ -48,7 +48,7 @@ const MODELS = [
     id: "indic-parler-tts",
     kind: "parler",
     name: "Indic Parler-TTS",
-    purpose: "Realistic Tamil voices (Jaya, Kavitha, male narrator)",
+    purpose: "Realistic Tamil voices (Jaya, Kavitha, Harish, Prakash, male narrators)",
     size: 3.75e9,
     link: "https://huggingface.co/ai4bharat/indic-parler-tts",
     where: "~/.cache/huggingface",
@@ -100,7 +100,7 @@ export async function modelList({ fresh = false } = {}) {
           : st.step === "signin"
             ? "Step 1 of 2: AI4Bharat requires a free Hugging Face account for this model. Sign in first."
             : st.step === "terms"
-              ? `Step 2 of 2: on the model page, signed in to huggingface.co as ${st.account || "the same account"}, click "Agree and access repository". Then click Check again.`
+              ? `Step 2 of 2: Accept terms opens the model page in your browser. Make sure huggingface.co shows you signed in as ${st.account || "the account your token belongs to"} (top right; accepting on another account won't count), click "Agree and access repository", and wait for "You have been granted access". This list checks again by itself.`
               : null;
       if (st.step === "terms") Object.assign(out, { account: st.account, tokenWarn: !!st.tokenWarn });
       if (st.download) out.download = { running: st.download.running, progress: st.download.progress, bytes: st.download.bytes, error: st.download.error };

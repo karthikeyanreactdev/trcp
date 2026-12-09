@@ -63,7 +63,24 @@ def split_text(text, max_chars=180):
     return pieces or [text]
 
 
+def exit_with_parent():
+    # If the app's server goes away (restart, crash, kill -9), stop at once instead of
+    # carrying on voicing for a render nobody is waiting for and holding the GPU.
+    import threading
+
+    parent = os.getppid()
+
+    def watch():
+        while True:
+            time.sleep(2)
+            if os.getppid() != parent:
+                os._exit(0)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def main():
+    exit_with_parent()
     device = pick_device()
     t0 = time.time()
     try:
@@ -75,6 +92,7 @@ def main():
         return
     model.eval()
     rate = model.config.sampling_rate
+    rate_hz = getattr(model.config.audio_encoder, "frame_rate", None) or 86  # audio tokens per second
     log(f"loaded {MODEL} on {device} in {time.time() - t0:.0f}s")
     say({"ready": True, "device": device, "sampling_rate": rate})
 
@@ -97,12 +115,19 @@ def main():
             audio = []
             for piece in split_text(req["text"]):
                 p = tokenizer(piece, return_tensors="pt").to(device)
+                # Same seed for every piece, so the voice stays the same person from sentence to
+                # sentence (Parler samples the voice; without a seed it drifts between chunks).
+                torch.manual_seed(7)
                 with torch.inference_mode():
                     gen = model.generate(
                         input_ids=d.input_ids,
                         attention_mask=d.attention_mask,
                         prompt_input_ids=p.input_ids,
                         prompt_attention_mask=p.attention_mask,
+                        # Parler sometimes misses the end of a sentence and keeps babbling up to its
+                        # 30 s limit, which also makes the scene take many minutes. Tamil recap speech
+                        # runs about 14 characters a second; allow well over that, then stop.
+                        max_new_tokens=int(rate_hz * (2 + len(piece) / 9)) + 10,
                     )
                 audio.append(gen.cpu().numpy().squeeze().astype(np.float32))
                 audio.append(pause)

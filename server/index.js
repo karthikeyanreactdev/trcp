@@ -3,9 +3,11 @@ import multer from "multer";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { probe } from "./ffmpeg.js";
+import { duration, probe } from "./ffmpeg.js";
+import { downloadMovie } from "./download.js";
+import { aiChapters, createStore } from "./chapters.js";
 import { generateScript, researchPlot, normaliseScript, buildChatPrompt, importChatReply, jsonSchema } from "./script.js";
 import { listOllamaModels, runOllama } from "./ollama.js";
 import { fetchWikipediaPlot } from "./wiki.js";
@@ -87,6 +89,14 @@ app.post("/api/parler/token", async (req, res) => {
   }
 });
 app.post("/api/parler/download", (_req, res) => res.json(startParlerDownload()));
+// Opens the model's terms page in the Mac's default browser, where the user is signed in to
+// Hugging Face. A link opened inside an embedded browser often has no Hugging Face sign-in,
+// so "Agree and access repository" can't be clicked there. The URL is fixed, never from the request.
+app.post("/api/parler/open-terms", (_req, res) => {
+  if (process.platform !== "darwin") return res.status(400).json({ error: "Only on macOS" });
+  spawn("open", [PARLER_PAGE], { detached: true, stdio: "ignore" }).unref();
+  res.json({ ok: true });
+});
 // Short voice preview so the speed can be tuned without a full render.
 app.post("/api/voice/sample", async (req, res) => {
   try {
@@ -169,6 +179,13 @@ app.post("/api/movie/upload", upload.single("movie"), async (req, res) => {
   }
 });
 
+// Download the movie from a link (direct file, Google Drive or Dropbox) into the uploads folder.
+app.post("/api/movie/url", (req, res) => {
+  const url = String(req.body.url || "").trim();
+  if (!url) return res.status(400).json({ error: "Paste a link first." });
+  res.json({ jobId: startJob("download", (update) => downloadMovie(url, UPLOADS, update)) });
+});
+
 // Use a file already on this computer (no copy, good for multi-GB movies).
 app.post("/api/movie/local", async (req, res) => {
   try {
@@ -223,7 +240,7 @@ end try`;
 // ---------- script ----------
 app.post("/api/script", (req, res) => {
   const b = req.body;
-  if (!b.srtText && !b.useOnline) return res.status(400).json({ error: "Add an SRT file or turn on online story search." });
+  if (!b.srtText && !b.useOnline) return res.status(400).json({ error: "Add a subtitles file or turn on online story search." });
   if (b.useOnline && !b.title) return res.status(400).json({ error: "Movie title is needed for online search." });
   const targetSeconds = Math.round((Number(b.targetMinutes) || 8) * 60);
   const engine = b.engine || "api";
@@ -294,7 +311,7 @@ app.post("/api/script", (req, res) => {
 // No-key mode: the prompt to paste into Claude / Gemini / Grok in the browser.
 app.post("/api/script/prompt", (req, res) => {
   const b = req.body;
-  if (!b.srtText && !b.useOnline) return res.status(400).json({ error: "Add an SRT file or turn on online story search." });
+  if (!b.srtText && !b.useOnline) return res.status(400).json({ error: "Add a subtitles file or turn on online story search." });
   if (b.useOnline && !b.title) return res.status(400).json({ error: "Movie title is needed for online search." });
   const targetSeconds = Math.round((Number(b.targetMinutes) || 8) * 60);
   res.json({ prompt: buildChatPrompt({ ...b, targetSeconds, searchInChat: !!b.useOnline }) });
@@ -338,7 +355,14 @@ app.post("/api/script/normalise", (req, res) => {
 });
 
 // ---------- render ----------
+// Only one render runs at a time: two renders share the voice worker and the CPU, so both
+// crawl, and a second click (or a reload, or another tab) used to start a duplicate.
+// A new request while one is running gets the running job back instead.
+let activeRender = null;
+const renderRunning = () => activeRender && jobs.get(activeRender)?.status === "running";
+app.get("/api/render/active", (_req, res) => res.json(renderRunning() ? { jobId: activeRender } : {}));
 app.post("/api/render", (req, res) => {
+  if (renderRunning()) return res.json({ jobId: activeRender, already: true });
   const { moviePath, script, config } = req.body;
   if (!moviePath || !fs.existsSync(moviePath)) return res.status(400).json({ error: "Movie file missing." });
   if (!script?.scenes?.length) return res.status(400).json({ error: "Script has no scenes." });
@@ -348,6 +372,7 @@ app.post("/api/render", (req, res) => {
     const r = await renderRecap({ moviePath, script, config, outDir, update });
     return { ...r, base: `/files/${runId}/` };
   });
+  activeRender = id;
   res.json({ jobId: id });
 });
 
@@ -377,6 +402,7 @@ app.get("/api/runs/:id", (req, res) => {
   const movieOk = run.moviePath && fs.existsSync(run.moviePath);
   res.json({ script, config: run.config || null, movie: movieOk ? { path: run.moviePath } : null, result: { ...result, base: `/files/${path.basename(dir)}/` } });
 });
+
 
 // Delete one past video (its whole folder).
 app.delete("/api/runs/:id", (req, res) => {
@@ -416,6 +442,66 @@ app.delete("/api/storage/:kind", (req, res) => {
 });
 
 app.use("/files", express.static(OUTPUTS));
+
+// ---------- YouTube chapters for a full video (separate from recaps) ----------
+const chapterStore = createStore(path.join(WORKSPACE, "chapters"));
+const chapterRoute = (fn) => async (req, res) => {
+  try {
+    res.json(await fn(req));
+  } catch (e) {
+    res.status(e.status || 400).json({ error: e.message });
+  }
+};
+app.get("/api/chapters", chapterRoute(() => chapterStore.list()));
+app.post("/api/chapters", chapterRoute((req) => chapterStore.create(req.body.path, req.body.name)));
+// A running Whisper or AI job per project, so a reloaded page can pick it back up.
+const chapterJobs = new Map();
+const runningJob = (id) => {
+  const j = chapterJobs.get(id);
+  return j && jobs.get(j)?.status === "running" ? j : null;
+};
+app.get("/api/chapters/:id", chapterRoute((req) => ({ ...chapterStore.get(req.params.id), job: runningJob(req.params.id) })));
+app.get("/api/chapters/:id/transcript", chapterRoute((req) => ({ text: chapterStore.load(req.params.id).srtText || "" })));
+app.patch("/api/chapters/:id", chapterRoute((req) => chapterStore.rename(req.params.id, req.body.title)));
+app.delete("/api/chapters/:id", chapterRoute((req) => (chapterStore.remove(req.params.id), { ok: true })));
+// A subtitles file the page already turned into SRT text.
+app.put("/api/chapters/:id/transcript", chapterRoute((req) => chapterStore.setTranscript(req.params.id, req.body.name, String(req.body.text || ""))));
+app.put("/api/chapters/:id/chapters", chapterRoute((req) => chapterStore.setChapters(req.params.id, req.body.chapters)));
+// No subtitles: make the transcript from the video's audio with Whisper.
+app.post("/api/chapters/:id/transcribe", chapterRoute((req) => {
+  const p = chapterStore.load(req.params.id);
+  if (!fs.existsSync(p.videoPath)) throw new Error("The video file is missing.");
+  if (runningJob(p.id)) return { jobId: runningJob(p.id) };
+  const jobId = startJob("chapters-transcribe", async (update) => {
+    const r = await transcribeMovie(p.videoPath, { language: req.body.language || "", update });
+    return chapterStore.setTranscript(p.id, `Whisper (${r.language})`, r.srtText);
+  });
+  chapterJobs.set(p.id, jobId);
+  return { jobId };
+}));
+// The AI splits the transcript into chapters, then a thumbnail is taken for each.
+app.post("/api/chapters/:id/generate", chapterRoute((req) => {
+  const p = chapterStore.load(req.params.id);
+  if (runningJob(p.id)) return { jobId: runningJob(p.id) };
+  const jobId = startJob("chapters-ai", async (update) => {
+    const list = await aiChapters({ srtText: p.srtText, duration: p.duration, engine: req.body.engine, ollamaModel: req.body.ollamaModel, count: req.body.count }, update);
+    update({ step: "Taking a thumbnail for each chapter", progress: 0.9 });
+    return chapterStore.setChapters(p.id, list, { merge: true });
+  });
+  chapterJobs.set(p.id, jobId);
+  return { jobId };
+}));
+// The video itself, streamed with range requests so the player can seek.
+app.get("/api/chapters/:id/video", (req, res) => {
+  try {
+    const p = chapterStore.load(req.params.id);
+    if (!fs.existsSync(p.videoPath)) return res.status(404).end();
+    res.sendFile(p.videoPath);
+  } catch {
+    res.status(404).end();
+  }
+});
+app.use("/chapter-files", express.static(chapterStore.root));
 
 // Production: serve the built React app.
 const dist = path.join(ROOT, "dist");

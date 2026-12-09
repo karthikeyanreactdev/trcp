@@ -4,13 +4,19 @@ import path from "node:path";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import { run } from "./ffmpeg.js";
 import { PARLER_VOICES, isParlerVoice, parlerSpeak } from "./parler.js";
+import { GEMINI_VOICES, isGeminiVoice, geminiSpeak } from "./gemini-tts.js";
 
-// Edge voices (online, instant) plus the local realistic Parler voices.
+// Edge voices (online, instant), the local realistic Parler voices and Gemini voices (online, API key).
 export function allVoices() {
   const out = { ...VOICES };
   for (const [id, v] of Object.entries(PARLER_VOICES)) out[id] = v.label;
+  Object.assign(out, GEMINI_VOICES);
   return out;
 }
+
+// Parler and Gemini speak at their own pace and have no speed setting: speed is applied
+// afterwards with ffmpeg, so these voices sound best near 0% and shouldn't be pushed far.
+export const ownPaceVoice = (v) => isParlerVoice(v) || isGeminiVoice(v);
 
 export const VOICES = {
   "ta-IN-PallaviNeural": "Pallavi (female, India)",
@@ -21,6 +27,12 @@ export const VOICES = {
   "ta-MY-SuryaNeural": "Surya (male, Malaysia)",
   "ta-SG-VenbaNeural": "Venba (female, Singapore)",
   "ta-SG-AnbuNeural": "Anbu (male, Singapore)",
+  // English narration
+  "en-IN-NeerjaExpressiveNeural": "Neerja (English, female, India, expressive)",
+  "en-IN-PrabhatNeural": "Prabhat (English, male, India)",
+  "en-US-AndrewMultilingualNeural": "Andrew (English, male, US)",
+  "en-US-AvaMultilingualNeural": "Ava (English, female, US)",
+  "en-GB-RyanNeural": "Ryan (English, male, UK)",
 };
 
 // Edge TTS limits the length of one request, so long text is split on sentence ends.
@@ -69,14 +81,18 @@ async function withRetry(fn, tries = 3) {
  * Returns the list of chunk files (concatenated by the caller with ffmpeg).
  */
 export async function synthesize(text, workDir, { voice = "ta-IN-PallaviNeural", ratePercent = 0, cacheDir, log } = {}) {
-  if (isParlerVoice(voice)) {
-    // Parler speaks at its own pace; speed is applied afterwards with ffmpeg atempo
+  if (isParlerVoice(voice) || isGeminiVoice(voice)) {
+    // Parler and Gemini speak at their own pace; speed is applied afterwards with ffmpeg atempo
     // (keeps the pitch), so changing speed reuses the cached audio.
-    const wav = await parlerSpeak(text, voice, cacheDir || path.join(workDir, "..", "parler-cache"), log);
+    const dir = cacheDir || path.join(workDir, "..", "parler-cache");
+    const wav = isGeminiVoice(voice) ? await geminiSpeak(text, voice, dir, log) : await parlerSpeak(text, voice, dir, log);
     const tempo = Math.max(0.5, Math.min(2, 1 + ratePercent / 100));
     await fs.mkdir(workDir, { recursive: true });
     const out = path.join(workDir, "voice.mp3");
-    await run("ffmpeg", ["-y", "-i", wav, "-af", `atempo=${tempo.toFixed(3)}`, "-ar", "24000", "-ac", "1", "-b:a", "96k", out]);
+    // Keep the voice's own sample rate and a high bitrate: downsampling to 24 kHz / 96k dulled Parler.
+    // At normal speed the audio is only encoded, never time-stretched (atempo adds a robotic edge).
+    const speedUp = Math.abs(tempo - 1) < 0.005 ? [] : ["-af", `atempo=${tempo.toFixed(3)}`];
+    await run("ffmpeg", ["-y", "-i", wav, ...speedUp, "-ac", "1", "-b:a", "192k", out]);
     return [out];
   }
   const rate = `${ratePercent >= 0 ? "+" : ""}${Math.round(ratePercent)}%`;

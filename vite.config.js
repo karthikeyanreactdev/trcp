@@ -10,6 +10,7 @@ export default defineConfig({
     proxy: {
       "/api": `http://localhost:${process.env.API_PORT || 5174}`,
       "/files": `http://localhost:${process.env.API_PORT || 5174}`,
+      "/chapter-files": `http://localhost:${process.env.API_PORT || 5174}`,
     },
   },
 });

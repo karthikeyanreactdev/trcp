@@ -10,6 +10,9 @@ const client = new Anthropic(); // ANTHROPIC_API_KEY or an `ant auth login` prof
 // Spoken Tamil narration at a normal pace is roughly 1.6 words per second.
 // The renderer also adjusts the TTS speed to land on the target length.
 const WORDS_PER_SECOND = 1.6;
+// English narration is spoken faster in words: about 2.4 words per second.
+export const wordsPerSecond = (langStyle) => (langStyle === "english" ? 2.4 : WORDS_PER_SECOND);
+export const langName = (langStyle) => (langStyle === "english" ? "English" : "Tamil");
 
 const SceneSchema = z.object({
   heading: z.string(),
@@ -36,7 +39,7 @@ export const jsonSchema = {
   required: ["movie_title", "hook", "scenes", "outro", "youtube"],
   properties: {
     movie_title: { type: "string" },
-    hook: { type: "string", description: "Opening line in Tamil that grabs attention (5-8 seconds spoken)." },
+    hook: { type: "string", description: "Opening line in the narration language that grabs attention (5-8 seconds spoken)." },
     scenes: {
       type: "array",
       items: {
@@ -45,7 +48,7 @@ export const jsonSchema = {
         required: ["heading", "narration", "clips"],
         properties: {
           heading: { type: "string", description: "Short English label for the editor." },
-          narration: { type: "string", description: "Tamil narration for this scene." },
+          narration: { type: "string", description: "Narration for this scene, in the narration language." },
           clips: {
             type: "array",
             description: "Movie time ranges (HH:MM:SS) to show while this narration plays.",
@@ -59,13 +62,13 @@ export const jsonSchema = {
         },
       },
     },
-    outro: { type: "string", description: "Closing line in Tamil (ask viewers to like/subscribe)." },
+    outro: { type: "string", description: "Closing line in the narration language (ask viewers to like/subscribe)." },
     youtube: {
       type: "object",
       additionalProperties: false,
       required: ["title", "description", "hashtags"],
       properties: {
-        title: { type: "string", description: "YouTube title, Tamil + English mix, under 90 characters." },
+        title: { type: "string", description: "YouTube title in the narration language (Tamil may mix in English), under 90 characters." },
         description: { type: "string" },
         hashtags: { type: "array", items: { type: "string" } },
       },
@@ -78,17 +81,57 @@ const LANG_RULES = {
 - Write numbers as Tamil words or digits. Keep character names in Tamil script.`,
   tamil: `Write narration in natural spoken Tamil script (தமிழ் எழுத்து), the way popular Tamil movie-explanation channels talk.
 - Use Tamil script only in narration. Write numbers as Tamil words. Keep character names as they are, written in Tamil script.`,
+  english: `Write narration in clear, natural spoken English, the way popular "movie explained" / "movie recap" YouTube channels talk.
+- English only. Simple everyday words, easy for an Indian audience to follow. Keep character names as they are in the movie.`,
+};
+const LINKS = {
+  tamil: "அதே நேரத்துல, இதுக்கு நடுவுல, ஆனா அங்க தான் ஒரு twist, கொஞ்ச நாள் கழிச்சு",
+  english: "meanwhile, but here's the twist, a few days later, and that's when things go wrong",
 };
 
-export function systemPrompt(langStyle = "tanglish") {
-  return `You write Tamil movie-recap narration scripts for YouTube ("movie explained in Tamil" style): warm, energetic, conversational, easy for a text-to-speech voice to read.
+function moviePrompt(langStyle) {
+  const L = langName(langStyle);
+  return `You write ${L} movie-recap narration scripts for YouTube ("movie explained in ${L}" style): warm, energetic, conversational, easy for a text-to-speech voice to read.
 ${LANG_RULES[langStyle] || LANG_RULES.tanglish}
-- Short sentences. No emojis, no stage directions, no brackets, no English-only sentences.
+- Short sentences. No emojis, no stage directions, no brackets${langStyle === "english" ? "" : ", no English-only sentences"}.
 - Cover the WHOLE movie in order: setup, every major turn, the climax and the ending. Never stop halfway or tease "watch the movie to find out".
 - Do not invent events. If the source is thin on a part of the story, summarise it briefly instead of making things up.
-- You are a NARRATOR retelling the story in your own words, in third person. NEVER copy or quote subtitle lines or dialogue, no quotation marks at all. Subtitles are only a source of facts and timing, and they often contain transcription mistakes and nonsense words: understand what happens, then say it in clean, correct Tamil.
-- The scenes are one continuous story. Each scene must pick up exactly where the previous one ended and lead naturally into the next: open with a varied linking phrase (for example அதே நேரத்துல, இதுக்கு நடுவுல, ஆனா அங்க தான் ஒரு twist, கொஞ்ச நாள் கழிச்சு) instead of starting cold, and never repeat what was already said.
+- You are a NARRATOR retelling the story in your own words, in third person. NEVER copy or quote subtitle lines or dialogue, no quotation marks at all. Subtitles are only a source of facts and timing, and they often contain transcription mistakes and nonsense words: understand what happens, then say it in clean, correct ${L}.
+- The scenes are one continuous story. Each scene must pick up exactly where the previous one ended and lead naturally into the next: open with a varied linking phrase (for example ${LINKS[langStyle] || LINKS.tamil}) instead of starting cold, and never repeat what was already said.
 - Explain who each character is the first time they appear, and why things happen (cause and effect), so a viewer who has not seen the movie can follow.`;
+}
+// "Conversation" tones: the video is an event, not a movie. A narrator retells it for
+// viewers who weren't there: one speaker's presentation, or a moderator with speakers.
+export const kindOf = (style = "") =>
+  style.startsWith("conversation-panel") ? "panel" : style.startsWith("conversation-talk") ? "talk" : "movie";
+
+const EVENT_RULES = {
+  talk: `The video is ONE PERSON'S PRESENTATION or talk. Introduce the speaker (name and role, if the source says them) in the hook or first scene. Then walk through the talk in order: the problem they start with, each main idea, the examples, numbers and demos they show, and what they conclude or ask the audience to do. Explain why each point matters, in simple words.`,
+  panel: `The video is a DISCUSSION: a moderator (host) with one or more speakers or panelists (a panel, interview, Q&A, fireside chat or judging round). Introduce the moderator and every speaker by name and role the first time they appear. Retell it as a conversation the viewer is following: what the moderator asks, how each speaker answers, where they agree or push back, and the key takeaway of each exchange. Always make clear WHO is saying what, using reported speech (for example "moderator asks…, and the founder explains…").`,
+};
+
+const EVENT_LANG = {
+  tanglish: `Write narration in TANGLISH, everyday spoken Tamil: Tamil sentences in Tamil script, mixed with the English words people naturally say in Tamil conversation (startup, founder, idea, problem, solution, product, demo, data, model, customer, bank, market, team, judge, question, point, finally, actually, but, so), written in English letters inside the Tamil sentence. Example: "அடுத்து moderator ஒரு நல்ல question கேக்கறாரு. அதுக்கு founder சொல்றாரு, அவங்க model ஒவ்வொரு customer-ஓட risk-ஐயும் real time-ல பாக்குதுன்னு." Keep sentence structure and grammar Tamil, never write whole sentences in English, and never write Tamil words in English letters.
+- Write numbers as digits or Tamil words. Keep people's names, company and product names as they are.`,
+  tamil: `Write narration in natural spoken Tamil script (தமிழ் எழுத்து). Use Tamil words; keep people's names, company and product names and unavoidable technical terms as they are.`,
+  english: `Write narration in clear, natural spoken English, simple everyday words, easy for an Indian audience to follow. Keep people's names, company and product names as they are.`,
+};
+
+function eventPrompt(langStyle, kind) {
+  const L = langName(langStyle);
+  return `You write ${L} recap narration scripts for YouTube that retell an event video for viewers who weren't there. One narrator tells the story of what happened, warm, clear and conversational, easy for a text-to-speech voice to read.
+${langStyle === "english" ? EVENT_LANG.english : langStyle === "tamil" ? EVENT_LANG.tamil : EVENT_LANG.tanglish}
+${EVENT_RULES[kind]}
+- Short sentences. No emojis, no stage directions, no brackets${langStyle === "english" ? "" : ", no English-only sentences (names, company and product names, and technical terms may stay in English)"}.
+- Cover the WHOLE event in order, from the opening to the final remarks. Never stop halfway or tease "watch the full video".
+- Do not invent facts, names, numbers or opinions. If the source is unclear about something, leave it out or keep it general.
+- You are the NARRATOR, in third person. NEVER copy or quote lines word for word, no quotation marks at all. Transcripts and subtitles are only a source of facts and timing, and they often contain transcription mistakes: understand what was said, then retell it in clean, correct ${L}. Spell people's, company and product names correctly.
+- The scenes are one continuous story. Each scene picks up where the previous one ended (for example ${langStyle === "english" ? "next, then the moderator turns to, and here's the interesting part" : "அடுத்து, அப்போ moderator கேக்கறாரு, இங்க தான் interesting part"}) and never repeats what was already said.`;
+}
+
+export function systemPrompt(langStyle = "tanglish", style = "") {
+  const kind = kindOf(style);
+  return kind === "movie" ? moviePrompt(langStyle) : eventPrompt(langStyle, kind);
 }
 export const SYSTEM = systemPrompt("tanglish");
 
@@ -156,21 +199,24 @@ function buildRequest(opts) {
   } = opts;
 
   const cues = srtText ? parseSrt(srtText) : [];
-  const words = Math.round(targetSeconds * WORDS_PER_SECOND);
+  const wps = wordsPerSecond(opts.langStyle);
+  const words = Math.round(targetSeconds * wps);
   const sceneCount = Math.max(4, Math.round(targetSeconds / 30));
 
   const parts = [];
-  parts.push(`Movie: ${title || "(unknown title)"}${year ? ` (${year})` : ""}${language ? `, ${language}` : ""}`);
-  if (movieDuration) parts.push(`Movie runtime: ${secondsToTs(movieDuration)}.`);
+  const isEvent = kindOf(style) !== "movie";
+  const thing = isEvent ? "Video" : "Movie";
+  parts.push(`${thing}: ${title || "(unknown title)"}${year ? ` (${year})` : ""}${language ? `, ${language}` : ""}`);
+  if (movieDuration) parts.push(`${thing} runtime: ${secondsToTs(movieDuration)}.`);
   parts.push(
-    `Target narration length: about ${Math.round(targetSeconds / 60 * 10) / 10} minutes, so about ${words} Tamil words in total (hook + scenes + outro). Split into about ${sceneCount} scenes of 20-45 seconds each.`
+    `Target narration length: about ${Math.round(targetSeconds / 60 * 10) / 10} minutes, so about ${words} ${langName(opts.langStyle)} words in total (hook + scenes + outro). Split into about ${sceneCount} scenes of 20-45 seconds each.`
   );
-  parts.push(`Narration tone: ${style}.`);
+  parts.push(isEvent ? `Narration tone: conversational, like telling a friend what happened at the event.` : `Narration tone: ${style}.`);
   if (cues.length) {
     parts.push(
       `For each scene, pick 2-5 clip ranges from the subtitles below that show what the narration describes. Every clip start/end must be a real HH:MM:SS time inside the movie${
         movieDuration ? ` (00:00:00 to ${secondsToTs(movieDuration)})` : ""
-      }, clips 3-12 seconds long, in increasing time order, and their total length close to the time it takes to speak that scene's narration (~${WORDS_PER_SECOND} words per second). Prefer moments with action or faces; skip opening and closing credits.`
+      }, clips 3-12 seconds long, in increasing time order, and their total length close to the time it takes to speak that scene's narration (~${wps} words per second). ${isEvent ? "Prefer moments that show the person speaking at that point; skip title cards, intros and long slides with nobody on screen." : "Prefer moments with action or faces; skip opening and closing credits."}`
     );
   } else {
     parts.push(`No subtitles are available, so return an empty clips array for every scene; the editor will place clips automatically in story order.`);
@@ -188,30 +234,33 @@ function buildRequest(opts) {
   return { userText: parts.join("\n\n"), words, sceneCount, hasSrt: cues.length > 0 };
 }
 
-const JSON_EXAMPLE = `{
+const jsonExample = (langStyle) => {
+  const en = langStyle === "english";
+  return `{
   "movie_title": "...",
-  "hook": "தமிழில் தொடக்க வரி...",
+  "hook": "${en ? "Opening line in English..." : "தமிழில் தொடக்க வரி..."}",
   "scenes": [
     {
       "heading": "Short English label",
-      "narration": "இந்த காட்சிக்கான தமிழ் விவரிப்பு...",
+      "narration": "${en ? "Narration for this scene in English..." : "இந்த காட்சிக்கான தமிழ் விவரிப்பு..."}",
       "clips": [{ "start": "00:05:12", "end": "00:05:20" }]
     }
   ],
-  "outro": "தமிழில் முடிவு வரி...",
-  "youtube": { "title": "...", "description": "...", "hashtags": ["#tamil", "..."] }
+  "outro": "${en ? "Closing line in English..." : "தமிழில் முடிவு வரி..."}",
+  "youtube": { "title": "...", "description": "...", "hashtags": ["${en ? "#movierecap" : "#tamil"}", "..."] }
 }`;
+};
 
 // No-API-key mode: a single prompt to paste into Claude, Gemini or Grok in the browser.
 export function buildChatPrompt(opts) {
   const { userText } = buildRequest(opts);
-  return `${systemPrompt(opts.langStyle)}
+  return `${systemPrompt(opts.langStyle, opts.style)}
 
 ${userText}
 
 OUTPUT FORMAT
 Reply with ONLY one JSON object, inside a single \`\`\`json code block, no other text. Use exactly this shape:
-${JSON_EXAMPLE}
+${jsonExample(opts.langStyle)}
 Write the whole script in one reply; do not stop early or ask questions.`;
 }
 
@@ -243,11 +292,11 @@ export async function generateScript(opts, log = () => {}) {
   const { movieDuration } = opts;
   const { userText, words, sceneCount, hasSrt } = buildRequest(opts);
 
-  log(`Writing Tamil script (~${words} words, ~${sceneCount} scenes) with ${MODEL}...`);
+  log(`Writing ${langName(opts.langStyle)} script (~${words} words, ~${sceneCount} scenes) with ${MODEL}...`);
   const msg = await streamFinal({
     max_tokens: 64000,
     output_config: { effort: "high", format: { type: "json_schema", schema: jsonSchema } },
-    system: systemPrompt(opts.langStyle),
+    system: systemPrompt(opts.langStyle, opts.style),
     messages: [{ role: "user", content: userText }],
   });
   if (msg.stop_reason === "refusal") throw new Error("Claude declined to write this script.");

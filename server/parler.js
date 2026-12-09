@@ -35,6 +35,24 @@ export const PARLER_VOICES = {
     label: "Male narrator (realistic · Parler)",
     description: `A male speaker delivers an engaging, slightly expressive Tamil narration at a moderate pace with a slightly low pitch. ${QUALITY}`,
   },
+  // Picked by ear from test samples. Harish (Malayalam) and Prakash (Telugu) are speakers of
+  // other languages in the model; they read Tamil well enough for narration.
+  "parler:jaya-calm": {
+    label: "Jaya calm (female, realistic · Parler)",
+    description: `Jaya speaks at a slightly slow pace with a calm, natural tone and clear pronunciation. ${QUALITY}`,
+  },
+  "parler:harish": {
+    label: "Harish (male, deep · Parler)",
+    description: `Harish speaks in a deep, confident voice at a moderate pace with clear pronunciation. ${QUALITY}`,
+  },
+  "parler:prakash": {
+    label: "Prakash (male, storyteller · Parler)",
+    description: `Prakash speaks in a clear, engaging storytelling voice at a moderate pace. ${QUALITY}`,
+  },
+  "parler:narrator-deep": {
+    label: "Deep film narrator (male · Parler)",
+    description: `A man speaks Tamil in a deep, calm voice at a slightly slow pace, like a film narrator. ${QUALITY}`,
+  },
 };
 export const isParlerVoice = (v) => typeof v === "string" && v.startsWith("parler:");
 
@@ -63,10 +81,18 @@ function dirBytes(dir) {
   return total;
 }
 
+// The voice worker runs offline, so it needs the model and, from the description encoder's repo
+// (google/flan-t5-large), the config and tokenizer files. Both must be in the cache to count as ready.
 function modelDownloaded() {
   try {
     const snaps = path.join(MODEL_DIR, "snapshots");
-    return fs.readdirSync(snaps).some((s) => fs.existsSync(path.join(snaps, s, "model.safetensors")));
+    const snap = fs.readdirSync(snaps).find((s) => fs.existsSync(path.join(snaps, s, "model.safetensors")));
+    if (!snap) return false;
+    const cfg = JSON.parse(fs.readFileSync(path.join(snaps, snap, "config.json"), "utf8"));
+    const enc = cfg?.text_encoder?._name_or_path;
+    if (!enc) return true;
+    const encSnaps = path.join(path.dirname(MODEL_DIR), `models--${enc.replace("/", "--")}`, "snapshots");
+    return fs.readdirSync(encSnaps).some((s) => fs.existsSync(path.join(encSnaps, s, "config.json")) && fs.existsSync(path.join(encSnaps, s, "spiece.model")));
   } catch {
     return false;
   }
@@ -142,14 +168,22 @@ export function startParlerDownload() {
   dl = { running: true, error: null };
   // The model, plus the tokenizer of its description encoder (a separate small repo), so the
   // voice works offline afterwards.
-  const code = `from huggingface_hub import snapshot_download
-from transformers import AutoConfig, AutoTokenizer
-snapshot_download("${PARLER_MODEL}")
-cfg = AutoConfig.from_pretrained("${PARLER_MODEL}")
-AutoTokenizer.from_pretrained(cfg.text_encoder._name_or_path)
+  // The encoder's name is read from the model's config.json: Transformers' AutoConfig doesn't know
+  // the "parler_tts" model type. Only the encoder's config and tokenizer files are needed (its
+  // weights ship inside the model).
+  const code = `import json, os
+from huggingface_hub import snapshot_download
+from transformers import AutoTokenizer
+d = snapshot_download("${PARLER_MODEL}")
+enc = json.load(open(os.path.join(d, "config.json")))["text_encoder"]["_name_or_path"]
+snapshot_download(enc, allow_patterns=["*.json", "*.model"])
+AutoTokenizer.from_pretrained(enc)
 AutoTokenizer.from_pretrained("${PARLER_MODEL}")`;
   const p = spawn(PY, ["-c", code], {
-    env: { ...process.env, HF_HUB_DISABLE_TELEMETRY: "1" },
+    // Xet transfers keep a file out of the cache folder until it is complete, so the progress
+    // bar (which measures that folder) would sit at 0% for the whole 3.75 GB. The classic
+    // transfer writes as it goes, so progress is real.
+    env: { ...process.env, HF_HUB_DISABLE_TELEMETRY: "1", HF_HUB_DISABLE_XET: "1" },
     stdio: ["ignore", "ignore", "pipe"],
   });
   let err = "";
@@ -233,7 +267,29 @@ function workerState() {
   return worker.ready ? "loaded" : "loading";
 }
 
+// Close the worker with the server (node --watch restarts send SIGTERM).
+let exitHooked = false;
+function closeWorkerOnExit() {
+  if (exitHooked) return;
+  exitHooked = true;
+  const close = () => {
+    try {
+      worker?.p.kill();
+    } catch {
+      /* already gone */
+    }
+  };
+  process.on("exit", close);
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.once(sig, () => {
+      close();
+      process.exit(0);
+    });
+  }
+}
+
 function startWorker() {
+  closeWorkerOnExit();
   const p = spawn(PY, [WORKER], {
     env: { ...process.env, HF_HUB_DISABLE_TELEMETRY: "1", HF_HUB_OFFLINE: "1" },
     stdio: ["pipe", "pipe", "pipe"],
@@ -283,12 +339,22 @@ function touchIdle() {
 }
 
 // Cached by voice + text, so re-voicing at another speed doesn't regenerate the audio.
+// The same text asked for twice at once (two renders, or a preview during a render) is
+// generated once and shared.
+const inflight = new Map();
 export async function parlerSpeak(text, voice, cacheDir, log = () => {}) {
   const v = PARLER_VOICES[voice];
   if (!v) throw new Error(`Unknown Parler voice ${voice}`);
   const hash = crypto.createHash("sha1").update(`${voice}\n${v.description}\n${text}`).digest("hex");
   const out = path.join(cacheDir, `${hash}.wav`);
   if (fs.existsSync(out)) return out;
+  if (inflight.has(out)) return inflight.get(out);
+  const p = generate(text, v, cacheDir, out, log).finally(() => inflight.delete(out));
+  inflight.set(out, p);
+  return p;
+}
+
+async function generate(text, v, cacheDir, out, log) {
   if (!modelDownloaded()) throw new Error("The Parler voice model isn't downloaded yet. Set it up in step 4 (Voice & video).");
   if (!worker) {
     log("Loading the realistic voice model (first time takes about a minute)...");
@@ -299,8 +365,13 @@ export async function parlerSpeak(text, voice, cacheDir, log = () => {}) {
   touchIdle();
   const id = w.nextId++;
   const result = new Promise((resolve, reject) => w.pending.set(id, { resolve, reject }));
-  w.p.stdin.write(JSON.stringify({ id, text, description: v.description, out }) + "\n");
+  // Written under a temporary name and renamed when complete, so a server restart mid-write
+  // can't leave a broken file that later counts as cached.
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const part = out.replace(/\.wav$/, ".part.wav");
+  w.p.stdin.write(JSON.stringify({ id, text, description: v.description, out: part }) + "\n");
   await result;
+  fs.renameSync(part, out);
   touchIdle();
   return out;
 }

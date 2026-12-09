@@ -1,7 +1,7 @@
 // Small inline icon set (stroke icons, 24px grid) so the app needs no icon library.
 const PATHS = {
   film: "M4 4h16v16H4zM8 4v16M16 4v16M4 8h4M4 12h4M4 16h4M16 8h4M16 12h4M16 16h4",
-  sparkle: "M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8zM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z",
+  sparkle: "M4 20l1-4L16 5l3 3L8 19zM14 7l3 3M4 20h6",
   trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6",
   up: "M12 19V5M6 11l6-6 6 6",
   down: "M12 5v14M6 13l6 6 6-6",
@@ -22,7 +22,14 @@ const PATHS = {
   moon: "M20 14.5A8 8 0 119.5 4a6.5 6.5 0 0010.5 10.5z",
   monitor: "M3 5h18v11H3zM8 20h8M12 16v4",
   lock: "M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 017 0v3",
-  wand:"M4 20L15 9M13 7l4 4M17 3v3M15.5 4.5h3M20 8v2M19 9h2",
+  prev: "M15 6l-6 6 6 6",
+  next: "M9 6l6 6-6 6",
+  chevdown: "M6 9l6 6 6-6",
+  chevup: "M6 15l6-6 6 6",
+  list: "M9 6h11M9 12h11M9 18h11M4 6h1M4 12h1M4 18h1",
+  search: "M10.5 4a6.5 6.5 0 100 13 6.5 6.5 0 000-13zM15.3 15.3L20 20",
+  wand: "M3 12h2M7 8v8M11 5v14M15 9v6M19 11v2M21 12h0",
+  volume: "M4 9h4l5-4v14l-5-4H4zM16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12",
 };
 
 export default function Icon({ name, size = 16, className = "" }) {
@@ -34,9 +41,9 @@ export default function Icon({ name, size = 16, className = "" }) {
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.8"
+      strokeWidth="1.6"
       strokeLinecap="round"
-      strokeLinejoin="round"
+      strokeLinejoin="miter"
       aria-hidden="true"
     >
       <path d={PATHS[name] || ""} />

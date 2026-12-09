@@ -1,6 +1,6 @@
 // Rewrite one scene (or write a new one) with the chosen AI, using the scenes around it
 // and the subtitles at that point in the movie as context.
-import { systemPrompt, streamFinal, textOf } from "./script.js";
+import { langName, systemPrompt, streamFinal, textOf } from "./script.js";
 import { compactSrt, parseSrt, secondsToTs, tsToSeconds } from "./srt.js";
 import { runOllama } from "./ollama.js";
 import { runCli } from "./cli.js";
@@ -42,8 +42,8 @@ function sceneWindow(script, index, movieDuration) {
   return [from, Math.max(to, from + 60)];
 }
 
-function buildPrompt({ script, index, instruction, srtText, movieDuration, isNew, langStyle }) {
-  const SYSTEM = systemPrompt(langStyle);
+function buildPrompt({ script, index, instruction, srtText, movieDuration, isNew, langStyle, style }) {
+  const SYSTEM = systemPrompt(langStyle, style);
   const s = script.scenes[index];
   const prev = script.scenes[index - 1];
   const next = script.scenes[index + 1];
@@ -54,9 +54,9 @@ function buildPrompt({ script, index, instruction, srtText, movieDuration, isNew
   const task = isNew
     ? `Write ONE NEW scene to go between the previous and next scene below.
 What the user wants in this scene: ${instruction || "the part of the story that happens between those two scenes"}.
-Length: about 50-90 Tamil words.`
+Length: about 50-90 ${langName(langStyle)} words.`
     : `Rewrite ONE scene of the script.
-User's instruction: ${instruction || "Make it sound more natural and engaging in spoken Tamil. Keep the same events and about the same length."}
+User's instruction: ${instruction || "Make it sound more natural and engaging in spoken ${langName(langStyle)}. Keep the same events and about the same length."}
 Keep about ${targetWords} words unless the instruction asks for shorter or longer.`;
 
   return `${SYSTEM}
@@ -83,7 +83,7 @@ Clips: 2-5 movie time ranges (HH:MM:SS), each 3-12 seconds, that show what the n
 Heading: a short English label.
 
 Reply with ONLY one JSON object, no other text:
-{"heading": "...", "narration": "Tamil narration", "clips": [{"start": "HH:MM:SS", "end": "HH:MM:SS"}]}`;
+{"heading": "...", "narration": "${langName(langStyle)} narration", "clips": [{"start": "HH:MM:SS", "end": "HH:MM:SS"}]}`;
 }
 
 function parseReply(text, whole = false) {
@@ -109,7 +109,7 @@ export async function rewriteScene(opts, log = () => {}) {
     const msg = await streamFinal({
       max_tokens: 4000,
       output_config: { effort: "medium", format: { type: "json_schema", schema: sceneSchema } },
-      system: systemPrompt(opts.langStyle),
+      system: systemPrompt(opts.langStyle, opts.style),
       messages: [{ role: "user", content: prompt }],
     });
     if (msg.stop_reason === "refusal") throw new Error("Claude declined to rewrite this scene.");
@@ -145,8 +145,8 @@ export async function rewriteScene(opts, log = () => {}) {
 
 // Continuity pass over the whole script: fix transitions between scenes, remove quoted
 // subtitle dialogue and garbled words. Events, scene count and clips stay the same.
-export async function polishScript({ engine, ollamaModel, script, instruction, langStyle }, log = () => {}) {
-  const SYSTEM = systemPrompt(langStyle);
+export async function polishScript({ engine, ollamaModel, script, instruction, langStyle, style }, log = () => {}) {
+  const SYSTEM = systemPrompt(langStyle, style);
   const n = script.scenes.length;
   const schema = {
     type: "object",
@@ -163,7 +163,7 @@ export async function polishScript({ engine, ollamaModel, script, instruction, l
 
 Movie: ${script.movie_title || "(unknown)"}
 
-Below is a Tamil recap script split into ${n} scenes. Edit it so it plays as ONE smooth, continuous story:
+Below is a ${langName(langStyle)} recap script split into ${n} scenes. Edit it so it plays as ONE smooth, continuous story:
 - Every scene must flow from the one before it, with a natural linking phrase, and no repeated information.
 - Remove any copied dialogue or quotation marks; retell in the narrator's own words.
 - Fix garbled, misheard or nonsense words (they come from automatic subtitles). If a phrase makes no sense, drop it.

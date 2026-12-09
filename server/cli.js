@@ -165,7 +165,10 @@ async function runOnce(engine, prompt, { web = false, log = () => {}, schema = n
 
   try {
     return await new Promise((resolve, reject) => {
-      const p = spawn(which(bin), args, { cwd: dir, env: cleanEnv(), stdio: ["pipe", "pipe", "pipe"] });
+      // Gemini CLI won't run headless in a folder it hasn't been told to trust. This folder is
+      // the empty temp folder made above (only the prompt is in it), so trusting it is safe.
+      const env = engine === "gemini-cli" ? { ...cleanEnv(), GEMINI_CLI_TRUST_WORKSPACE: "true" } : cleanEnv();
+      const p = spawn(which(bin), args, { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"] });
       let out = "";
       let err = "";
       const timer = setTimeout(() => {

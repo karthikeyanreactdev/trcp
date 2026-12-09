@@ -2,9 +2,9 @@
 // optional YouTube Shorts parts, Tamil captions (.srt) and upload metadata.
 import fs from "node:fs/promises";
 import path from "node:path";
-import { synthesize } from "./tts.js";
+import { ownPaceVoice, synthesize } from "./tts.js";
 import { concatAudio, concatCopy, duration, probe, run } from "./ffmpeg.js";
-import { buildSrt } from "./srt.js";
+import { buildSrt, tsToSeconds } from "./srt.js";
 
 const TAIL = 0.4; // seconds of breathing room after each scene's narration
 
@@ -14,7 +14,7 @@ const SIZES = {
 };
 
 // Fold the hook into the first scene and the outro into the last one.
-function narrationScenes(script) {
+export function narrationScenes(script) {
   const scenes = script.scenes.map((s) => ({ ...s, clips: [...s.clips] }));
   if (script.hook) scenes[0].narration = `${script.hook} ${scenes[0].narration}`;
   if (script.outro) scenes[scenes.length - 1].narration += ` ${script.outro}`;
@@ -80,8 +80,26 @@ const ENCODE = [
   "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
 ];
 
-async function renderSegment({ moviePath, movieInfo, clips, narrationWav, need, outFile, cfg }) {
+// A scene's "movie moment": after the voice-over, the movie plays with its own sound
+// for a few seconds (a punch dialogue, a song line). Returns the clip to play, or null.
+export function movieMoment(scene, clips, movieDur) {
+  const m = scene.movieMoment;
+  const len = Math.min(30, Number(m?.seconds) || 0);
+  if (len < 0.5) return null;
+  let start = m.start !== "" && m.start != null ? tsToSeconds(m.start) : NaN;
+  if (!Number.isFinite(start)) {
+    const last = clips[clips.length - 1];
+    start = last ? last.start + last.len : 0; // carry on from where the scene's clips stop
+  }
+  if (movieDur) start = Math.max(0, Math.min(start, movieDur - len));
+  return { start, len };
+}
+
+export async function renderSegment({ moviePath, movieInfo, clips, narrationWav, need, outFile, cfg, moment }) {
   const [W, H] = SIZES[cfg.aspect][cfg.resolution];
+  const fade = Math.max(0.05, Number(cfg.momentFade ?? 0.8));
+  const total = need + (moment ? moment.len : 0);
+  if (moment) clips = [...clips, moment];
   const args = ["-y", "-v", "error"];
   clips.forEach((c) => args.push("-ss", c.start.toFixed(3), "-t", c.len.toFixed(3), "-i", moviePath));
   const narrIdx = clips.length;
@@ -94,16 +112,21 @@ async function renderSegment({ moviePath, movieInfo, clips, narrationWav, need, 
   });
   if (movieInfo.hasAudio) {
     f.push(`${clips.map((_, k) => `[v${k}][a${k}]`).join("")}concat=n=${clips.length}:v=1:a=1[vc][ac]`);
-    f.push(`[ac]volume=${cfg.bgVolume},apad[bga]`);
+    // Movie sound sits low under the voice, then rises to full for the movie moment.
+    const vol = moment
+      ? `'if(lt(t,${need.toFixed(3)}),${cfg.bgVolume},min(1,${cfg.bgVolume}+(1-${cfg.bgVolume})*(t-${need.toFixed(3)})/${fade}))':eval=frame`
+      : `${cfg.bgVolume}`;
+    f.push(`[ac]volume=${vol},apad[bga]`);
   } else {
     f.push(`${clips.map((_, k) => `[v${k}]`).join("")}concat=n=${clips.length}:v=1:a=0[vc]`);
     f.push(`anullsrc=r=48000:cl=stereo[bga]`);
   }
   f.push(`[vc]tpad=stop_mode=clone:stop_duration=30[v]`);
   f.push(`[${narrIdx}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${cfg.narrationGain},apad[nar]`);
+  // (The voice has already finished when the moment starts, so it needs no fade of its own.)
   f.push(`[nar][bga]amix=inputs=2:duration=longest:normalize=0[a]`);
 
-  args.push("-filter_complex", f.join(";"), "-map", "[v]", "-map", "[a]", "-t", need.toFixed(3), ...ENCODE, outFile);
+  args.push("-filter_complex", f.join(";"), "-map", "[v]", "-map", "[a]", "-t", total.toFixed(3), ...ENCODE, outFile);
   await run("ffmpeg", args);
 }
 
@@ -158,7 +181,7 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
     narrationGain: 1.5,
     targetSeconds: 480,
     matchLength: true,
-    voiceSpeed: 15,
+    voiceSpeed: ownPaceVoice(config?.voice) ? 0 : 15,
     shortsSplitSeconds: 0,
     ...config,
   };
@@ -174,10 +197,37 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
   // 1. Narration audio (and one speed correction pass to land near the target length).
   async function speakAll(ratePercent, label) {
     const out = [];
+    // Time left, from how long the scenes that really had to be voiced took (saved scenes
+    // come back in a moment and would make the estimate far too hopeful).
+    let slowSecs = 0;
+    let slowCount = 0;
     for (let i = 0; i < n; i++) {
-      update({ step: `${label}: scene ${i + 1}/${n}`, progress: 0.05 + 0.3 * (i / n) });
+      const perScene = slowCount ? slowSecs / slowCount : 0;
+      const left = perScene * (n - i);
+      const eta = perScene
+        ? ` · about ${perScene >= 60 ? `${(perScene / 60).toFixed(1)} min` : `${Math.round(perScene)} s`} per scene, ${left >= 90 ? `${Math.round(left / 60)} min` : `${Math.round(left)} s`} left`
+        : "";
+      const step = `${label}: scene ${i + 1}/${n}${eta}`;
+      update({ step, progress: 0.05 + 0.3 * (i / n) });
       const dir = path.join(work, `tts_${Math.round(ratePercent)}_${i}`);
-      const chunks = await synthesize(scenes[i].narration, dir, { voice: cfg.voice, ratePercent, cacheDir: PARLER_CACHE, log: (m) => update({ log: m }) });
+      const t0 = Date.now();
+      // A running clock on slow scenes, so a long one (Parler on a busy Mac can take minutes)
+      // shows it is still working instead of looking frozen.
+      const clock = setInterval(() => {
+        const s = Math.round((Date.now() - t0) / 1000);
+        if (s >= 10) update({ step: `${step} · voicing this one for ${s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`}`, quiet: true });
+      }, 5000);
+      let chunks;
+      try {
+        chunks = await synthesize(scenes[i].narration, dir, { voice: cfg.voice, ratePercent, cacheDir: PARLER_CACHE, log: (m) => update({ log: m }) });
+      } finally {
+        clearInterval(clock);
+      }
+      const took = (Date.now() - t0) / 1000;
+      if (took > 3) {
+        slowSecs += took;
+        slowCount++;
+      }
       const wav = path.join(work, `narr_${i}.wav`);
       await concatAudio(chunks, wav, path.join(dir, "list.txt"));
       out.push({ wav, dur: await duration(wav) });
@@ -189,11 +239,17 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
   // but never slows it below what the user picked (slow Tamil TTS sounds dragged).
   const baseRate = Math.max(-20, Math.min(60, Number(cfg.voiceSpeed) || 0));
   let rate = baseRate;
-  let audio = await speakAll(rate, "Tamil voice-over");
-  const spoken = audio.reduce((a, x) => a + x.dur + TAIL, 0);
+  let audio = await speakAll(rate, cfg.langStyle === "english" ? "English voice-over" : "Tamil voice-over");
+  // Movie moments add their own seconds, so the voice only has to fit what is left of the target.
+  const momentSecs = scenes.reduce((a, sc) => a + Math.min(30, Number(sc.movieMoment?.seconds) || 0), 0);
+  const spoken = audio.reduce((a, x) => a + x.dur + TAIL, 0) + momentSecs;
   if (cfg.matchLength && cfg.targetSeconds && spoken > cfg.targetSeconds * 1.08) {
     // Edge rate is relative to normal speed: duration scales by (100 + base) / (100 + rate).
-    rate = Math.min(baseRate + 35, (100 + baseRate) * (spoken / cfg.targetSeconds) - 100);
+    // Parler and Gemini are sped up after the fact, which sounds rushed past about +10%; Edge re-speaks natively.
+    const maxUp = ownPaceVoice(cfg.voice) ? 10 : 35;
+    const voice = spoken - momentSecs;
+    const room = Math.max(1, cfg.targetSeconds - momentSecs);
+    rate = Math.min(baseRate + maxUp, (100 + baseRate) * (voice / room) - 100);
     update({ log: `Narration is ${Math.round(spoken)}s vs target ${cfg.targetSeconds}s; re-voicing at +${Math.round(rate)}% speed.` });
     audio = await speakAll(rate, "Adjusting voice speed");
   } else if (cfg.targetSeconds && spoken < cfg.targetSeconds * 0.92) {
@@ -206,8 +262,9 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
     update({ step: `Cutting clips: scene ${i + 1}/${n}`, progress: 0.35 + 0.55 * (i / n) });
     const need = audio[i].dur + TAIL;
     const clips = planClips(scenes[i].clips, need, movieInfo.duration);
+    const moment = movieMoment(scenes[i], clips, movieInfo.duration);
     const seg = path.join(work, `seg_${String(i).padStart(3, "0")}.mp4`);
-    await renderSegment({ moviePath, movieInfo, clips, narrationWav: audio[i].wav, need, outFile: seg, cfg });
+    await renderSegment({ moviePath, movieInfo, clips, narrationWav: audio[i].wav, need, outFile: seg, cfg, moment });
     segs.push({ file: seg, dur: await duration(seg) });
   }
 

@@ -17,7 +17,7 @@ echo "Creating Python 3.11 environment in ./tts-env ..."
 uv venv --python 3.11 tts-env
 echo "Installing Parler-TTS, PyTorch and the Hugging Face CLI (about 1 GB) ..."
 uv pip install --python tts-env/bin/python \
-  "git+https://github.com/huggingface/parler-tts.git" torch soundfile "huggingface_hub[cli]"
+  "git+https://github.com/huggingface/parler-tts.git" torch soundfile "huggingface_hub[cli]" "protobuf>=5.26"
 
 tts-env/bin/python -c "import torch, parler_tts; print('OK  torch', torch.__version__, '| Apple GPU (MPS):', torch.backends.mps.is_available())"
 echo
