@@ -2,6 +2,15 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
+import { run } from "./ffmpeg.js";
+import { PARLER_VOICES, isParlerVoice, parlerSpeak } from "./parler.js";
+
+// Edge voices (online, instant) plus the local realistic Parler voices.
+export function allVoices() {
+  const out = { ...VOICES };
+  for (const [id, v] of Object.entries(PARLER_VOICES)) out[id] = v.label;
+  return out;
+}
 
 export const VOICES = {
   "ta-IN-PallaviNeural": "Pallavi (female, India)",
@@ -59,7 +68,17 @@ async function withRetry(fn, tries = 3) {
  * Speak `text` into `outFile` (mp3). `ratePercent` is e.g. 10 for +10% speed.
  * Returns the list of chunk files (concatenated by the caller with ffmpeg).
  */
-export async function synthesize(text, workDir, { voice = "ta-IN-PallaviNeural", ratePercent = 0 } = {}) {
+export async function synthesize(text, workDir, { voice = "ta-IN-PallaviNeural", ratePercent = 0, cacheDir, log } = {}) {
+  if (isParlerVoice(voice)) {
+    // Parler speaks at its own pace; speed is applied afterwards with ffmpeg atempo
+    // (keeps the pitch), so changing speed reuses the cached audio.
+    const wav = await parlerSpeak(text, voice, cacheDir || path.join(workDir, "..", "parler-cache"), log);
+    const tempo = Math.max(0.5, Math.min(2, 1 + ratePercent / 100));
+    await fs.mkdir(workDir, { recursive: true });
+    const out = path.join(workDir, "voice.mp3");
+    await run("ffmpeg", ["-y", "-i", wav, "-af", `atempo=${tempo.toFixed(3)}`, "-ar", "24000", "-ac", "1", "-b:a", "96k", out]);
+    return [out];
+  }
   const rate = `${ratePercent >= 0 ? "+" : ""}${Math.round(ratePercent)}%`;
   const files = [];
   const chunks = chunkText(text);

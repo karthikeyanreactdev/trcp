@@ -72,7 +72,8 @@ export default function App() {
   const [meta, setMeta] = useState(() => load("recap.meta", EMPTY_META));
   const [cfg, setCfg] = useState(() => load("recap.cfg", DEFAULT_CFG));
   const [script, setScriptRaw] = useState(() => load("recap.script", { script: null }).script);
-  const [step, setStep] = useState(() => load("recap.step", 1));
+  // A saved later step without a script (e.g. after New project) falls back to step 1.
+  const [step, setStep] = useState(() => { const s = load("recap.step", 1); return s > 2 && !load("recap.script", { script: null }).script ? 1 : s; });
   const [job, setJob] = useState(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -1062,12 +1063,20 @@ function VoiceControls({ cfg, setCfg, voices, script, busy, setError }) {
     }
   }
 
+  const parler = cfg.voice?.startsWith("parler:");
+  const list = Object.entries(voices);
   return (
+    <>
     <div className="grid3">
       <div className="field">
         <label>Voice</label>
         <select value={cfg.voice} onChange={(e) => setCfg({ ...cfg, voice: e.target.value })}>
-          {Object.entries(voices).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          <optgroup label="Realistic · on this Mac (Parler, slower)">
+            {list.filter(([id]) => id.startsWith("parler:")).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </optgroup>
+          <optgroup label="Microsoft Edge · online, instant">
+            {list.filter(([id]) => !id.startsWith("parler:")).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </optgroup>
         </select>
       </div>
       <div className="field">
@@ -1080,7 +1089,113 @@ function VoiceControls({ cfg, setCfg, voices, script, busy, setError }) {
           <Icon name="play" /> {loading ? "Making sample…" : "Listen to the opening"}
         </button>
         {sample && <audio src={sample} controls autoPlay />}
+        {parler && loading && <p className="hint">The first sample loads the voice model, about a minute.</p>}
       </div>
+    </div>
+    {parler && <ParlerSetup />}
+    </>
+  );
+}
+
+// Step-by-step setup for the realistic Parler voices: Hugging Face sign-in, accept the
+// model's terms, download the model once. Re-checks by itself while a step is in progress.
+function ParlerSetup() {
+  const [st, setSt] = useState(null);
+  const [err, setErr] = useState("");
+  const [watch, setWatch] = useState(false);
+  const load = (fresh) =>
+    fetch(`/api/parler/status${fresh ? "?fresh=1" : ""}`).then((r) => r.json()).then(setSt).catch(() => {});
+  useEffect(() => {
+    load(true);
+  }, []);
+  const downloading = !!st?.download?.running;
+  useEffect(() => {
+    if (!watch && !downloading) return;
+    const t = setInterval(() => load(!downloading), 4000);
+    return () => clearInterval(t);
+  }, [watch, downloading]);
+  useEffect(() => {
+    if (st?.step === "ready") setWatch(false);
+  }, [st?.step]);
+
+  async function post(url) {
+    setErr("");
+    try {
+      await api.post(url, {});
+      setWatch(true);
+      load(true);
+    } catch (e) {
+      setErr(e.message);
+    }
+  }
+  if (!st) return null;
+  if (st.step === "ready") {
+    return (
+      <p className="hint okt parlerready">
+        <Icon name="check" size={13} /> Realistic voice is ready. It runs on this Mac: about 1-3x real time on Apple Silicon, so an 8-minute recap
+        takes roughly 10-25 minutes to voice. Changing the speed later reuses the same audio.
+      </p>
+    );
+  }
+  const order = ["env", "signin", "terms", "download"];
+  const at = order.indexOf(st.step);
+  const state = (i) => (i < at ? "done" : i === at ? "current" : "todo");
+  const dl = st.download;
+  const steps = [
+    {
+      title: "Sign in to Hugging Face",
+      body: "Opens a Terminal window: create a free Read token on huggingface.co and paste it there. The app never sees it.",
+      action: <button onClick={() => post("/api/parler/login")}>Sign in</button>,
+    },
+    {
+      title: "Accept the model's terms",
+      body: "Open the model page while signed in and click \"Agree and access repository\". Then check again.",
+      action: (
+        <span className="pact">
+          <a className="btn ghost" href={st.page} target="_blank" rel="noreferrer" onClick={() => setWatch(true)}>Open model page</a>
+          <button className="ghost" onClick={() => load(true)}>Check again</button>
+        </span>
+      ),
+    },
+    {
+      title: "Download the voice model (3.75 GB, once)",
+      body: dl?.error
+        ? `Download failed: ${dl.error}`
+        : downloading
+          ? `Downloading… ${Math.round((dl.progress || 0) * 100)}% (${(dl.bytes / 1e9).toFixed(2)} GB)`
+          : "Saved in your Hugging Face cache, used offline afterwards.",
+      action: <button onClick={() => post("/api/parler/download")} disabled={downloading}>{downloading ? "Downloading…" : dl?.error ? "Retry" : "Download"}</button>,
+      bar: downloading ? dl.progress : null,
+    },
+  ];
+  return (
+    <div className="parler">
+      <div className="parlerhead">
+        <b>Set up the realistic voices</b>
+        <span>Indic Parler-TTS by AI4Bharat, free and local. Until it's set up, use an Edge voice.</span>
+      </div>
+      {st.step === "env" ? (
+        <p className="hint warn">{st.detail}</p>
+      ) : (
+        <ol className="psteps">
+          {steps.map((s, i) => (
+            <li key={s.title} className={state(i + 1)}>
+              <span className="dot">{state(i + 1) === "done" ? <Icon name="check" size={12} /> : i + 1}</span>
+              <div>
+                <b>{s.title}</b>
+                {state(i + 1) === "current" && (
+                  <>
+                    <span>{s.body}</span>
+                    {s.bar != null && <span className="stepbar"><span style={{ width: `${Math.round(s.bar * 100)}%` }} /></span>}
+                  </>
+                )}
+              </div>
+              {state(i + 1) === "current" && s.action}
+            </li>
+          ))}
+        </ol>
+      )}
+      {err && <p className="hint warn">{err}</p>}
     </div>
   );
 }

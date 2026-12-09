@@ -409,3 +409,19 @@ audio { height: 34px; width: 100%; margin-top: 6px; }
 label.btn { font-size: 14px; color: var(--accent-ink); cursor: pointer; }
 label.btn.ghost { color: var(--text); }
 label.btn.disabled { opacity: 0.45; pointer-events: none; }
+
+/* Realistic (Parler) voice setup */
+.parler { margin-top: 16px; padding: 16px; border-radius: 12px; background: var(--card); border: 1px solid var(--line-strong); }
+.parlerhead b { display: block; font-size: 14.5px; }
+.parlerhead span { font-size: 13px; color: var(--muted); }
+.psteps { list-style: none; margin: 14px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.psteps li { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); }
+.psteps li > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.psteps li > div span { font-size: 12.5px; color: var(--muted); }
+.psteps li.current { border-color: var(--accent); background: var(--accent-soft); }
+.psteps li.done .dot { background: var(--ok); border-color: var(--ok); color: var(--card); }
+.psteps li.current .dot { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.psteps li.todo { opacity: 0.6; }
+.pact { display: flex; gap: 8px; flex-wrap: wrap; }
+.pact a.btn { text-decoration: none; }
+.parlerready { display: flex; gap: 6px; align-items: flex-start; margin-top: 12px; }

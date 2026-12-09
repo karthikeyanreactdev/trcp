@@ -62,7 +62,24 @@ Or run `npm run models`, which does the same. The first file is the speech-recog
 
 ### Tamil voice
 
-Nothing to download. The voices are Microsoft Edge neural voices (via `msedge-tts`), which need an internet connection while rendering.
+Two kinds of voices:
+
+- **Microsoft Edge voices** (default): nothing to download, instant, need an internet connection while rendering (via `msedge-tts`).
+- **Realistic voices, on your Mac** *(optional)*: [Indic Parler-TTS](https://huggingface.co/ai4bharat/indic-parler-tts) by AI4Bharat. Tamil speakers **Jaya** and **Kavitha** (female) plus a described **male narrator**. Free and offline once set up, but slower: about 1-3x real time on Apple Silicon (an 8-minute recap takes roughly 10-25 minutes to voice).
+
+Set up the realistic voices:
+
+1. Install the Python environment (~1 GB, needs [uv](https://docs.astral.sh/uv/) and `git-lfs`):
+   ```bash
+   brew install uv git-lfs
+   npm run voices:setup
+   ```
+2. In the app, step 4 (Voice & video), pick a *Realistic* voice. A setup card walks you through:
+   - **Sign in to Hugging Face**: opens a Terminal running `hf auth login`; paste a free *Read* token from https://huggingface.co/settings/tokens.
+   - **Accept the model's terms** on https://huggingface.co/ai4bharat/indic-parler-tts ("Agree and access repository"). The model is gated.
+   - **Download the model** (3.75 GB, once) into your Hugging Face cache (`~/.cache/huggingface/hub`).
+
+Generated voice lines are cached in `workspace/parler-cache`, so changing the speed or re-rendering doesn't generate them again (speed is applied with ffmpeg `atempo`, which keeps the pitch).
 
 ## 3. Run
 
@@ -135,12 +152,15 @@ server/                 Express API
   scene.js              rewrite one scene, write a new scene, polish the whole script
   ollama.js             local model (Ollama) with JSON-schema output
   cli.js                Grok / Claude / Codex / Gemini CLI runners
+  parler.js             realistic local voices (Indic Parler-TTS worker, setup, download)
   auth.js               sign-in status and sign-in launcher for the CLIs
   wiki.js               plot from Wikipedia
   transcribe.js         Whisper subtitles
-  tts.js                Tamil voices (Edge)
+  tts.js                Tamil voices (Edge, or Parler + ffmpeg speed)
   render.js             clip planning, ffmpeg rendering, Shorts split, captions
 scripts/download-models.sh   Whisper model download
+scripts/setup-voices.sh      Python env for the realistic voices (npm run voices:setup)
+scripts/parler_worker.py     keeps the Parler model loaded and speaks one line per request
 workspace/              created at runtime (git-ignored)
 ```
 

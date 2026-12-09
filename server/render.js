@@ -147,6 +147,8 @@ function groupParts(durations, maxSec) {
 }
 
 export async function renderRecap({ moviePath, script, config, outDir, update }) {
+  // outDir is workspace/outputs/<run>; realistic-voice audio is cached once per workspace.
+  const PARLER_CACHE = path.join(outDir, "..", "..", "parler-cache");
   const cfg = {
     voice: "ta-IN-PallaviNeural",
     aspect: "16:9",
@@ -175,7 +177,7 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
     for (let i = 0; i < n; i++) {
       update({ step: `${label}: scene ${i + 1}/${n}`, progress: 0.05 + 0.3 * (i / n) });
       const dir = path.join(work, `tts_${Math.round(ratePercent)}_${i}`);
-      const chunks = await synthesize(scenes[i].narration, dir, { voice: cfg.voice, ratePercent });
+      const chunks = await synthesize(scenes[i].narration, dir, { voice: cfg.voice, ratePercent, cacheDir: PARLER_CACHE, log: (m) => update({ log: m }) });
       const wav = path.join(work, `narr_${i}.wav`);
       await concatAudio(chunks, wav, path.join(dir, "list.txt"));
       out.push({ wav, dur: await duration(wav) });

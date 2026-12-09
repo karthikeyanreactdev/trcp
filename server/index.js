@@ -11,7 +11,8 @@ import { listOllamaModels, runOllama } from "./ollama.js";
 import { fetchWikipediaPlot } from "./wiki.js";
 import { transcribeMovie, whisperStatus } from "./transcribe.js";
 import { renderRecap } from "./render.js";
-import { VOICES, synthesize } from "./tts.js";
+import { allVoices, synthesize } from "./tts.js";
+import { PARLER_PAGE, parlerStatus, startHfLogin, startParlerDownload } from "./parler.js";
 import { rewriteScene, polishScript } from "./scene.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
 import { ENGINES, availableEngines, runCli } from "./cli.js";
@@ -56,7 +57,18 @@ app.get("/api/jobs/:id", (req, res) => {
   res.json(job);
 });
 
-app.get("/api/voices", (_req, res) => res.json(VOICES));
+app.get("/api/voices", (_req, res) => res.json(allVoices()));
+// Realistic Parler voices: setup state, Hugging Face sign-in and the one-time model download.
+app.get("/api/parler/status", async (req, res) => res.json({ ...(await parlerStatus({ fresh: req.query.fresh === "1" })), page: PARLER_PAGE }));
+app.post("/api/parler/login", (_req, res) => {
+  try {
+    startHfLogin();
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+app.post("/api/parler/download", (_req, res) => res.json(startParlerDownload()));
 // Short voice preview so the speed can be tuned without a full render.
 app.post("/api/voice/sample", async (req, res) => {
   try {
@@ -64,7 +76,7 @@ app.post("/api/voice/sample", async (req, res) => {
     const clean = String(text || "").trim().slice(0, 400);
     if (!clean) return res.status(400).json({ error: "No text to speak." });
     const dir = path.join(WORKSPACE, "samples", crypto.randomUUID());
-    const [file] = await synthesize(clean, dir, { voice, ratePercent: Number(speed) || 0 });
+    const [file] = await synthesize(clean, dir, { voice, ratePercent: Number(speed) || 0, cacheDir: path.join(WORKSPACE, "parler-cache") });
     res.type("audio/mpeg").sendFile(file, () => fs.rm(dir, { recursive: true, force: true }, () => {}));
   } catch (e) {
     res.status(500).json({ error: e.message });
