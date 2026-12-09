@@ -40,6 +40,8 @@ Tested on macOS (Apple Silicon, M-series). Linux works for everything except the
 
 ## 2. Download the models
 
+**Easiest:** start the app and click **Models** in the sidebar. It lists every model, shows which are already on your Mac, links to each source, and downloads the missing ones with a progress bar (Gemma needs the Ollama app open; Parler needs the Hugging Face steps below first). The commands below do the same from a terminal.
+
 ### Script writer (local, ~8 GB)
 
 ```bash
@@ -152,6 +154,7 @@ server/                 Express API
   scene.js              rewrite one scene, write a new scene, polish the whole script
   ollama.js             local model (Ollama) with JSON-schema output
   cli.js                Grok / Claude / Codex / Gemini CLI runners
+  models.js             Models menu: status, links and downloads with progress
   parler.js             realistic local voices (Indic Parler-TTS worker, setup, download)
   auth.js               sign-in status and sign-in launcher for the CLIs
   wiki.js               plot from Wikipedia

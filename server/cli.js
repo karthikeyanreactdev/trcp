@@ -40,7 +40,7 @@ const GROK_NO_TOOLS = [
   "search_tool", "image_gen", "image_edit", "reference_to_video",
 ].join(",");
 
-function command(engine, promptFile, { web, schema, dir }) {
+function command(engine, promptFile, { web, schema, dir, maxTurns }) {
   switch (engine) {
     case "codex-cli":
       // Headless Codex: prompt on stdin, read-only sandbox (it can't change any files),
@@ -79,7 +79,7 @@ function command(engine, promptFile, { web, schema, dir }) {
         args: [
           "--prompt-file", promptFile,
           "--output-format", "plain",
-          "--max-turns", web ? "16" : "4",
+          "--max-turns", String(maxTurns || (web ? 16 : 6)),
           "--disallowed-tools", GROK_NO_TOOLS,
           "--no-subagents",
           "--no-plan",
@@ -141,16 +141,16 @@ export async function runCli(engine, prompt, opts = {}) {
     try {
       return await runOnce(engine, prompt, opts);
     } catch (e) {
-      if (!retryPrompt || !/max turns/i.test(e.message)) throw e;
-      log(`${ENGINES[engine].label} spent all its turns searching the web. Trying again without web search...`);
-      return await runOnce(engine, retryPrompt, { ...opts, web: false });
+      if (!/max turns/i.test(e.message)) throw e;
+      log(`${ENGINES[engine].label} ran out of turns${opts.web ? " while searching the web" : ""}. Trying once more${opts.web ? " without web search" : ""}, with more turns...`);
+      return await runOnce(engine, retryPrompt || prompt, { ...opts, web: false, maxTurns: 10 });
     }
   } finally {
     if (ticker) clearInterval(ticker);
   }
 }
 
-async function runOnce(engine, prompt, { web = false, log = () => {}, schema = null } = {}) {
+async function runOnce(engine, prompt, { web = false, log = () => {}, schema = null, maxTurns = null } = {}) {
   const def = ENGINES[engine];
   if (!def) throw new Error(`Unknown engine ${engine}`);
   if (!which(def.bin)) throw new Error(`${def.label} is not installed (command "${def.bin}" not found).`);
@@ -160,7 +160,7 @@ async function runOnce(engine, prompt, { web = false, log = () => {}, schema = n
   const promptFile = path.join(dir, "prompt.txt");
   await fs.writeFile(promptFile, prompt);
   if (schema) await fs.writeFile(path.join(dir, "schema.json"), JSON.stringify(schema));
-  const { bin, args, stdinFile, outFile } = command(engine, promptFile, { web, schema, dir });
+  const { bin, args, stdinFile, outFile } = command(engine, promptFile, { web, schema, dir, maxTurns });
   log(`Running ${def.label} (this can take a few minutes for a full movie)...`);
 
   try {

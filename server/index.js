@@ -12,6 +12,7 @@ import { fetchWikipediaPlot } from "./wiki.js";
 import { transcribeMovie, whisperStatus } from "./transcribe.js";
 import { renderRecap } from "./render.js";
 import { allVoices, synthesize } from "./tts.js";
+import { modelList, startModelDownload } from "./models.js";
 import { PARLER_PAGE, parlerStatus, startHfLogin, startParlerDownload } from "./parler.js";
 import { rewriteScene, polishScript } from "./scene.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
@@ -64,6 +65,15 @@ app.post("/api/parler/login", (_req, res) => {
   try {
     startHfLogin();
     res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+// Models menu: every model, whether it's on this Mac, and downloads with progress.
+app.get("/api/models", async (_req, res) => res.json(await modelList()));
+app.post("/api/models/:id/download", (req, res) => {
+  try {
+    res.json(startModelDownload(req.params.id));
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
@@ -170,15 +180,26 @@ app.post("/api/choose", (req, res) => {
   const types = kind === "srt" ? '{"srt", "public.plain-text"}' : '{"public.movie", "public.video", "org.matroska.mkv", "mkv", "mp4", "mov", "avi", "webm", "m4v"}';
   const where = kind === "srt" ? "path to downloads folder" : "path to movies folder";
   const prompt = kind === "srt" ? "Choose the subtitles (.srt) file" : "Choose the movie file";
+  // Cancel (error -128) is caught inside AppleScript and returned as a normal answer, so it is
+  // never confused with a real failure.
   const script = `activate
-set f to choose file with prompt "${prompt}" of type ${types} default location (${where})
-return POSIX path of f`;
+try
+  set f to choose file with prompt "${prompt}" of type ${types} default location (${where})
+  return POSIX path of f
+on error msg number n
+  if n is -128 then return "CANCELLED"
+  return "ERROR " & n & ": " & msg
+end try`;
   execFile("osascript", ["-e", script], { timeout: 10 * 60 * 1000 }, async (err, stdout, stderr) => {
-    if (err) {
-      if (/-128|User canceled/i.test(stderr || err.message)) return res.json({ cancelled: true });
-      return res.status(500).json({ error: `Could not open the file picker: ${(stderr || err.message).trim()}` });
+    const p = String(stdout || "").trim();
+    if (p === "CANCELLED" || (err && /-128|User canceled/i.test(stderr || ""))) return res.json({ cancelled: true });
+    if (err || !p || p.startsWith("ERROR ")) {
+      const why = p.startsWith("ERROR ")
+        ? p.slice(6)
+        : String(stderr || "").trim() || (err?.killed ? "the picker was closed after 10 minutes" : `osascript exit ${err?.code ?? "?"}${err?.signal ? ` (${err.signal})` : ""}`);
+      console.error("File picker failed:", why);
+      return res.status(500).json({ error: `The Finder picker didn't return a file (${why}). Use "Choose movie file…" or paste the path instead.` });
     }
-    const p = stdout.trim();
     try {
       if (kind === "srt") {
         return res.json({ path: p, name: path.basename(p), text: fs.readFileSync(p, "utf8") });
@@ -226,8 +247,13 @@ app.post("/api/script", (req, res) => {
         update({ step: "Fetching the story from Wikipedia", progress: 0.05 });
         try {
           const wiki = await fetchWikipediaPlot(b, log);
-          plotText = wiki.plot;
-          web = !wiki.confirmed;
+          // Only a page confirmed to be this movie (year + language in its intro) is used;
+          // otherwise it may be a different film, so the AI searches the web instead.
+          if (wiki.confirmed) plotText = wiki.plot;
+          else {
+            log(`Not using "${wiki.page}": it may be a different movie. The AI will search the web itself.`);
+            web = true;
+          }
         } catch (e) {
           log(`${e.message} The AI will search the web itself.`);
           web = true;
@@ -239,7 +265,7 @@ app.post("/api/script", (req, res) => {
       // The CLI gives no progress while it works: move the bar slowly and show the elapsed time.
       const onTick = (sec) =>
         update({ step: `Writing Tamil script with ${label} · ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`, progress: Math.min(0.85, 0.15 + 0.7 * (1 - Math.exp(-sec / 240))), quiet: true });
-      const out = await runCli(engine, prompt(web), { web, log, schema: jsonSchema, onTick, retryPrompt: web ? prompt(false) : null });
+      const out = await runCli(engine, prompt(web), { web, log, schema: jsonSchema, onTick, retryPrompt: prompt(false) });
       update({ step: "Reading the reply", progress: 0.9 });
       const script = importChatReply(out, { movieDuration: b.movieDuration });
       log(`Script ready: ${script.scenes.length} scenes.`);

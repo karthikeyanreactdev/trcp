@@ -83,6 +83,7 @@ export default function App() {
   const [runs, setRuns] = useState([]);
   const [storage, setStorage] = useState(null);
   const [dialog, setDialog] = useState(null);
+  const [modelsOpen, setModelsOpen] = useState(false);
   const ask = (opts) => new Promise((resolve) => setDialog({ danger: true, ...opts, resolve }));
   const closeDialog = (answer) => {
     dialog?.resolve(answer);
@@ -345,6 +346,10 @@ export default function App() {
           })}
         </nav>
 
+        <button className="ghost modelsbtn" onClick={() => setModelsOpen(true)}>
+          <Icon name="download" /> Models
+        </button>
+
         <div className="sidehead">
           <span>Library</span>
           <span className="count">{runs.length}</span>
@@ -388,6 +393,16 @@ export default function App() {
       </aside>
 
       {dialog && <ConfirmDialog {...dialog} onClose={closeDialog} />}
+      {modelsOpen && (
+        <ModelsDialog
+          onClose={() => {
+            setModelsOpen(false);
+            // A model may have been downloaded: refresh what the steps know about.
+            fetch("/api/ollama/models").then((r) => r.json()).then(setOllama).catch(() => {});
+            fetch("/api/whisper").then((r) => r.json()).then(setWhisper).catch(() => {});
+          }}
+        />
+      )}
       <main className="main">
         {error && (
           <div className="toast err">
@@ -653,6 +668,89 @@ function ConfirmDialog({ title, message, confirm = "OK", danger, onClose }) {
           <button className="ghost" onClick={() => onClose(false)}>Cancel</button>
           <button className={danger ? "dangerbtn" : ""} onClick={() => onClose(true)} autoFocus>{confirm}</button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+const gb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`);
+
+// Every model the app uses: on this Mac or not, where it comes from, and download with progress.
+function ModelsDialog({ onClose }) {
+  const [list, setList] = useState(null);
+  const [err, setErr] = useState("");
+  const load = () => fetch("/api/models").then((r) => r.json()).then(setList).catch((e) => setErr(e.message));
+  useEffect(() => {
+    load();
+    const onKey = (e) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  const running = !!list?.some((m) => m.download?.running);
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(load, 1500);
+    return () => clearInterval(t);
+  }, [running]);
+  async function download(id) {
+    setErr("");
+    try {
+      await api.post(`/api/models/${encodeURIComponent(id)}/download`, {});
+      load();
+    } catch (e) {
+      setErr(e.message);
+    }
+  }
+  const have = list?.filter((m) => m.present).length ?? 0;
+  return (
+    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="dialog models" role="dialog" aria-modal="true" aria-labelledby="models-title">
+        <div className="modelshead">
+          <div>
+            <h2 id="models-title">Models</h2>
+            <p>{list ? `${have} of ${list.length} on this Mac` : "Checking…"}</p>
+          </div>
+          <button className="iconbtn" onClick={onClose} aria-label="Close"><Icon name="x" /></button>
+        </div>
+        <ul className="modellist">
+          {(list || []).map((m) => {
+            const d = m.download;
+            const pct = d ? Math.round((d.progress || 0) * 100) : 0;
+            return (
+              <li key={m.id} className={m.present ? "have" : ""}>
+                <div className="minfo">
+                  <div className="mtitle">
+                    <b>{m.name}</b>
+                    <span className={`badge ${m.present ? "ok" : "no"}`}>
+                      {m.present ? <><Icon name="check" size={11} /> On this Mac</> : "Not downloaded"}
+                    </span>
+                  </div>
+                  <span className="mpurpose">{m.purpose}</span>
+                  <span className="mmeta">
+                    {gb(m.size)} · {m.where} ·{" "}
+                    <a href={m.link} target="_blank" rel="noreferrer">source ↗</a>
+                  </span>
+                  {d?.running && (
+                    <div className="mprog">
+                      <span className="stepbar"><span style={{ width: `${pct}%` }} /></span>
+                      <span>{pct}%{d.bytes ? ` · ${gb(d.bytes)}${d.total ? ` of ${gb(d.total)}` : ""}` : ""}</span>
+                    </div>
+                  )}
+                  {d?.error && <span className="merr">Download failed: {d.error}</span>}
+                  {!m.present && !d?.running && m.blocked && <span className="mnote">{m.blocked}</span>}
+                  {m.note && <span className="mnote">{m.note}</span>}
+                </div>
+                {!m.present && (
+                  <button onClick={() => download(m.id)} disabled={!!d?.running || !!m.blocked}>
+                    {d?.running ? `${pct}%` : d?.error ? "Retry" : "Download"}
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+        {err && <p className="merr">{err}</p>}
+        <p className="mfoot">Downloads keep going if you close this window. Models are shared with other apps that use the same folders.</p>
       </div>
     </div>
   );
