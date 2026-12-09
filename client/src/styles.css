@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --bg: #f4f3ef;
   --side: #fbfaf7;
   --card: #ffffff;
@@ -20,8 +21,33 @@
   --field: #fcfbf9;
   --shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 4px 14px rgb(0 0 0 / 0.04);
 }
+/* Dark colours: when the theme switch says Dark, or says System and the Mac is in dark mode. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #121110;
+  --side: #171614;
+  --card: #1c1b18;
+  --text: #edeae3;
+  --muted: #a39e93;
+  --faint: #6f6b63;
+  --line: #2e2c28;
+  --line-strong: #3d3a35;
+  --accent: #fb7d3c;
+  --accent-soft: #3a2116;
+  --accent-ink: #1a0b03;
+  --ai: #b794f6;
+  --ai-soft: #2a2140;
+  --ok: #86efac;
+  --ok-bg: #15291c;
+  --warn: #fbbf24;
+  --err-bg: #3a1714;
+  --err: #fca5a5;
+  --field: #191815;
+  --shadow: none;
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #121110;
     --side: #171614;
     --card: #1c1b18;
@@ -449,3 +475,15 @@ label.btn.disabled { opacity: 0.45; pointer-events: none; }
 .mnote { font-size: 12px; color: var(--muted); }
 .merr { font-size: 12.5px; color: var(--err); }
 .mfoot { margin-top: 14px !important; font-size: 12px !important; }
+
+/* Theme switch (System / Light / Dark) */
+.brandrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.themeseg { display: inline-flex; padding: 2px; gap: 2px; border-radius: 9px; background: var(--line); }
+.themeseg button {
+  display: grid; place-items: center; width: 26px; height: 24px; padding: 0; border: 0; border-radius: 7px;
+  background: transparent; color: var(--muted);
+}
+.themeseg button:hover { color: var(--text); }
+.themeseg button.on { background: var(--card); color: var(--accent); box-shadow: var(--shadow); }
+.brandrow .brand b { white-space: nowrap; }
+.brandrow .brand { min-width: 0; }

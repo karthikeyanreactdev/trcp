@@ -308,12 +308,15 @@ export default function App() {
   return (
     <div className="shell">
       <aside className="side">
-        <div className="brand">
-          <div className="logo"><Icon name="film" size={18} /></div>
-          <div>
-            <b>Tamil Recap</b>
-            <span>Studio</span>
+        <div className="brandrow">
+          <div className="brand">
+            <div className="logo"><Icon name="film" size={18} /></div>
+            <div>
+              <b>Tamil Recap</b>
+              <span>Studio</span>
+            </div>
           </div>
+          <ThemeSwitch />
         </div>
         <button className="ghost newbtn" onClick={newProject} disabled={!!busy}>
           <Icon name="new" /> New project
@@ -669,6 +672,39 @@ function ConfirmDialog({ title, message, confirm = "OK", danger, onClose }) {
           <button className={danger ? "dangerbtn" : ""} onClick={() => onClose(true)} autoFocus>{confirm}</button>
         </div>
       </div>
+    </div>
+  );
+}
+
+// System / Light / Dark. "System" follows the Mac's appearance setting.
+const THEMES = [
+  { id: "system", icon: "monitor", label: "Match system" },
+  { id: "light", icon: "sun", label: "Light mode" },
+  { id: "dark", icon: "moon", label: "Dark mode" },
+];
+function ThemeSwitch() {
+  const [theme, setTheme] = useState(() => load("recap.theme", "system"));
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "system") delete root.dataset.theme;
+    else root.dataset.theme = theme;
+    save("recap.theme", theme);
+  }, [theme]);
+  return (
+    <div className="themeseg" role="radiogroup" aria-label="Colour theme">
+      {THEMES.map((t) => (
+        <button
+          key={t.id}
+          role="radio"
+          aria-checked={theme === t.id}
+          aria-label={t.label}
+          title={t.label}
+          className={theme === t.id ? "on" : ""}
+          onClick={() => setTheme(t.id)}
+        >
+          <Icon name={t.icon} size={14} />
+        </button>
+      ))}
     </div>
   );
 }

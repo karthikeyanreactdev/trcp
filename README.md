@@ -16,6 +16,7 @@ movie file ─┬─ subtitles (.srt you have, or made with Whisper from the aud
 ## Features
 
 - **4-step studio UI**: Movie & story → Write script → Edit scenes → Voice & video, with a library of finished videos.
+- **Light and dark mode**: switch in the sidebar (System, Light or Dark), remembered between visits.
 - **Script writers**: local Gemma via Ollama (offline, no login), Grok CLI, Claude Code CLI, Codex CLI (ChatGPT), copy/paste into any chat site, or the Claude API.
 - **Language style**: Tanglish (Tamil with everyday English words, like most Tamil recap channels) or pure Tamil.
 - **Scene editor**: rewrite one scene with AI (quick options or your own instruction, before/after compare), write a new scene with AI between any two scenes, move, delete, undo, and **Polish story flow** for the whole script.
