@@ -93,7 +93,15 @@ from huggingface_hub import whoami, auth_check
 from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError
 out = {"signedIn": False, "access": False}
 try:
-    whoami(); out["signedIn"] = True
+    w = whoami(); out["signedIn"] = True
+    out["account"] = w.get("name")
+    tok = (w.get("auth") or {}).get("accessToken") or {}
+    out["tokenType"] = tok.get("role")
+    if tok.get("role") == "fineGrained":
+        perms = (tok.get("fineGrained") or {}).get("global") or []
+        # A fine-grained token needs a read permission (e.g. "read access to public gated repos")
+        # to download gated models; discussion/post permissions alone aren't enough.
+        out["tokenCanRead"] = any("read" in p for p in perms)
 except Exception as e:
     out["why"] = type(e).__name__
 if out["signedIn"]:
@@ -113,9 +121,12 @@ print(json.dumps(out))`,
     }
     accessCache = { at: Date.now(), value: v };
   }
-  const { signedIn, access } = accessCache.value;
+  const { signedIn, access, account, tokenType, tokenCanRead } = accessCache.value;
   const step = !signedIn ? "signin" : !access ? "terms" : "download";
-  return { env: true, signedIn, access, downloaded: false, step, download: downloadState() };
+  // A fine-grained token without read permission can't download gated models even after the
+  // terms are accepted: the fix is a plain Read token.
+  const tokenWarn = signedIn && !access && tokenType === "fineGrained" && tokenCanRead === false;
+  return { env: true, signedIn, access, account, tokenType, tokenWarn, downloaded: false, step, download: downloadState() };
 }
 
 // ---------- model download (about 3.75 GB, once) ----------

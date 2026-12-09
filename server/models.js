@@ -100,8 +100,9 @@ export async function modelList({ fresh = false } = {}) {
           : st.step === "signin"
             ? "Step 1 of 2: AI4Bharat requires a free Hugging Face account for this model. Sign in first."
             : st.step === "terms"
-              ? "Step 2 of 2: accept the model's terms on its page (\"Agree and access repository\"), then check again."
+              ? `Step 2 of 2: on the model page, signed in to huggingface.co as ${st.account || "the same account"}, click "Agree and access repository". Then click Check again.`
               : null;
+      if (st.step === "terms") Object.assign(out, { account: st.account, tokenWarn: !!st.tokenWarn });
       if (st.download) out.download = { running: st.download.running, progress: st.download.progress, bytes: st.download.bytes, error: st.download.error };
     }
     if (job && m.kind !== "parler") out.download = { ...job };

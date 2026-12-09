@@ -737,7 +737,7 @@ function HfTokenBox({ onSaved }) {
       <ol className="hfhow">
         <li>
           Open <a href="https://huggingface.co/settings/tokens/new?tokenType=read" target="_blank" rel="noreferrer">huggingface.co › Access Tokens</a>{" "}
-          (sign up free if needed), create a <b>Read</b> token, copy it.
+          (sign up free if needed), click Create new token, set <b>Token type: Read</b> (not Fine-grained), create and copy it.
         </li>
         <li>Paste it here and click Save. Signing in on the website alone isn't enough.</li>
       </ol>
@@ -837,6 +837,13 @@ function ModelsDialog({ onClose }) {
                   {!m.present && !d?.running && m.blocked && <span className="mnote">{m.blocked}</span>}
                   {m.note && <span className="mnote">{m.note}</span>}
                   {!m.present && m.setup === "signin" && <HfTokenBox onSaved={() => { setWaitingHf(true); load(true); }} />}
+                  {!m.present && m.setup === "terms" && m.tokenWarn && (
+                    <div className="mwarn">
+                      <b>This token can't download gated models.</b> It's a fine-grained token without read access. Create a{" "}
+                      <b>Read</b> token instead (Token type: Read) and paste it here. You still need to accept the terms.
+                      <HfTokenBox onSaved={() => { setWaitingHf(true); load(true); }} />
+                    </div>
+                  )}
                 </div>
                 {!m.present && m.setup === "signin" ? null : !m.present && m.setup === "terms" ? (
                   <span className="mact">
@@ -1357,7 +1364,13 @@ function ParlerSetup() {
     },
     {
       title: "Accept the model's terms",
-      body: "Open the model page while signed in and click \"Agree and access repository\". Then check again.",
+      body: st.tokenWarn ? (
+        <div className="mwarn">
+          <b>This token can't download gated models.</b> It's fine-grained without read access. Paste a <b>Read</b> token instead,
+          and accept the terms as {st.account}.
+          <HfTokenBox onSaved={() => { setWatch(true); load(true); }} />
+        </div>
+      ) : `On the model page, signed in to huggingface.co as ${st.account || "the same account"}, click "Agree and access repository". Then check again.`,
       action: (
         <span className="pact">
           <a className="btn ghost" href={st.page} target="_blank" rel="noreferrer" onClick={() => setWatch(true)}>Open model page</a>

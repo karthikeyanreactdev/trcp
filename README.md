@@ -78,8 +78,8 @@ Set up the realistic voices:
    npm run voices:setup
    ```
 2. In the app, open **Models** (sidebar) or pick a *Realistic* voice in step 4. It walks you through:
-   - **Sign in to Hugging Face**: create a free *Read* token at https://huggingface.co/settings/tokens and paste it into the app (Models menu or the step 4 card). The app saves it with Hugging Face's own login (`~/.cache/huggingface/token`), the same as `tts-env/bin/hf auth login`. Signing in on the website alone isn't enough.
-   - **Accept the model's terms** on https://huggingface.co/ai4bharat/indic-parler-tts ("Agree and access repository"). The model is gated.
+   - **Sign in to Hugging Face**: create a free *Read* token at https://huggingface.co/settings/tokens and paste it into the app (Models menu or the step 4 card). The app saves it with Hugging Face's own login (`~/.cache/huggingface/token`), the same as `tts-env/bin/hf auth login`. Signing in on the website alone isn't enough. Use token type **Read**: a fine-grained token without read access can't download gated models (the app warns you).
+   - **Accept the model's terms** on https://huggingface.co/ai4bharat/indic-parler-tts ("Agree and access repository"), signed in to huggingface.co as the same account as the token (the app shows which one). The model is gated.
    - **Download the model** (3.75 GB, once) into your Hugging Face cache (`~/.cache/huggingface/hub`).
 
 Generated voice lines are cached in `workspace/parler-cache`, so changing the speed or re-rendering doesn't generate them again (speed is applied with ffmpeg `atempo`, which keeps the pitch).
