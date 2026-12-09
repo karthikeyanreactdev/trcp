@@ -13,7 +13,7 @@ import { transcribeMovie, whisperStatus } from "./transcribe.js";
 import { renderRecap } from "./render.js";
 import { allVoices, synthesize } from "./tts.js";
 import { modelList, startModelDownload } from "./models.js";
-import { PARLER_PAGE, parlerStatus, startHfLogin, startParlerDownload } from "./parler.js";
+import { PARLER_PAGE, parlerStatus, saveHfToken, startHfLogin, startParlerDownload } from "./parler.js";
 import { rewriteScene, polishScript } from "./scene.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
 import { ENGINES, availableEngines, runCli } from "./cli.js";
@@ -74,6 +74,14 @@ app.get("/api/models", async (req, res) => res.json(await modelList({ fresh: req
 app.post("/api/models/:id/download", (req, res) => {
   try {
     res.json(startModelDownload(req.params.id));
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+app.post("/api/parler/token", async (req, res) => {
+  try {
+    await saveHfToken(req.body.token);
+    res.json({ ok: true });
   } catch (e) {
     res.status(400).json({ error: e.message });
   }

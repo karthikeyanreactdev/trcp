@@ -711,6 +711,57 @@ function ThemeSwitch() {
 
 const gb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`);
 
+// Paste a Hugging Face token (needed for the gated Parler model). Saved by huggingface_hub's own
+// login on this Mac; the page never gets it back.
+function HfTokenBox({ onSaved }) {
+  const [tok, setTok] = useState("");
+  const [show, setShow] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState("");
+  async function save(e) {
+    e.preventDefault();
+    setSaving(true);
+    setMsg("");
+    try {
+      await api.post("/api/parler/token", { token: tok });
+      setTok("");
+      onSaved?.();
+    } catch (err) {
+      setMsg(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <div className="hfbox">
+      <ol className="hfhow">
+        <li>
+          Open <a href="https://huggingface.co/settings/tokens/new?tokenType=read" target="_blank" rel="noreferrer">huggingface.co › Access Tokens</a>{" "}
+          (sign up free if needed), create a <b>Read</b> token, copy it.
+        </li>
+        <li>Paste it here and click Save. Signing in on the website alone isn't enough.</li>
+      </ol>
+      <form className="keyrow" onSubmit={save}>
+        <label className="keyfield">
+          <Icon name="lock" size={15} />
+          <input
+            type={show ? "text" : "password"}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="hf_…  paste your token"
+            value={tok}
+            onChange={(e) => setTok(e.target.value)}
+            aria-label="Hugging Face token"
+          />
+          <button type="button" className="keyshow" onClick={() => setShow(!show)}>{show ? "Hide" : "Show"}</button>
+        </label>
+        <button type="submit" disabled={saving || !tok.trim()}>{saving ? "Checking…" : "Save"}</button>
+      </form>
+      {msg && <p className="merr">{msg}</p>}
+    </div>
+  );
+}
+
 // Every model the app uses: on this Mac or not, where it comes from, and download with progress.
 function ModelsDialog({ onClose }) {
   const [list, setList] = useState(null);
@@ -718,16 +769,7 @@ function ModelsDialog({ onClose }) {
   const [waitingHf, setWaitingHf] = useState(false);
   const load = (fresh) =>
     fetch(`/api/models${fresh ? "?fresh=1" : ""}`).then((r) => r.json()).then(setList).catch((e) => setErr(e.message));
-  // Hugging Face sign-in happens in a Terminal window; re-check every few seconds until it's done.
-  async function hfSignIn() {
-    setErr("");
-    try {
-      await api.post("/api/parler/login", {});
-      setWaitingHf(true);
-    } catch (e) {
-      setErr(e.message);
-    }
-  }
+  // After the token is saved or the terms page is opened, re-check every few seconds.
   const hfStep = list?.find((m) => m.setup)?.setup;
   useEffect(() => {
     if (!waitingHf) return;
@@ -794,10 +836,9 @@ function ModelsDialog({ onClose }) {
                   {d?.error && <span className="merr">Download failed: {d.error}</span>}
                   {!m.present && !d?.running && m.blocked && <span className="mnote">{m.blocked}</span>}
                   {m.note && <span className="mnote">{m.note}</span>}
+                  {!m.present && m.setup === "signin" && <HfTokenBox onSaved={() => { setWaitingHf(true); load(true); }} />}
                 </div>
-                {!m.present && m.setup === "signin" ? (
-                  <button onClick={() => hfSignIn()}>{waitingHf ? "Waiting…" : "Sign in"}</button>
-                ) : !m.present && m.setup === "terms" ? (
+                {!m.present && m.setup === "signin" ? null : !m.present && m.setup === "terms" ? (
                   <span className="mact">
                     <a className="btn" href={m.link} target="_blank" rel="noreferrer" onClick={() => setWaitingHf(true)}>Accept terms</a>
                     <button className="ghost" onClick={() => load(true)}>Check again</button>
@@ -1311,8 +1352,8 @@ function ParlerSetup() {
   const steps = [
     {
       title: "Sign in to Hugging Face",
-      body: "Opens a Terminal window: create a free Read token on huggingface.co and paste it there. The app never sees it.",
-      action: <button onClick={() => post("/api/parler/login")}>Sign in</button>,
+      body: <HfTokenBox onSaved={() => { setWatch(true); load(true); }} />,
+      action: null,
     },
     {
       title: "Accept the model's terms",
@@ -1352,7 +1393,7 @@ function ParlerSetup() {
                 <b>{s.title}</b>
                 {state(i + 1) === "current" && (
                   <>
-                    <span>{s.body}</span>
+                    {typeof s.body === "string" ? <span>{s.body}</span> : s.body}
                     {s.bar != null && <span className="stepbar"><span style={{ width: `${Math.round(s.bar * 100)}%` }} /></span>}
                   </>
                 )}

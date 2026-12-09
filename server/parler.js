@@ -151,6 +151,42 @@ AutoTokenizer.from_pretrained("${PARLER_MODEL}")`;
   return downloadState();
 }
 
+// Saves a pasted Hugging Face token with huggingface_hub's own login(), so it lands in the
+// standard place (~/.cache/huggingface/token) and every Hugging Face tool on this Mac uses it.
+// The token goes to Python on stdin (never on a command line or in a log) and isn't kept by the app.
+export function saveHfToken(token) {
+  const t = String(token || "").trim();
+  if (!/^hf_[A-Za-z0-9]{20,}$/.test(t)) throw new Error('That doesn\'t look like a Hugging Face token (it starts with "hf_").');
+  if (!fs.existsSync(PY)) throw new Error("Install the voice environment first (npm run voices:setup).");
+  return new Promise((resolve, reject) => {
+    const p = spawn(
+      PY,
+      [
+        "-c",
+        `import sys
+from huggingface_hub import login, whoami
+tok = sys.stdin.read().strip()
+try:
+    whoami(token=tok)
+except Exception as e:
+    print("INVALID " + type(e).__name__); sys.exit(2)
+login(token=tok, add_to_git_credential=False)
+print("OK")`,
+      ],
+      { env: { ...process.env, HF_HUB_DISABLE_TELEMETRY: "1" }, stdio: ["pipe", "pipe", "pipe"] }
+    );
+    let out = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.on("close", (code) => {
+      accessCache.at = 0;
+      if (code === 0 && /OK/.test(out)) return resolve();
+      if (/INVALID/.test(out)) return reject(new Error("Hugging Face didn't accept that token. Create a new Read token and paste it again."));
+      reject(new Error("Couldn't save the token."));
+    });
+    p.stdin.end(t);
+  });
+}
+
 // Opens a Terminal window with the Hugging Face sign-in (paste a token there; the app never sees it).
 export function startHfLogin() {
   if (!fs.existsSync(HF_BIN)) throw new Error("Install the voice environment first (npm run voices:setup).");

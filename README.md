@@ -77,8 +77,8 @@ Set up the realistic voices:
    brew install uv git-lfs
    npm run voices:setup
    ```
-2. In the app, step 4 (Voice & video), pick a *Realistic* voice. A setup card walks you through:
-   - **Sign in to Hugging Face**: opens a Terminal running `hf auth login`; paste a free *Read* token from https://huggingface.co/settings/tokens.
+2. In the app, open **Models** (sidebar) or pick a *Realistic* voice in step 4. It walks you through:
+   - **Sign in to Hugging Face**: create a free *Read* token at https://huggingface.co/settings/tokens and paste it into the app (Models menu or the step 4 card). The app saves it with Hugging Face's own login (`~/.cache/huggingface/token`), the same as `tts-env/bin/hf auth login`. Signing in on the website alone isn't enough.
    - **Accept the model's terms** on https://huggingface.co/ai4bharat/indic-parler-tts ("Agree and access repository"). The model is gated.
    - **Download the model** (3.75 GB, once) into your Hugging Face cache (`~/.cache/huggingface/hub`).
 

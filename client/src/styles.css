@@ -459,9 +459,9 @@ label.btn.disabled { opacity: 0.45; pointer-events: none; }
 .modelshead { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .modelshead h2 { margin: 0 0 2px; }
 .modellist { list-style: none; margin: 16px 0 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
-.modellist li { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 1px solid var(--line-strong); border-radius: 12px; }
-.modellist li.have { border-color: var(--line); }
-.modellist li > button { min-width: 104px; }
+.modellist > li { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 1px solid var(--line-strong); border-radius: 12px; }
+.modellist > li.have { border-color: var(--line); }
+.modellist > li > button { min-width: 104px; }
 .minfo { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .mtitle { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 99px; }
@@ -489,3 +489,8 @@ label.btn.disabled { opacity: 0.45; pointer-events: none; }
 .brandrow .brand { min-width: 0; }
 .mact { display: flex; flex-direction: column; gap: 6px; min-width: 120px; }
 .mact a.btn { text-decoration: none; justify-content: center; }
+.hfbox { margin-top: 8px; }
+.hfhow { margin: 4px 0 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); display: flex; flex-direction: column; gap: 2px; }
+.hfhow a { color: var(--accent); }
+.hfbox .keyrow { margin-top: 10px; }
+.psteps li > div .hfbox span { font-size: inherit; }
