@@ -66,11 +66,11 @@ function fileSize(p) {
   }
 }
 
-export async function modelList() {
+export async function modelList({ fresh = false } = {}) {
   const ollama = await listOllamaModels(); // { running, models: [{ name, size }] }
   let parler = null;
   try {
-    parler = await parlerStatus();
+    parler = await parlerStatus({ fresh });
   } catch {
     parler = null;
   }
@@ -92,12 +92,16 @@ export async function modelList() {
     } else if (m.kind === "parler") {
       const st = parler || { step: "env" };
       out.present = st.step === "ready";
+      // The model is gated: Hugging Face sign-in and its terms come before the download.
+      out.setup = st.step; // env | signin | terms | download | ready
       out.blocked =
         st.step === "env"
           ? "Install the voice environment first: npm run voices:setup"
-          : st.step === "signin" || st.step === "terms"
-            ? "Sign in to Hugging Face and accept the model's terms first (step 4 › pick a Realistic voice)."
-            : null;
+          : st.step === "signin"
+            ? "Step 1 of 2: AI4Bharat requires a free Hugging Face account for this model. Sign in first."
+            : st.step === "terms"
+              ? "Step 2 of 2: accept the model's terms on its page (\"Agree and access repository\"), then check again."
+              : null;
       if (st.download) out.download = { running: st.download.running, progress: st.download.progress, bytes: st.download.bytes, error: st.download.error };
     }
     if (job && m.kind !== "parler") out.download = { ...job };

@@ -715,7 +715,26 @@ const gb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${Math.max(1, Math
 function ModelsDialog({ onClose }) {
   const [list, setList] = useState(null);
   const [err, setErr] = useState("");
-  const load = () => fetch("/api/models").then((r) => r.json()).then(setList).catch((e) => setErr(e.message));
+  const [waitingHf, setWaitingHf] = useState(false);
+  const load = (fresh) =>
+    fetch(`/api/models${fresh ? "?fresh=1" : ""}`).then((r) => r.json()).then(setList).catch((e) => setErr(e.message));
+  // Hugging Face sign-in happens in a Terminal window; re-check every few seconds until it's done.
+  async function hfSignIn() {
+    setErr("");
+    try {
+      await api.post("/api/parler/login", {});
+      setWaitingHf(true);
+    } catch (e) {
+      setErr(e.message);
+    }
+  }
+  const hfStep = list?.find((m) => m.setup)?.setup;
+  useEffect(() => {
+    if (!waitingHf) return;
+    if (hfStep !== "signin" && hfStep !== "terms") return setWaitingHf(false);
+    const t = setInterval(() => load(true), 4000);
+    return () => clearInterval(t);
+  }, [waitingHf, hfStep]);
   useEffect(() => {
     load();
     const onKey = (e) => e.key === "Escape" && onClose();
@@ -776,7 +795,14 @@ function ModelsDialog({ onClose }) {
                   {!m.present && !d?.running && m.blocked && <span className="mnote">{m.blocked}</span>}
                   {m.note && <span className="mnote">{m.note}</span>}
                 </div>
-                {!m.present && (
+                {!m.present && m.setup === "signin" ? (
+                  <button onClick={() => hfSignIn()}>{waitingHf ? "Waiting…" : "Sign in"}</button>
+                ) : !m.present && m.setup === "terms" ? (
+                  <span className="mact">
+                    <a className="btn" href={m.link} target="_blank" rel="noreferrer" onClick={() => setWaitingHf(true)}>Accept terms</a>
+                    <button className="ghost" onClick={() => load(true)}>Check again</button>
+                  </span>
+                ) : !m.present && (
                   <button onClick={() => download(m.id)} disabled={!!d?.running || !!m.blocked}>
                     {d?.running ? `${pct}%` : d?.error ? "Retry" : "Download"}
                   </button>

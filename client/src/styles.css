@@ -487,3 +487,5 @@ label.btn.disabled { opacity: 0.45; pointer-events: none; }
 .themeseg button.on { background: var(--card); color: var(--accent); box-shadow: var(--shadow); }
 .brandrow .brand b { white-space: nowrap; }
 .brandrow .brand { min-width: 0; }
+.mact { display: flex; flex-direction: column; gap: 6px; min-width: 120px; }
+.mact a.btn { text-decoration: none; justify-content: center; }

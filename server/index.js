@@ -70,7 +70,7 @@ app.post("/api/parler/login", (_req, res) => {
   }
 });
 // Models menu: every model, whether it's on this Mac, and downloads with progress.
-app.get("/api/models", async (_req, res) => res.json(await modelList()));
+app.get("/api/models", async (req, res) => res.json(await modelList({ fresh: req.query.fresh === "1" })));
 app.post("/api/models/:id/download", (req, res) => {
   try {
     res.json(startModelDownload(req.params.id));
