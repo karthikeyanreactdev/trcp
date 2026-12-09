@@ -18,7 +18,8 @@ const PATHS = {
   mic: "M12 3a3 3 0 013 3v6a3 3 0 01-6 0V6a3 3 0 013-3zM5 11a7 7 0 0014 0M12 18v3",
   disk: "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3",
   new: "M12 5v14M5 12h14",
-  wand: "M4 20L15 9M13 7l4 4M17 3v3M15.5 4.5h3M20 8v2M19 9h2",
+  lock: "M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 017 0v3",
+  wand:"M4 20L15 9M13 7l4 4M17 3v3M15.5 4.5h3M20 8v2M19 9h2",
 };
 
 export default function Icon({ name, size = 16, className = "" }) {

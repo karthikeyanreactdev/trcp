@@ -33,11 +33,11 @@ function startJob(kind, fn) {
   const id = crypto.randomUUID();
   const job = { id, kind, status: "running", step: "Starting", progress: 0, log: [], result: null, error: null };
   jobs.set(id, job);
-  const update = ({ step, progress, log }) => {
+  const update = ({ step, progress, log, quiet }) => {
     if (step) job.step = step;
     if (progress != null) job.progress = progress;
     if (log) job.log.push(log);
-    if (step) job.log.push(step);
+    if (step && !quiet) job.log.push(step);
     if (job.log.length > 200) job.log.splice(0, job.log.length - 200);
   };
   fn(update)
@@ -196,9 +196,28 @@ app.post("/api/script", (req, res) => {
     }
     if (engine !== "api") {
       // CLI engines: one prompt; the CLI does its own web search when online search is on.
-      update({ step: `Writing Tamil script with ${ENGINES[engine]?.label || engine}`, progress: 0.2 });
-      const prompt = buildChatPrompt({ ...b, targetSeconds, searchInChat: !!b.useOnline });
-      const out = await runCli(engine, prompt, { web: !!b.useOnline, log, schema: jsonSchema });
+      // Online story: the app reads Wikipedia first, so the CLI only searches the web itself
+      // when Wikipedia has nothing certain (web searching is what makes Grok run out of turns).
+      let plotText = b.plotText || "";
+      let web = false;
+      if (b.useOnline && !plotText) {
+        update({ step: "Fetching the story from Wikipedia", progress: 0.05 });
+        try {
+          const wiki = await fetchWikipediaPlot(b, log);
+          plotText = wiki.plot;
+          web = !wiki.confirmed;
+        } catch (e) {
+          log(`${e.message} The AI will search the web itself.`);
+          web = true;
+        }
+      }
+      const label = ENGINES[engine]?.label || engine;
+      update({ step: `Writing Tamil script with ${label}`, progress: 0.15 });
+      const prompt = (withWeb) => buildChatPrompt({ ...b, plotText, targetSeconds, searchInChat: withWeb });
+      // The CLI gives no progress while it works: move the bar slowly and show the elapsed time.
+      const onTick = (sec) =>
+        update({ step: `Writing Tamil script with ${label} · ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`, progress: Math.min(0.85, 0.15 + 0.7 * (1 - Math.exp(-sec / 240))), quiet: true });
+      const out = await runCli(engine, prompt(web), { web, log, schema: jsonSchema, onTick, retryPrompt: web ? prompt(false) : null });
       update({ step: "Reading the reply", progress: 0.9 });
       const script = importChatReply(out, { movieDuration: b.movieDuration });
       log(`Script ready: ${script.scenes.length} scenes.`);

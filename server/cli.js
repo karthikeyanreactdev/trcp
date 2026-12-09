@@ -11,6 +11,7 @@ export const ENGINES = {
   "claude-cli": { label: "Claude Code CLI", bin: "claude" },
   "gemini-cli": { label: "Gemini CLI", bin: "gemini" },
   "grok-cli": { label: "Grok CLI", bin: "grok" },
+  "codex-cli": { label: "Codex CLI", bin: "codex" },
 };
 
 export function which(bin) {
@@ -39,8 +40,27 @@ const GROK_NO_TOOLS = [
   "search_tool", "image_gen", "image_edit", "reference_to_video",
 ].join(",");
 
-function command(engine, promptFile, { web, schema }) {
+function command(engine, promptFile, { web, schema, dir }) {
   switch (engine) {
+    case "codex-cli":
+      // Headless Codex: prompt on stdin, read-only sandbox (it can't change any files),
+      // JSON schema for the answer, and only the final message written to a file.
+      return {
+        bin: "codex",
+        args: [
+          ...(web ? ["--search"] : []),
+          "exec",
+          "--skip-git-repo-check",
+          "--sandbox", "read-only",
+          "--ephemeral",
+          "--color", "never",
+          ...(schema ? ["--output-schema", path.join(dir, "schema.json")] : []),
+          "-o", path.join(dir, "answer.txt"),
+          "-",
+        ],
+        stdinFile: promptFile,
+        outFile: path.join(dir, "answer.txt"),
+      };
     case "claude-cli":
       return {
         bin: "claude",
@@ -59,7 +79,7 @@ function command(engine, promptFile, { web, schema }) {
         args: [
           "--prompt-file", promptFile,
           "--output-format", "plain",
-          "--max-turns", web ? "8" : "3",
+          "--max-turns", web ? "16" : "4",
           "--disallowed-tools", GROK_NO_TOOLS,
           "--no-subagents",
           "--no-plan",
@@ -82,7 +102,55 @@ export function cleanEnv() {
   return env;
 }
 
-export async function runCli(engine, prompt, { web = false, log = () => {}, schema = null } = {}) {
+// After a web search Grok's answer can hold several JSON objects back to back: a placeholder
+// written before searching, then the real answer. Keep the last one that parses.
+export function lastJson(text) {
+  const found = [];
+  let depth = 0, start = -1, inStr = false, esc = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === "\\") esc = true;
+      else if (c === '"') inStr = false;
+    } else if (c === '"') inStr = true;
+    else if (c === "{") {
+      if (depth++ === 0) start = i;
+    } else if (c === "}" && depth > 0 && --depth === 0) {
+      found.push(text.slice(start, i + 1));
+    }
+  }
+  for (let i = found.length - 1; i >= 0; i--) {
+    try {
+      JSON.parse(found[i]);
+      return found[i];
+    } catch {
+      /* try the one before */
+    }
+  }
+  return text;
+}
+
+// Grok stops with "max turns reached" when it keeps searching the web (common for new or
+// little-known movies). With retryPrompt, it gets one more try without web search.
+export async function runCli(engine, prompt, opts = {}) {
+  const { log = () => {}, retryPrompt = null, onTick = null } = opts;
+  const started = Date.now();
+  const ticker = onTick ? setInterval(() => onTick(Math.round((Date.now() - started) / 1000)), 2000) : null;
+  try {
+    try {
+      return await runOnce(engine, prompt, opts);
+    } catch (e) {
+      if (!retryPrompt || !/max turns/i.test(e.message)) throw e;
+      log(`${ENGINES[engine].label} spent all its turns searching the web. Trying again without web search...`);
+      return await runOnce(engine, retryPrompt, { ...opts, web: false });
+    }
+  } finally {
+    if (ticker) clearInterval(ticker);
+  }
+}
+
+async function runOnce(engine, prompt, { web = false, log = () => {}, schema = null } = {}) {
   const def = ENGINES[engine];
   if (!def) throw new Error(`Unknown engine ${engine}`);
   if (!which(def.bin)) throw new Error(`${def.label} is not installed (command "${def.bin}" not found).`);
@@ -91,7 +159,8 @@ export async function runCli(engine, prompt, { web = false, log = () => {}, sche
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "tamil-recap-"));
   const promptFile = path.join(dir, "prompt.txt");
   await fs.writeFile(promptFile, prompt);
-  const { bin, args, stdinFile } = command(engine, promptFile, { web, schema });
+  if (schema) await fs.writeFile(path.join(dir, "schema.json"), JSON.stringify(schema));
+  const { bin, args, stdinFile, outFile } = command(engine, promptFile, { web, schema, dir });
   log(`Running ${def.label} (this can take a few minutes for a full movie)...`);
 
   try {
@@ -109,20 +178,29 @@ export async function runCli(engine, prompt, { web = false, log = () => {}, sche
         clearTimeout(timer);
         reject(e);
       });
-      p.on("close", (code) => {
+      p.on("close", async (code) => {
         clearTimeout(timer);
-        if (code === 0 && out.trim()) {
+        // Codex prints its progress to the terminal and writes only the answer to a file.
+        if (code === 0 && outFile) {
+          const answer = await fs.readFile(outFile, "utf8").catch(() => "");
+          if (answer.trim()) return resolve(lastJson(answer));
+        }
+        if (code === 0 && out.trim() && !outFile) {
           // Grok with --json-schema prints an envelope: {"text": "<the JSON answer>", "usage": ...}.
           try {
             const env = JSON.parse(out);
-            if (env && typeof env.text === "string" && env.text.trim()) return resolve(env.text);
+            if (env && typeof env.text === "string" && env.text.trim()) return resolve(lastJson(env.text));
           } catch {
             /* plain text answer */
           }
           return resolve(out);
         }
         const msg = (err || out).trim().split("\n").slice(-6).join("\n");
-        reject(new Error(`${def.label} failed (exit ${code}). ${msg || "No output."} Make sure you are signed in: run "${bin}" once in a terminal.`));
+        // Only suggest signing in when the error is about sign-in.
+        const authHint = /log ?in|sign(ed)? ?in|auth|credential|unauthori[sz]ed|401/i.test(msg)
+          ? ` Make sure you are signed in (Sign in button in step 2).`
+          : "";
+        reject(new Error(`${def.label} failed (exit ${code}). ${msg || "No output."}${authHint}`));
       });
       if (stdinFile) {
         fs.readFile(stdinFile).then((buf) => p.stdin.end(buf), reject);

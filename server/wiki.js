@@ -74,7 +74,7 @@ export async function fetchWikipediaPlot({ title, year, language }, log = () => 
       const found = { page, url, plot };
       if (introMatches(text)) {
         log(`Found plot on Wikipedia: "${page}" (${plot.split(/\s+/).length} words)`);
-        return found;
+        return { ...found, confirmed: true };
       }
       fallback ??= found;
     }

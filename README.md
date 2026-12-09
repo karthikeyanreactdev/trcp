@@ -16,7 +16,7 @@ movie file ─┬─ subtitles (.srt you have, or made with Whisper from the aud
 ## Features
 
 - **4-step studio UI**: Movie & story → Write script → Edit scenes → Voice & video, with a library of finished videos.
-- **Script writers**: local Gemma via Ollama (offline, no login), Grok CLI, Claude Code CLI, copy/paste into any chat site, or the Claude API.
+- **Script writers**: local Gemma via Ollama (offline, no login), Grok CLI, Claude Code CLI, Codex CLI (ChatGPT), copy/paste into any chat site, or the Claude API.
 - **Language style**: Tanglish (Tamil with everyday English words, like most Tamil recap channels) or pure Tamil.
 - **Scene editor**: rewrite one scene with AI (quick options or your own instruction, before/after compare), write a new scene with AI between any two scenes, move, delete, undo, and **Polish story flow** for the whole script.
 - **No subtitles?** Whisper makes them from the movie's audio on your machine.
@@ -35,6 +35,7 @@ Tested on macOS (Apple Silicon, M-series). Linux works for everything except the
 | Ollama | local AI script writer (recommended, free, offline) | https://ollama.com/download |
 | whisper.cpp | subtitles from audio (only if you have no .srt) | `brew install whisper-cpp` |
 | Grok CLI *(optional)* | Grok as script writer | https://x.ai/cli, then `grok login` |
+| Codex CLI *(optional)* | ChatGPT/Codex as script writer | `brew install codex` (or `npm i -g @openai/codex`), then `codex login` |
 | Claude Code *(optional)* | Claude as script writer | https://claude.com/claude-code, then `claude auth login` |
 
 ## 2. Download the models
@@ -90,7 +91,8 @@ Finished videos appear in the sidebar **Library**. Open one to change the script
 | Writer | Login | Notes |
 |---|---|---|
 | Local Gemma (Ollama) | none | Offline. With "online story" on, the app fetches the plot from Wikipedia itself. |
-| Grok CLI | `grok login` (or the **Sign in** button in step 2) | Can search the web for the plot. The app runs it in one-shot mode with its file/terminal tools disabled. |
+| Grok CLI | `grok login` (or the **Sign in** button in step 2) | Can search the web for the plot. The app runs it in one-shot mode with its file/terminal tools disabled; if it runs out of turns while searching, the app retries once without web search. |
+| Codex CLI | `codex login` with your ChatGPT account (or the **Sign in** button) | Runs `codex exec` in a read-only sandbox with a JSON schema, so it can't change files. `--search` is added when online story is on. |
 | Claude Code CLI | `claude auth login` (or **Sign in** in step 2) | Uses your Claude subscription, no API key. |
 | Gemini CLI | `GEMINI_API_KEY` | Google ended free personal sign-in for Gemini CLI. |
 | Copy / paste | none | The app copies a prompt; paste it into claude.ai, gemini.google.com or grok.com, then paste the reply back. |
@@ -113,7 +115,8 @@ The **Sign in** button opens a Terminal window running the tool's own login, whi
 ## Troubleshooting
 
 - **"Ollama isn't running"**: open the Ollama app (or `ollama serve`), then reload the page.
-- **Grok "Not signed in" / Claude "Not logged in"**: sign in from step 2 or run the login command above.
+- **Grok "Not signed in" / Claude "Not logged in" / Codex "Not logged in"**: sign in from step 2 or run the login command above.
+- **Script writing seems slow**: the bar shows the percentage and elapsed time. With *online story* on, the app reads Wikipedia first; the AI only searches the web itself when Wikipedia has nothing, which can take 3–7 minutes.
 - **Script is short or long**: the editor shows the spoken length against your target. If it is long, the voice is sped up to fit (when that option is on); if it is short, add scenes or ask the AI to make scenes longer.
 - **Wrong names or nonsense words**: these come from automatic subtitles. Turn on the online story, use ✨ → "Remove copied dialogue and wrong words", or **Polish story flow**.
 - **Captions are not burned into the video**: Homebrew's ffmpeg has no text filter, so captions are separate `.srt` files.
@@ -130,7 +133,7 @@ server/                 Express API
   script.js             prompts, full-script generation, JSON import
   scene.js              rewrite one scene, write a new scene, polish the whole script
   ollama.js             local model (Ollama) with JSON-schema output
-  cli.js                Grok / Claude / Gemini CLI runners
+  cli.js                Grok / Claude / Codex / Gemini CLI runners
   auth.js               sign-in status and sign-in launcher for the CLIs
   wiki.js               plot from Wikipedia
   transcribe.js         Whisper subtitles

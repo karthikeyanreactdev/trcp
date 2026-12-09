@@ -294,8 +294,14 @@ export default function App() {
     srtText: srt.text,
     movieDuration: movie?.duration,
   };
-  const done = { 1: !!(movie && (srt.text || meta.useOnline)), 2: !!script, 3: !!script, 4: !!result };
+  const done = { 1: !!(movie && (srt.text || meta.useOnline)), 2: !!script, 3: !!script && (step === 4 || !!result), 4: !!result };
   const reachable = (id) => id <= 2 || !!script;
+  // Which step a running job belongs to, so the sidebar can show its progress.
+  const busyStep = { transcribe: 1, script: 2, polish: 3, render: 4 }[busy];
+  const nextStep = STEPS.find((s) => s.id > step && !done[s.id])?.id;
+  const stepState = (id) =>
+    id === step ? "current" : done[id] ? "done" : !reachable(id) ? "locked" : id === nextStep ? "next" : "todo";
+  const STATE_TEXT = { current: "You are here", done: "Completed", next: "Next", locked: "Locked", todo: "To do" };
 
   return (
     <div className="shell">
@@ -311,19 +317,31 @@ export default function App() {
           <Icon name="new" /> New project
         </button>
 
-        <nav className="steps">
-          {STEPS.map((s) => (
-            <button
-              key={s.id}
-              className={`stepbtn${step === s.id ? " on" : ""}`}
-              disabled={!reachable(s.id)}
-              onClick={() => setStep(s.id)}
-            >
-              <span className={`dot${done[s.id] ? " done" : ""}`}>{done[s.id] ? <Icon name="check" size={13} /> : s.id}</span>
-              <span>{s.label}</span>
-              <Icon name={s.icon} className="stepicon" />
-            </button>
-          ))}
+        <nav className="steps" aria-label="Steps">
+          {STEPS.map((s) => {
+            const st = stepState(s.id);
+            const working = busyStep === s.id && job;
+            const pct = working ? Math.round((job.progress || 0) * 100) : 0;
+            return (
+              <button
+                key={s.id}
+                className={`stepbtn ${st}${working ? " working" : ""}`}
+                disabled={!reachable(s.id)}
+                onClick={() => setStep(s.id)}
+                aria-current={st === "current" ? "step" : undefined}
+              >
+                <span className="dot">
+                  {st === "done" && !working ? <Icon name="check" size={13} /> : st === "locked" ? <Icon name="lock" size={12} /> : s.id}
+                </span>
+                <span className="steptext">
+                  <span className="steplabel">{s.label}</span>
+                  <span className="stepstate">{working ? `Working… ${pct}%` : STATE_TEXT[st]}</span>
+                  {working && <span className="stepbar"><span style={{ width: `${pct}%` }} /></span>}
+                </span>
+                <Icon name={s.icon} className="stepicon" />
+              </button>
+            );
+          })}
         </nav>
 
         <div className="sidehead">
@@ -415,8 +433,9 @@ export default function App() {
               )}
               {busy === "transcribe" && job && <JobStatus job={job} />}
             </div>
-            <div className="card">
+            <fieldset className="card lock" disabled={busy === "script"}>
               <h3>Story details</h3>
+              {busy === "script" && <p className="hint locknote"><Icon name="lock" size={13} /> Locked while the script is being written.</p>}
               <div className="grid3">
                 <div className="field">
                   <label>Movie title</label>
@@ -439,14 +458,14 @@ export default function App() {
                 <label>Extra instructions (optional)</label>
                 <textarea rows={2} value={meta.notes} onChange={setM("notes")} placeholder="e.g. Focus on the villain's backstory; explain the interval twist clearly" />
               </div>
-            </div>
+            </fieldset>
             <StepNav next={() => setStep(2)} nextLabel="Next: write script" />
           </Panel>
         )}
 
         {step === 2 && (
           <Panel title="Write the script" sub="Pick the length and style, then let the AI write the scenes.">
-            <div className="card">
+            <fieldset className="card lock" disabled={busy === "script"}>
               <div className="grid3">
                 <div className="field">
                   <label>Recap length <b>{cfg.targetMinutes} min</b></label>
@@ -471,10 +490,13 @@ export default function App() {
                   ? "Tanglish: Tamil sentences with everyday English words (hero, police, twist, climax), like most Tamil recap channels."
                   : "Pure Tamil: Tamil words only."}
               </p>
-            </div>
+              {busy === "script" && <p className="hint locknote"><Icon name="lock" size={13} /> Locked while the script is being written.</p>}
+            </fieldset>
             <div className="card">
               <h3>Who writes it</h3>
-              <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={meta} />
+              <fieldset className="lock" disabled={busy === "script"}>
+                <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={meta} />
+              </fieldset>
               {cfg.engine !== "chat" ? (
                 <>
                   <div className="actions">
@@ -923,10 +945,14 @@ function ChatScript({ body, ready, movieDuration, setError, onScript }) {
 }
 
 export function Progress({ value, label }) {
+  const pct = Math.max(0, Math.min(100, Math.round(value * 100)));
   return (
-    <div className="progress">
-      <div className="bar"><div style={{ width: `${Math.round(value * 100)}%` }} /></div>
-      {label && <span>{label}</span>}
+    <div className="progress" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
+      <div className="progresshead">
+        <span>{label}</span>
+        <b>{pct}%</b>
+      </div>
+      <div className="bar"><div style={{ width: `${pct}%` }} /></div>
     </div>
   );
 }

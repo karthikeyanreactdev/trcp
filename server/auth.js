@@ -45,10 +45,20 @@ export async function aiStatus() {
       : "Google ended free personal sign-in for Gemini CLI; it needs a GEMINI_API_KEY",
     noLogin: true,
   };
-  return { "claude-cli": claude, "grok-cli": grok, "gemini-cli": gemini };
+  const codexBin = which("codex");
+  let codex = { installed: !!codexBin, signedIn: false, detail: "Not signed in" };
+  if (codexBin) {
+    // "codex login status" prints e.g. "Logged in using ChatGPT" or "Not logged in".
+    const r = await run(codexBin, ["login", "status"]);
+    const line = r.out.trim().split("\n").pop() || "";
+    codex = { installed: true, signedIn: r.ok && /logged in/i.test(line) && !/not logged in/i.test(line), detail: line || "Not signed in" };
+  }
+
+  return { "claude-cli": claude, "grok-cli": grok, "codex-cli": codex, "gemini-cli": gemini };
 }
 
 const LOGIN = {
+  "codex-cli": { bin: "codex", args: "login", title: "Codex (ChatGPT) sign-in" },
   "claude-cli": { bin: "claude", args: "auth login", title: "Claude sign-in" },
   "grok-cli": { bin: "grok", args: "login", title: "Grok sign-in" },
 };
