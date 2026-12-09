@@ -425,3 +425,4 @@ label.btn.disabled { opacity: 0.45; pointer-events: none; }
 .pact { display: flex; gap: 8px; flex-wrap: wrap; }
 .pact a.btn { text-decoration: none; }
 .parlerready { display: flex; gap: 6px; align-items: flex-start; margin-top: 12px; }
+.signin .signerr { display: flex; align-items: flex-start; gap: 6px; margin-top: 6px; color: var(--err); font-size: 13px; }

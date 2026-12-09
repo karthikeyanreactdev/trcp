@@ -837,6 +837,7 @@ function KeyBox({ engine, status, onSaved }) {
 function EnginePicker({ cfg, setCfg, engines, ollama, meta }) {
   const [auth, setAuth] = useState({});
   const [waiting, setWaiting] = useState("");
+  const [signErr, setSignErr] = useState({}); // sign-in errors per engine, shown in its box
   const loadAuth = () => fetch("/api/ai/status").then((r) => r.json()).then(setAuth).catch(() => {});
   useEffect(() => {
     loadAuth();
@@ -857,11 +858,12 @@ function EnginePicker({ cfg, setCfg, engines, ollama, meta }) {
     };
   }, [waiting]);
   async function signIn(id) {
+    setSignErr((m) => ({ ...m, [id]: "" }));
     try {
       await api.post("/api/ai/login", { engine: id });
       setWaiting(id);
     } catch (e) {
-      alert(e.message);
+      setSignErr((m) => ({ ...m, [id]: e.message || "Couldn't start the sign-in." }));
     }
   }
   const cliSub = (e) => {
@@ -907,9 +909,14 @@ function EnginePicker({ cfg, setCfg, engines, ollama, meta }) {
                   ? "A Terminal window opened. Finish signing in in the browser page; this updates by itself."
                   : "Opens a Terminal window and your browser to sign in with your own account. The app never sees your password."}
               </span>
+              {signErr[cfg.engine] && (
+                <span className="signerr" role="alert">
+                  <Icon name="x" size={13} /> {signErr[cfg.engine]}
+                </span>
+              )}
             </div>
             <button onClick={() => signIn(cfg.engine)} disabled={waiting === cfg.engine}>
-              {waiting === cfg.engine ? "Waiting for sign-in…" : "Sign in"}
+              {waiting === cfg.engine ? "Waiting for sign-in…" : signErr[cfg.engine] ? "Try again" : "Sign in"}
             </button>
           </div>
         );
