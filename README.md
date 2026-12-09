@@ -115,6 +115,7 @@ The **Sign in** button opens a Terminal window running the tool's own login, whi
 ## Troubleshooting
 
 - **"Ollama isn't running"**: open the Ollama app (or `ollama serve`), then reload the page.
+- **Gemini "Needs API key"**: pick Gemini in step 2, click **Get a free key** (Google AI Studio), paste it and click **Save key**. It is stored in `workspace/keys.json` on your Mac only (git ignores it). Setting `GEMINI_API_KEY` in your shell also works.
 - **Grok "Not signed in" / Claude "Not logged in" / Codex "Not logged in"**: sign in from step 2 or run the login command above.
 - **Script writing seems slow**: the bar shows the percentage and elapsed time. With *online story* on, the app reads Wikipedia first; the AI only searches the web itself when Wikipedia has nothing, which can take 3–7 minutes.
 - **Script is short or long**: the editor shows the spoken length against your target. If it is long, the voice is sped up to fit (when that option is on); if it is short, add scenes or ask the AI to make scenes longer.

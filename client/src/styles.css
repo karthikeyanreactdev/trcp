@@ -155,12 +155,12 @@ a { color: var(--accent); }
 label { font-size: 12.5px; font-weight: 600; color: var(--muted); }
 label b { color: var(--text); }
 
-input:not([type]), input[type="text"], select, textarea {
+input:not([type]), input[type="text"], input[type="password"], select, textarea {
   width: 100%; font: inherit; color: var(--text);
   background: var(--field); border: 1px solid var(--line-strong); border-radius: 9px; padding: 8px 11px;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
-input:not([type]):focus, select:focus, textarea:focus {
+input:not([type]):focus, input[type="password"]:focus, select:focus, textarea:focus {
   outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft);
 }
 input[type="range"] { width: 100%; accent-color: var(--accent); margin: 8px 0 0; }
@@ -384,6 +384,28 @@ audio { height: 34px; width: 100%; margin-top: 6px; }
 .signin b { display: block; }
 .signin span { font-size: 13px; color: var(--muted); }
 .signin > div { flex: 1; min-width: 220px; }
+.signin a { color: var(--accent); }
+/* Gemini API key box */
+.keybox { margin-top: 12px; padding: 16px; border-radius: 12px; background: var(--card); border: 1px solid var(--line-strong); }
+.keyhead { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.keyhead b { display: block; font-size: 14.5px; }
+.keyhead span { font-size: 13px; color: var(--muted); }
+.keyhead a.btn { text-decoration: none; white-space: nowrap; }
+.keyrow { display: flex; gap: 10px; margin-top: 14px; align-items: stretch; }
+.keyrow > button { min-width: 110px; }
+.keyfield {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 12px;
+  background: var(--field); border: 1px solid var(--line-strong); border-radius: 9px; color: var(--muted);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.keyfield:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.keyfield input, .keyfield input:focus {
+  flex: 1; min-width: 0; border: 0; background: transparent; box-shadow: none; padding: 10px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; letter-spacing: 0.02em;
+}
+.keyshow { background: transparent; color: var(--muted); border: 0; padding: 5px 9px; font-size: 12.5px; font-weight: 600; border-radius: 6px; }
+.keyshow:hover { background: var(--line); color: var(--text); }
+.keybox .hint { margin: 10px 0 0; }
 label.btn { font-size: 14px; color: var(--accent-ink); cursor: pointer; }
 label.btn.ghost { color: var(--text); }
 label.btn.disabled { opacity: 0.45; pointer-events: none; }

@@ -13,6 +13,44 @@ function run(bin, args, timeout = 15000) {
   });
 }
 
+// API keys pasted in the app (only Gemini for now). Saved in the app's own workspace folder,
+// which git ignores, readable only by this Mac user, and never sent back to the browser.
+const KEY_NAMES = { "gemini-cli": "GEMINI_API_KEY" };
+let keyFile = null;
+
+export function initKeys(workspaceDir) {
+  keyFile = path.join(workspaceDir, "keys.json");
+  for (const [name, value] of Object.entries(readKeys())) {
+    if (!process.env[name] && value) process.env[name] = value;
+  }
+}
+
+function readKeys() {
+  try {
+    return JSON.parse(fs.readFileSync(keyFile, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+export function saveKey(engine, key) {
+  const name = KEY_NAMES[engine];
+  if (!name) throw new Error("This tool doesn't use an API key.");
+  const value = String(key || "").trim();
+  const keys = readKeys();
+  if (value) {
+    if (!/^[\w.-]{20,200}$/.test(value)) throw new Error("That doesn't look like an API key.");
+    keys[name] = value;
+    process.env[name] = value;
+  } else {
+    delete keys[name];
+    delete process.env[name];
+  }
+  fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+  fs.writeFileSync(keyFile, JSON.stringify(keys, null, 2), { mode: 0o600 });
+  fs.chmodSync(keyFile, 0o600);
+}
+
 export async function aiStatus() {
   const claudeBin = which("claude");
   let claude = { installed: !!claudeBin, signedIn: false };
@@ -41,9 +79,11 @@ export async function aiStatus() {
     installed: !!which("gemini"),
     signedIn: !!process.env.GEMINI_API_KEY,
     detail: process.env.GEMINI_API_KEY
-      ? "Using GEMINI_API_KEY"
+      ? readKeys().GEMINI_API_KEY === process.env.GEMINI_API_KEY ? "API key saved" : "Using GEMINI_API_KEY"
       : "Google ended free personal sign-in for Gemini CLI; it needs a GEMINI_API_KEY",
     noLogin: true,
+    keyEntry: true,
+    savedKey: !!readKeys().GEMINI_API_KEY,
   };
   const codexBin = which("codex");
   let codex = { installed: !!codexBin, signedIn: false, detail: "Not signed in" };

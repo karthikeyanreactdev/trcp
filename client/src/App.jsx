@@ -767,6 +767,72 @@ function MovieSource({ movie, setMovie, meta, setMeta, setError }) {
   );
 }
 
+// Paste an API key for a CLI that has no free sign-in (Gemini). The key goes to the local
+// server only; the page never gets it back.
+function KeyBox({ engine, status, onSaved }) {
+  const [key, setKey] = useState("");
+  const [show, setShow] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState("");
+  async function save(value) {
+    setSaving(true);
+    setMsg("");
+    try {
+      await api.post("/api/ai/key", { engine, key: value });
+      setKey("");
+      await onSaved();
+      setMsg(value ? "Saved. Gemini is ready." : "Key removed.");
+    } catch (e) {
+      setMsg(e.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+  if (status.signedIn) {
+    return (
+      <div className="signin">
+        <div>
+          <b><Icon name="check" size={13} /> Gemini API key: {status.detail}</b>
+          <span>{msg || "Stored on this Mac only, in the app's workspace folder (not in git)."}</span>
+        </div>
+        {status.savedKey && (
+          <button className="ghost" onClick={() => save("")} disabled={saving}>Remove key</button>
+        )}
+      </div>
+    );
+  }
+  return (
+    <div className="keybox">
+      <div className="keyhead">
+        <div>
+          <b>Gemini needs an API key</b>
+          <span>Google ended free sign-in for Gemini CLI. A free key from Google AI Studio works.</span>
+        </div>
+        <a className="btn ghost" href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">
+          <Icon name="sparkle" size={14} /> Get a free key
+        </a>
+      </div>
+      <form className="keyrow" onSubmit={(e) => { e.preventDefault(); if (key.trim()) save(key); }}>
+        <label className="keyfield">
+          <Icon name="lock" size={15} />
+          <input
+            type={show ? "text" : "password"}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="AIza…  paste your key here"
+            value={key}
+            onChange={(e) => setKey(e.target.value)}
+            aria-label="Gemini API key"
+          />
+          <button type="button" className="keyshow" onClick={() => setShow(!show)}>{show ? "Hide" : "Show"}</button>
+        </label>
+        <button type="submit" disabled={saving || !key.trim()}>{saving ? "Saving…" : "Save key"}</button>
+      </form>
+      <p className={`hint${msg ? " warn" : ""}`}>{msg || "Saved only on this Mac, in the app's workspace folder. It is never shown again or added to git."}</p>
+    </div>
+  );
+}
+
 function EnginePicker({ cfg, setCfg, engines, ollama, meta }) {
   const [auth, setAuth] = useState({});
   const [waiting, setWaiting] = useState("");
@@ -827,7 +893,9 @@ function EnginePicker({ cfg, setCfg, engines, ollama, meta }) {
       </div>
       {(() => {
         const a = auth[cfg.engine];
-        if (!a || a.signedIn || !a.installed) return null;
+        if (!a || !a.installed) return null;
+        if (a.keyEntry) return <KeyBox engine={cfg.engine} status={a} onSaved={loadAuth} />;
+        if (a.signedIn) return null;
         if (a.noLogin) return <p className="hint warn">{a.detail}. Pick Grok, Claude or Local Gemma instead.</p>;
         return (
           <div className="signin">

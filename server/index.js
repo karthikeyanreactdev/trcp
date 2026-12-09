@@ -13,12 +13,13 @@ import { transcribeMovie, whisperStatus } from "./transcribe.js";
 import { renderRecap } from "./render.js";
 import { VOICES, synthesize } from "./tts.js";
 import { rewriteScene, polishScript } from "./scene.js";
-import { aiStatus, startLogin } from "./auth.js";
+import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
 import { ENGINES, availableEngines, runCli } from "./cli.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, "..");
 const WORKSPACE = process.env.WORKSPACE_DIR || path.join(ROOT, "workspace");
+initKeys(WORKSPACE);
 const UPLOADS = path.join(WORKSPACE, "uploads");
 const OUTPUTS = path.join(WORKSPACE, "outputs");
 fs.mkdirSync(UPLOADS, { recursive: true });
@@ -73,6 +74,15 @@ app.get("/api/ai/status", async (_req, res) => res.json(await aiStatus()));
 app.post("/api/ai/login", (req, res) => {
   try {
     startLogin(req.body.engine);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+// Paste or remove an API key (Gemini). The key is stored locally and never returned.
+app.post("/api/ai/key", (req, res) => {
+  try {
+    saveKey(req.body.engine, req.body.key);
     res.json({ ok: true });
   } catch (e) {
     res.status(400).json({ error: e.message });
