@@ -20,6 +20,7 @@ import { rewriteScene, polishScript } from "./scene.js";
 import { labelSpeakers } from "./speakers.js";
 import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment } from "./shorts.js";
 import { styleList } from "./graphics.js";
+import { mountShorts3 } from "./shorts3-routes.js";
 import { createTemplateStore } from "./card-templates.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
 import { ENGINES, availableEngines, runCli } from "./cli.js";
@@ -650,6 +651,8 @@ app.get("/api/shorts/:id/video", (req, res) => {
   }
 });
 app.use("/shorts-files", express.static(shortsStore.root));
+// Shorts v3 (its own projects and code; v2 above is unchanged)
+mountShorts3(app, { root: path.join(WORKSPACE, "shorts3"), jobs, startJob, chapterRoute, cardTemplates });
 
 // Production: serve the built React app.
 const dist = path.join(ROOT, "dist");

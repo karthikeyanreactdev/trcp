@@ -1,0 +1,1954 @@
+// Shorts v2: a vertical Short cut from a full video (a talk, pitch, panel or interview).
+//
+//   [intro cards] → [clips from the video] → [outro cards]
+//
+// - Cards: background (blurred video frame, colour or image), optional logo, title + text,
+//   optional voice-over. Before and after the video.
+// - Clips: framed on whoever is talking (faces, see scripts/faces.py) or the whole frame;
+//   their own sound, or a voice-over with the clip sound ducked under it.
+// - On top: big centred captions of what is said (like talk Shorts), and a BBC-style name
+//   strap when a new person starts talking.
+//
+// Everything lives on disk in workspace/shorts/<id>/: project.json (video path, transcript,
+// the edit), assets/ (uploaded images and logos) and renders/<time>/short.mp4.
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import { run, probe, duration, concatCopy, concatAudio } from "./ffmpeg.js";
+import { compactSrt, parseSrt, secondsToTs, tsToSeconds } from "./srt.js";
+import { synthesize, ownPaceVoice } from "./tts.js";
+import { findFaces, findVoices } from "./render.js";
+import { runOllama } from "./ollama.js";
+import { runCli } from "./cli.js";
+import { streamFinal, textOf } from "./script.js";
+import { tidyLayer, CANVAS_CARDS } from "./card-templates.js";
+import { assTime, assText, assColor, chunkWords, timeWords, emphasis, buildOverlay, resolveStyle, gradeFilter, bgFor, STYLES } from "./graphics3.js";
+
+const FONTS_DIR = "/System/Library/Fonts/Supplemental";
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const PY = path.join(ROOT, "tts-env", "bin", "python");
+
+// Editorial cards are drawn as a still by scripts/card.py (Pillow).
+function drawCard(input) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(PY, [path.join(ROOT, "scripts", "card.py")], { stdio: ["pipe", "pipe", "pipe"] });
+    let err = "";
+    p.stderr.on("data", (d) => (err += d));
+    p.on("error", reject);
+    p.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`Drawing the card failed: ${err.trim().split("\n").pop()}`))));
+    p.stdin.end(JSON.stringify(input));
+  });
+}
+const SIZES = { 1080: [1080, 1920], 720: [720, 1280] };
+// Frame shape: width / height. The resolution is the short side.
+export const ASPECTS = { "9:16": 9 / 16, "4:5": 4 / 5, "1:1": 1, "16:9": 16 / 9 };
+const even = (v) => Math.round(v / 2) * 2;
+export function frameSize(look, short = Number(look.resolution) || 1080) {
+  const r = ASPECTS[look.aspect] || ASPECTS["9:16"];
+  return r < 1 ? [short, even(short / r)] : [even(short * r), short];
+}
+const ENCODE = [
+  "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", "30", "-pix_fmt", "yuv420p",
+  "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+];
+
+const uid = () => crypto.randomBytes(4).toString("hex");
+
+// ---------- the edit: defaults and clean-up ----------
+
+export const DEFAULT_LOOK = {
+  zoom: "auto", // follow-speaker zoom: "auto" (from face size), or 1 / 1.25 / 1.5 / 2
+  framing: "speaker", // "speaker" (follow who talks), "full" (whole frame, blurred edges), "crop" (centre)
+  captions: true, // big captions of what is said
+  strap: true, // name strap when a new person talks
+  strapStyle: "auto", // v3: the name strap's look ("auto" = the style's own)
+  strapWhen: "every", // v3: "every" line and scene, or only when the speaker "change"s
+  openerShow: "reveal", // v3: the opener: "reveal" (logo + title), "montage" (speaker photos) or "both"
+  closerShow: "reveal", // v3: the closer, the same choices
+  strapHeight: 0, // v3: 0 = automatic, else 5..90 (% from the top)
+  strapPos: "bl", // v3: name strap placement: bl / br / tl / tr
+  linesLogo: "", // v3: a logo / GIF in the top-right corner while the Lines-first clips play
+  linesLogoSize: "m", // v3: s / m / l
+  sceneMax: 12, // v3: the longest a scene may be (seconds), for the AI's picks
+  quoteMax: 20, // v3: the Bold / Fresh / Insightful lines before the key-point scenes, at most this many seconds
+  flags: {}, // v3: the top-right flag on those lines, per kind: { text, color, ink }
+  musicLib: "", // v3: a track from the music library (workspace/music-library), used when musicMood is "lib"
+  strapSeconds: 4.5,
+  voice: "en-IN-PrabhatNeural",
+  voiceSpeed: 10,
+  underVoice: 0.15, // clip sound level while a voice-over speaks
+  resolution: 1080,
+  aspect: "9:16", // 9:16 (Shorts, Reels), 4:5 (feed), 1:1 (square), 16:9 (YouTube, LinkedIn)
+  accent: "#BB1919", // strap accent (BBC red)
+  cardAccent: "#C8102E", // editorial card highlight colour
+  // Broadcast graphics (server/graphics.js): the style package and what goes in it.
+  style: "wire",
+  brandColor: "", // replaces the style's main colour when set
+  parts: {}, // switch parts of the style on/off: opener, closer, ticker, headline, statPop, bug
+  eventLogo: "", // animated in the opener (and the corner bug)
+  endLogo: "", // animated in the closer
+  logoAnim: "auto", // auto (the style's) | wipe | pop | slide | rise | fade
+  transition: "auto", // auto | cut | line | lines | slide | flash | dip
+  openerTitle: "", // headline in the opener (default: the Short's title)
+  dateline: "", // e.g. "SINGAPORE · 9 DEC 2026"
+  event: "", // e.g. "Global Fintech Hackcelerator"
+  label: "", // label on the headline strap / ticker (default: the style's)
+  tickerText: "", // the ticker's items, separated by •
+  endText: "Follow for more",
+  endSub: "", // e.g. a website
+  introCards: true, // use the cards before the clips (off keeps them but leaves them out)
+  outroCards: true, // use the cards after the clips
+  // Caption word highlight: the word being said lights up (none | color | pop).
+  wordHighlight: "none",
+  highlightColor: "#FFD400",
+  // Caption background: the style's own | box (always) | none (outlined text), its colour and
+  // opacity ("" / null = the style's), and where captions sit (0 = auto, else % from the top).
+  captionBg: "style",
+  captionBgColor: "",
+  captionBgOpacity: null,
+  captionPos: 0,
+  // The closer's background colour ("" = the style's).
+  closerBgColor: "",
+  // Background music under the whole Short, quieter while someone talks.
+  music: true,
+  musicMood: "auto", // auto (the style's) | upbeat | news | corporate | calm | file
+  musicFile: "", // your own track (assets/…), used when musicMood is "file"
+  musicVolume: 0.35, // 0 … 1
+};
+
+function card(c = {}) {
+  const bg = c.bg || {};
+  // A card made in the canvas editor: its headline, text, logo and photo for the simple form.
+  const L = Array.isArray(c.layers) ? c.layers : [];
+  const role = (r, k) => L.find((l) => l.role === r && l[k])?.[k] || "";
+  if (L.length) {
+    c = {
+      ...c,
+      style: c.style || (String(c.template || "").startsWith("editorial") ? "editorial" : "dark"),
+      title: c.title || role("title", "text"),
+      text: c.text || role("text", "text"),
+      kicker: c.kicker || role("kicker", "text"),
+      photo: c.photo || role("photo", "src"),
+      logo: c.logo || (role("logo", "src") ? { image: role("logo", "src"), pos: "top" } : null),
+    };
+  }
+  return {
+    id: c.id || uid(),
+    // "dark": text over a blurred video moment, colour or picture. "editorial": paper card with
+    // brand line, tag chips, serif headline (*starred* words highlighted) and a photo.
+    style: c.style === "editorial" ? "editorial" : "dark",
+    kicker: String(c.kicker || "").slice(0, 60),
+    tags: (Array.isArray(c.tags) ? c.tags : String(c.tags || "").split(","))
+      .map((t) => String(t).trim())
+      .filter(Boolean)
+      .slice(0, 3),
+    photo: c.photo || "",
+    seconds:
+      bg.type === "video"
+        ? Math.max(1, Math.min(15, (Number(bg.to) || 0) - (Number(bg.at) || 0) || Number(c.seconds) || 4))
+        : Math.max(1, Math.min(15, Number(c.seconds) || 3)),
+    bg: {
+      // frame: a blurred moment of the video; video: a part of the video plays behind the card
+      type: ["frame", "video", "color", "image"].includes(bg.type) ? bg.type : "frame",
+      to: bg.type === "video" ? Math.max((Number(bg.at) || 0) + 1, Math.min((Number(bg.at) || 0) + 15, Number(bg.to) || (Number(bg.at) || 0) + 4)) : Number(bg.to) || 0,
+      fit: bg.fit === "whole" ? "whole" : "fill", // fill the frame, or the whole picture with blurred edges
+      sound: bg.sound === true, // play the clip's own sound under the card
+      color: /^#[0-9a-f]{6}$/i.test(bg.color || "") ? bg.color : "#111111",
+      image: bg.image || "",
+      at: Math.max(0, Number(bg.at) || 0),
+      dim: Math.max(0, Math.min(0.9, Number.isFinite(Number(bg.dim)) && bg.dim !== null && bg.dim !== "" ? Number(bg.dim) : 0.22)),
+      blur: bg.blur !== false,
+    },
+    // Canvas cards: layers of text, pictures and shapes (see card-templates.js). A card with
+    // layers is drawn from them; older cards without layers use the fields below.
+    layers: Array.isArray(c.layers) ? c.layers.slice(0, 30).map(tidyLayer) : [],
+    template: String(c.template || "").slice(0, 40),
+    logo: c.logo?.image ? { image: c.logo.image, pos: ["top", "center", "bottom"].includes(c.logo.pos) ? c.logo.pos : "top", size: Math.max(0.15, Math.min(0.9, Number(c.logo.size) || 0.45)) } : null,
+    title: String(c.title || "").slice(0, 120),
+    text: String(c.text || "").slice(0, 300),
+    voiceText: String(c.voiceText || "").slice(0, 1000),
+  };
+}
+
+// v3: lines the user gives (Bold / Fresh / Insightful), found in the subtitles and played first
+export const TAGS = ["bold", "fresh", "insightful"]; // in priority order
+// orange, parrot green, sky blue
+export const FLAG_DEFAULT = { bold: { text: "BOLD", color: "#F97316", ink: "#FFFFFF" }, fresh: { text: "FRESH", color: "#22C55E", ink: "#FFFFFF" }, insightful: { text: "INSIGHTFUL", color: "#0EA5E9", ink: "#FFFFFF" } };
+export const MAX_SCENES = 10;
+function tidySpeakersCard(c) {
+  if (!c || typeof c !== "object") return null;
+  const n = (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d);
+  return {
+    on: c.on === true,
+    title: String(c.title ?? "Speakers").slice(0, 40),
+    seconds: Math.max(2, Math.min(8, n(c.seconds, 4))),
+    people: (Array.isArray(c.people) ? c.people : []).slice(0, 12).map((x) => ({
+      speaker: String(x.speaker || "").replace(/\s+/g, " ").trim().slice(0, 120),
+      include: x.include !== false,
+      photo: String(x.photo || "").replace(/\.\.+/g, "").slice(0, 200),
+      t: n(x.t, 0),
+      x: Math.max(0, Math.min(1, n(x.x, 0.5))),
+      y: Math.max(0, Math.min(1, n(x.y, 0.4))),
+      fw: Math.max(0.01, Math.min(0.5, n(x.fw, 0.06))),
+      wide: !!x.wide,
+    })),
+  };
+}
+function tidyCheck(c) {
+  if (!c || typeof c !== "object" || !c.items) return null;
+  const items = {};
+  for (const [id, v] of Object.entries(c.items).slice(0, 60)) {
+    items[String(id).slice(0, 40)] = {
+      t: Number(v.t) || 0,
+      x: Math.max(0, Math.min(1, Number(v.x) || 0.5)),
+      y: Math.max(0, Math.min(1, Number(v.y) || 0.4)),
+      fw: Math.max(0.01, Math.min(0.5, Number(v.fw) || 0.06)),
+      wide: !!v.wide,
+      voice: v.voice === null || v.voice === undefined ? null : String(v.voice).slice(0, 8),
+      start: Number(v.start) || 0,
+      end: Number(v.end) || 0,
+    };
+  }
+  return { at: String(c.at || "").slice(0, 40), items };
+}
+function quote(q = {}) {
+  return {
+    id: q.id || uid(),
+    kind: TAGS.includes(q.kind) ? q.kind : "bold",
+    text: String(q.text || "").replace(/\s+/g, " ").trim().slice(0, 600),
+    off: q.off === true, // unticked: kept in the list, never shown
+    speaker: String(q.speaker || "").replace(/\s+/g, " ").trim().slice(0, 120), // "Name, role, company"
+    // the line as it should play, edited from the words said (trimmed at the start or end);
+    // "" = the line as given. Its words are found in the subtitles, which give the times.
+    refined: String(q.refined || "").replace(/\s+/g, " ").trim().slice(0, 600),
+    // older projects: times set by hand, used only when there is no refined text
+    start: Number.isFinite(Number(q.start)) && q.start !== null && q.start !== "" ? Math.max(0, Number(q.start)) : null,
+    end: Number.isFinite(Number(q.end)) && q.end !== null && q.end !== "" ? Math.max(0, Number(q.end)) : null,
+  };
+}
+const norm = (w) => w.toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}]/gu, "");
+// Where a line is said: the run of subtitle words that best matches it (word overlap, in
+// order), with its start and end in the video. null when nothing matches well enough.
+export function matchQuote(text, cues) {
+  const q = String(text || "").split(/\s+/).map(norm).filter(Boolean);
+  if (q.length < 2 || !cues.length) return null;
+  const words = cues.flatMap((c) => timeWords(c.text, c.start, c.end)).map((w) => ({ ...w, n: norm(w.text) })).filter((w) => w.n);
+  const want = {};
+  for (const w of q) want[w] = (want[w] || 0) + 1;
+  let best = null;
+  const maxLen = Math.ceil(q.length * 1.5) + 2;
+  for (let i = 0; i < words.length; i++) {
+    if (!want[words[i].n]) continue;
+    const have = {};
+    let hit = 0;
+    for (let j = i; j < Math.min(words.length, i + maxLen); j++) {
+      const n = words[j].n;
+      if ((have[n] || 0) < (want[n] || 0)) hit += 1;
+      have[n] = (have[n] || 0) + 1;
+      if (!want[n]) continue;
+      const len = j - i + 1;
+      const f1 = (2 * hit) / (q.length + len);
+      // on a tie, the run that starts and ends with the line's own first and last words
+      const rank = f1 + (words[i].n === q[0] ? 0.002 : 0) + (n === q[q.length - 1] ? 0.002 : 0);
+      if (!best || rank > best.rank + 1e-9) best = { f1, rank, i, j };
+    }
+  }
+  if (!best || best.f1 < 0.55) return null;
+  return { start: Math.max(0, words[best.i].start - 0.12), end: words[best.j].end + 0.25, score: Math.round(best.f1 * 100) / 100 };
+}
+// Every line with where it was found, and which ones play: Bold first, then Fresh, then
+// Insightful (each kind in the order given), while they fit in quoteMax seconds.
+export function placeQuotes(quotes, cues, max) {
+  const words = cues.flatMap((c) => timeWords(c.text, c.start, c.end));
+  // the subtitle words said between two times (a word counts when its middle is inside)
+  const said = (a, b) => words.filter((w) => (w.start + w.end) / 2 >= a && (w.start + w.end) / 2 <= b).map((w) => w.text).join(" ");
+  const found = quotes.map((q) => {
+    const hand = !q.refined && q.start !== null && q.end !== null && q.end > q.start + 0.3;
+    const m = q.refined ? matchQuote(q.refined, cues) : hand ? { start: q.start, end: q.end, score: 1 } : (q.text && matchQuote(q.text, cues)) || null;
+    const at = m ? { start: m.start, end: m.end } : { start: null, end: null };
+    return { ...q, ...at, edited: !!q.refined || hand, score: m?.score || 0, said: at.start === null ? "" : said(at.start, at.end) };
+  });
+  let used = 0;
+  for (const k of TAGS) {
+    for (const q of found.filter((x) => x.kind === k)) {
+      const d = q.start === null || q.off ? 0 : q.end - q.start;
+      q.use = d > 0 && used + d <= max + 0.01;
+      if (q.use) used += d;
+    }
+  }
+  return { quotes: found, seconds: Math.round(used * 10) / 10 };
+}
+function segment(s = {}, total = Infinity) {
+  const start = Math.max(0, Math.min(total, Number(s.start) || 0));
+  const end = Math.max(start + 0.5, Math.min(total, Number(s.end) || start + 5));
+  return {
+    id: s.id || uid(),
+    start,
+    end,
+    audio: s.audio === "voice" ? "voice" : "clip",
+    voiceText: String(s.voiceText || "").slice(0, 2000),
+    speaker: String(s.speaker || "").replace(/\s+/g, " ").trim().slice(0, 120),
+    note: String(s.note || "").slice(0, 300),
+    // captions corrected in the clip editor, one line per transcript line ("" = the transcript)
+    captionText: String(s.captionText || "").replace(/\r/g, "").slice(0, 6000),
+  };
+}
+
+export function tidyShort(short = {}, total = Infinity) {
+  const look = { ...DEFAULT_LOOK, ...(short.look || {}) };
+  look.underVoice = Math.max(0, Math.min(1, Number(look.underVoice)));
+  look.voiceSpeed = Math.max(-20, Math.min(60, Number(look.voiceSpeed) || 0));
+  look.strapSeconds = Math.max(2, Math.min(10, Number(look.strapSeconds) || 4.5));
+  look.resolution = SIZES[look.resolution] ? Number(look.resolution) : 1080;
+  if (!ASPECTS[look.aspect]) look.aspect = "9:16";
+  look.music = look.music !== false;
+  look.introCards = look.introCards !== false;
+  look.outroCards = look.outroCards !== false;
+  if (!["none", "color", "pop"].includes(look.wordHighlight)) look.wordHighlight = "none";
+  if (!/^#[0-9a-f]{6}$/i.test(look.highlightColor || "")) look.highlightColor = "#FFD400";
+  if (!["style", "box", "none"].includes(look.captionBg)) look.captionBg = "style";
+  if (!/^#[0-9a-f]{6}$/i.test(look.captionBgColor || "")) look.captionBgColor = "";
+  look.captionBgOpacity = look.captionBgOpacity === null || look.captionBgOpacity === undefined || look.captionBgOpacity === "" || !Number.isFinite(Number(look.captionBgOpacity)) ? null : Math.max(0, Math.min(100, Math.round(Number(look.captionBgOpacity))));
+  look.captionPos = Math.max(0, Math.min(90, Math.round(Number(look.captionPos) || 0)));
+  if (look.captionPos && look.captionPos < 10) look.captionPos = 10;
+  if (!/^#[0-9a-f]{6}$/i.test(look.closerBgColor || "")) look.closerBgColor = "";
+  if (!["auto", "upbeat", "news", "corporate", "calm", "file", "lib"].includes(look.musicMood)) look.musicMood = "auto";
+  look.musicFile = String(look.musicFile || "").replace(/\.\.+/g, "").slice(0, 200);
+  look.musicVolume = Math.max(0, Math.min(1, Number.isFinite(Number(look.musicVolume)) ? Number(look.musicVolume) : 0.35));
+  if (!["speaker", "full", "crop", "split"].includes(look.framing)) look.framing = "speaker";
+  if (!["auto", "minimal", "wire", "red", "business", "corporate", "terminal", "exec", "doc", "kinetic"].includes(look.strapStyle)) look.strapStyle = "auto";
+  if (!["every", "change"].includes(look.strapWhen)) look.strapWhen = "every";
+  for (const k of ["openerShow", "closerShow"]) if (!["reveal", "montage", "both"].includes(look[k])) look[k] = "reveal";
+  if (!["bl", "br", "tl", "tr"].includes(look.strapPos)) look.strapPos = "bl";
+  look.strapHeight = Number(look.strapHeight) ? Math.max(5, Math.min(90, Math.round(Number(look.strapHeight)))) : 0;
+  look.linesLogo = String(look.linesLogo || "").replace(/\.\.+/g, "").slice(0, 200);
+  if (!["s", "m", "l"].includes(look.linesLogoSize)) look.linesLogoSize = "m";
+  look.sceneMax = Math.max(4, Math.min(30, Number(look.sceneMax) || 12));
+  look.quoteMax = Math.max(5, Math.min(30, Math.round((Number(look.quoteMax) || 20) / 5) * 5));
+  look.flags = Object.fromEntries(TAGS.map((k) => {
+    const f = { ...FLAG_DEFAULT[k], ...((look.flags || {})[k] || {}) };
+    return [k, { text: String(f.text || "").slice(0, 24) || FLAG_DEFAULT[k].text, color: /^#[0-9a-f]{6}$/i.test(f.color) ? f.color : FLAG_DEFAULT[k].color, ink: /^#[0-9a-f]{6}$/i.test(f.ink) ? f.ink : "#FFFFFF" }];
+  }));
+  look.musicLib = path.basename(String(look.musicLib || ""));
+  if (!STYLES.some((x) => x.id === look.style)) look.style = "wire";
+  if (!/^#[0-9a-f]{6}$/i.test(look.brandColor || "")) look.brandColor = "";
+  look.parts = Object.fromEntries(Object.entries(look.parts || {}).filter(([k, v]) => ["opener", "closer", "ticker", "headline", "statPop"].includes(k) ? typeof v === "boolean" : k === "bug" && ["dateline", "live", "logo", "none"].includes(v)));
+  for (const k of ["eventLogo", "endLogo"]) look[k] = String(look[k] || "").replace(/\.\.+/g, "").slice(0, 200);
+  for (const [k, n] of [["openerTitle", 120], ["dateline", 60], ["event", 80], ["label", 30], ["tickerText", 400], ["endText", 80], ["endSub", 80]]) look[k] = String(look[k] ?? "").slice(0, n);
+  if (!["auto", "wipe", "pop", "slide", "rise", "fade"].includes(look.logoAnim)) look.logoAnim = "auto";
+  if (!["auto", "cut", "line", "lines", "slide", "flash", "dip"].includes(look.transition)) look.transition = "auto";
+  if (look.zoom !== "auto") look.zoom = Math.max(1, Math.min(2.5, Number(look.zoom) || 1));
+  return {
+    title: String(short.title || "").slice(0, 120),
+    intro: (short.intro || []).slice(0, 6).map(card),
+    quotes: (short.quotes || []).slice(0, 30).map(quote),
+    // the last "Check speakers": per line / scene id, where the speaker sits and their voice
+    speakerCheck: tidyCheck(short.speakerCheck),
+    speakersCard: tidySpeakersCard(short.speakersCard),
+    segments: (short.segments || []).slice(0, MAX_SCENES).map((s) => segment(s, total)),
+    outro: (short.outro || []).slice(0, 6).map(card),
+    look,
+  };
+}
+
+// ---------- projects on disk ----------
+
+export function createShortsStore(root) {
+  fs.mkdirSync(root, { recursive: true });
+  const dirOf = (id) => path.join(root, path.basename(String(id)));
+  const fileOf = (id) => path.join(dirOf(id), "project.json");
+
+  function load(id) {
+    try {
+      return JSON.parse(fs.readFileSync(fileOf(id), "utf8"));
+    } catch {
+      const e = new Error("That Shorts project is gone.");
+      e.status = 404;
+      throw e;
+    }
+  }
+  function save(p) {
+    p.updatedAt = new Date().toISOString();
+    fs.mkdirSync(dirOf(p.id), { recursive: true });
+    fs.writeFileSync(fileOf(p.id), JSON.stringify(p, null, 2));
+    return p;
+  }
+  function view(p) {
+    const { srtText, ...rest } = p;
+    const lines = srtText ? parseSrt(srtText).length : 0;
+    return {
+      ...rest,
+      short: tidyShort(rest.short, rest.duration),
+      transcript: srtText ? { name: p.subtitlesName || "transcript.srt", lines } : null,
+      base: `/shorts3-files/${p.id}/`,
+      videoOk: fs.existsSync(p.videoPath),
+    };
+  }
+
+  return {
+    root,
+    dirOf,
+    // the transcript lines as [start, end, text], for showing what is said in each clip
+    cues(id) {
+      const p = load(id);
+      return p.srtText ? parseSrt(p.srtText).map((c) => [Math.round(c.start * 100) / 100, Math.round(c.end * 100) / 100, c.text]) : [];
+    },
+    list() {
+      return fs
+        .readdirSync(root)
+        .filter((d) => fs.existsSync(fileOf(d)))
+        .map((d) => {
+          const p = load(d);
+          return { id: p.id, title: p.title, duration: p.duration, clips: p.short?.segments?.length || 0, renders: p.renders?.length || 0, updatedAt: p.updatedAt };
+        })
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    },
+    get: (id) => view(load(id)),
+    load,
+    async create(videoPath, name) {
+      videoPath = videoPath && path.resolve(String(videoPath));
+      if (!videoPath || !fs.existsSync(videoPath)) throw new Error("Load the video first.");
+      const info = await probe(videoPath);
+      const id = `${new Date().toISOString().slice(0, 10)}-${crypto.randomBytes(3).toString("hex")}`;
+      const title = String(name || path.basename(videoPath)).replace(/^\d{10,}_/, "").replace(/\.[^.]+$/, "").replace(/[._]+/g, " ").trim();
+      return view(
+        save({
+          id, title, videoPath, duration: info.duration, width: info.width, height: info.height,
+          srtText: null, subtitlesName: null, short: tidyShort({}, info.duration), renders: [], createdAt: new Date().toISOString(),
+        })
+      );
+    },
+    setTranscript(id, name, srtText) {
+      const p = load(id);
+      if (parseSrt(srtText).length < 2) throw new Error("No subtitle lines with times were found.");
+      p.srtText = srtText;
+      p.subtitlesName = name;
+      return view(save(p));
+    },
+    rename(id, title) {
+      const p = load(id);
+      p.title = String(title || "").trim().slice(0, 120) || p.title;
+      return view(save(p));
+    },
+    setShort(id, short) {
+      const p = load(id);
+      const { topics, ...rest } = short || {};
+      if (Array.isArray(topics)) p.topics = topics;
+      p.short = tidyShort(rest, p.duration);
+      return view(save(p));
+    },
+    setTopics(id, topics) {
+      const p = load(id);
+      p.topics = topics;
+      return view(save(p));
+    },
+    // Images and logos are saved into the project folder; the edit refers to them by name.
+    async addAsset(id, name, dataUrl) {
+      load(id);
+      const AUDIO = { mpeg: "mp3", mp3: "mp3", mp4: "m4a", "x-m4a": "m4a", m4a: "m4a", aac: "aac", wav: "wav", "x-wav": "wav", wave: "wav", ogg: "ogg" };
+      const m = /^data:(image\/(png|jpe?g|webp|gif|svg\+xml)|audio\/([\w.-]+));base64,(.+)$/i.exec(String(dataUrl || ""));
+      if (!m || (m[3] && !AUDIO[m[3].toLowerCase()])) throw new Error("Pick a PNG, JPG, WEBP, GIF or SVG image, or an MP3, M4A, WAV or OGG music file.");
+      if (m[2] && m[2].toLowerCase() === "svg+xml") {
+        // v3: an SVG becomes a transparent PNG (ffmpeg can't draw SVG)
+        const base = String(name || "image").replace(/\.[^.]+$/, "").replace(/[^a-z0-9_-]+/gi, "-").slice(0, 40) || "image";
+        const file = `assets/${base}-${uid()}.png`;
+        await fsp.mkdir(path.join(dirOf(id), "assets"), { recursive: true });
+        const svg = path.join(dirOf(id), "assets", `.${uid()}.svg`);
+        await fsp.writeFile(svg, Buffer.from(m[4], "base64"));
+        try {
+          await run("rsvg-convert", ["-h", "600", "--keep-aspect-ratio", "-o", path.join(dirOf(id), file), svg]);
+        } catch {
+          throw new Error("Couldn't read that SVG. Try a PNG instead.");
+        } finally {
+          await fsp.rm(svg, { force: true });
+        }
+        return { path: file };
+      }
+      const ext = m[3] ? AUDIO[m[3].toLowerCase()] : m[2].toLowerCase().replace("jpeg", "jpg");
+      m[3] = m[4];
+      const base = String(name || "image").replace(/\.[^.]+$/, "").replace(/[^a-z0-9_-]+/gi, "-").slice(0, 40) || "image";
+      const file = `assets/${base}-${uid()}.${ext}`;
+      await fsp.mkdir(path.join(dirOf(id), "assets"), { recursive: true });
+      await fsp.writeFile(path.join(dirOf(id), file), Buffer.from(m[3], "base64"));
+      return { path: file };
+    },
+    addRender(id, r) {
+      const p = load(id);
+      p.renders = [r, ...(p.renders || [])].slice(0, 20);
+      return view(save(p));
+    },
+    removeRender(id, rid) {
+      const p = load(id);
+      p.renders = (p.renders || []).filter((r) => r.id !== rid);
+      fs.rmSync(path.join(dirOf(id), "renders", path.basename(rid)), { recursive: true, force: true });
+      return view(save(p));
+    },
+    remove(id) {
+      fs.rmSync(dirOf(id), { recursive: true, force: true });
+    },
+  };
+}
+
+// ---------- AI: pick the best moments ----------
+
+// One topic of the video: what is talked about from start to end.
+const TOPIC_ITEM = {
+  type: "object",
+  additionalProperties: false,
+  required: ["title", "category", "start", "end", "about"],
+  properties: { title: { type: "string" }, category: { type: "string" }, start: { type: "string" }, end: { type: "string" }, about: { type: "string" } },
+};
+const TOPIC_RULES = (n) => `- "topics": the ${n} main topics the video covers, in the order they come up, together covering the whole talk (skip only greetings and housekeeping). Each: "title" (2-6 words, specific, e.g. "Why credit and fraud are one risk", not "Introduction"), "start" and "end" (HH:MM:SS, from the transcript), "about" (one line, under 120 characters, on what is said), "category" (the subject area, 1-2 words, e.g. "Payments", "Technology", "Fraud & risk", "Lending", "Regulation", "Customers", "Business", "Funding"; reuse the same category name for topics in the same area, so they group; 2 to 6 different categories in all).`;
+function tidyTopics(list, total) {
+  return (Array.isArray(list) ? list : [])
+    .map((t) => {
+      const start = tsToSeconds(t.start);
+      const end = tsToSeconds(t.end);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+      return { id: uid(), title: String(t.title || "").trim().slice(0, 80), category: String(t.category || "").replace(/\s+/g, " ").trim().slice(0, 30), about: String(t.about || "").trim().slice(0, 200), start: Math.max(0, start), end: Math.min(total || Infinity, end) };
+    })
+    .filter((t) => t && t.title)
+    .slice(0, 16);
+}
+
+// The topics a video covers, so the editor can pick one (or several) to cut a Short from.
+export async function findTopics(p, { engine, ollamaModel }, update) {
+  const cues = p.srtText ? parseSrt(p.srtText) : [];
+  if (!cues.length) throw new Error("Add the transcript first (step 1).");
+  const mins = (cues[cues.length - 1].end || 0) / 60;
+  const n = mins < 8 ? "3 to 5" : mins < 25 ? "4 to 8" : "6 to 12";
+  const prompt = `List the topics this video covers, from its timed transcript.
+
+Video: ${p.title}
+
+Rules:
+${TOPIC_RULES(n)}
+- Use the transcript times. Topics must not overlap and must follow the talk's order.
+- Write in the video's language. Correct obvious transcription mistakes in names.
+
+<transcript>
+${compactSrt(cues)}
+</transcript>
+
+Reply with ONLY one JSON object: {"topics": [{"title": "...", "category": "...", "start": "HH:MM:SS", "end": "HH:MM:SS", "about": "..."}]}`;
+  update({ step: "The AI is listing the topics in the video… (it reads the whole talk: often 1–4 min)", progress: 0.15 });
+  const d = parseJson(await askAI({ engine, ollamaModel }, prompt, { type: "object", additionalProperties: false, required: ["topics"], properties: { topics: { type: "array", items: TOPIC_ITEM } } }, (m) => update({ log: m })));
+  const topics = tidyTopics(d.topics, p.duration);
+  if (!topics.length) throw new Error("The AI didn't list any topics. Try again or try another AI.");
+  update({ log: `Found ${topics.length} topics.` });
+  return topics;
+}
+
+const draftSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["title", "segments", "intro", "outro"],
+  properties: {
+    title: { type: "string" },
+    segments: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["start", "end", "speaker", "why"],
+        properties: { start: { type: "string" }, end: { type: "string" }, speaker: { type: "string" }, why: { type: "string" } },
+      },
+    },
+    intro: { type: "object", additionalProperties: false, required: ["title", "text"], properties: { title: { type: "string" }, text: { type: "string" } } },
+    outro: { type: "object", additionalProperties: false, required: ["title", "text"], properties: { title: { type: "string" }, text: { type: "string" } } },
+    topics: { type: "array", items: TOPIC_ITEM },
+  },
+};
+// The words the broadcast graphics show (see graphics.js), as the AI fills them in.
+const GFX_FIELDS = ["openerTitle", "dateline", "event", "label", "tickerText", "endText", "endSub"];
+const graphicsSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: GFX_FIELDS,
+  properties: Object.fromEntries(GFX_FIELDS.map((k) => [k, { type: "string" }])),
+};
+draftSchema.properties.graphics = graphicsSchema;
+draftSchema.required.push("graphics");
+const GFX_RULES = `- graphics.openerTitle: the headline in the animated opener, 3-8 words, a news-style hook (like a wire-service headline), in the video's language.
+- graphics.dateline: "PLACE · D MON YYYY" in capitals (for example "SINGAPORE · 9 DEC 2026") from what is said or the video title. Leave out a part that is not known; never invent a place or date. "" if neither is known.
+- graphics.event: the event, conference or show name (for example "Global Fintech Hackcelerator 2026"), or "".
+- graphics.label: one or two words for the headline strap label, in capitals (for example "DEMO DAY", "FINTECH", "INTERVIEW", "KEYNOTE").
+- graphics.tickerText: 3-5 short news-ticker items about the talk's key facts and numbers, separated by " • ", each under 60 characters.
+- graphics.endText: a short closing call to action (for example "Follow for more pitches").
+- graphics.endSub: a website, handle or event name from the transcript or title, or "".`;
+
+// Fill in empty graphics fields of a look (or all of them with replace).
+function withGraphics(look, g = {}, replace = false) {
+  const out = { ...look };
+  for (const k of GFX_FIELDS) {
+    const v = String(g[k] || "").trim();
+    if (v && (replace || !String(look[k] || "").trim() || (k === "endText" && look[k] === DEFAULT_LOOK.endText))) out[k] = v;
+  }
+  return out;
+}
+
+function parseJson(text) {
+  const body = String(text || "").replace(/```(?:json)?/g, "");
+  const a = body.indexOf("{");
+  const b = body.lastIndexOf("}");
+  if (a === -1 || b <= a) throw new Error("The AI's reply had no Short in it. Try again.");
+  return JSON.parse(body.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1"));
+}
+
+async function askAI({ engine, ollamaModel }, prompt, schema, log) {
+  if (engine === "ollama" || engine === "chat") {
+    if (!ollamaModel) throw new Error("Pick a local model in the AI settings.");
+    return runOllama(ollamaModel, prompt, { schema, log, maxOutputTokens: 6000 });
+  }
+  if (engine === "api") {
+    const msg = await streamFinal({
+      max_tokens: 8000,
+      output_config: { effort: "medium", format: { type: "json_schema", schema } },
+      messages: [{ role: "user", content: prompt }],
+    });
+    if (msg.stop_reason === "refusal") throw new Error("Claude declined this request.");
+    return textOf(msg);
+  }
+  return runCli(engine, prompt, { web: false, log, schema });
+}
+
+// The AI reads the timed transcript and picks the moments that make the strongest Short,
+// names who is talking, and writes the intro and outro card text.
+export { GFX_FIELDS };
+// mode "summary": the key points, in order, as a highlight reel (of the whole video or the
+// chosen topics); "insights": the boldest, freshest, most quotable statements (older projects
+// may still say "moment": one strong idea, treated as insights).
+export async function draftShort(p, { engine, ollamaModel, seconds = 45, focus = "", mode = "insights", topicIds = [] }, update) {
+  const all = p.srtText ? parseSrt(p.srtText) : [];
+  const sceneMax = tidyShort(p.short, p.duration).look.sceneMax;
+  if (!all.length) throw new Error("Add the transcript first (step 1).");
+  const target = Math.max(15, Math.min(300, Number(seconds) || 45));
+  const summary = mode === "summary";
+  // the chosen topics (none = the whole video); the AI only sees their part of the transcript
+  const chosen = (p.topics || []).filter((t) => (topicIds || []).includes(t.id));
+  const inTopics = (c) => chosen.some((t) => c.end > t.start - 3 && c.start < t.end + 3);
+  const cues = chosen.length ? all.filter(inTopics) : all;
+  if (!cues.length) throw new Error("No transcript lines in the chosen topics. Pick other topics or the whole video.");
+  const scope = chosen.length
+    ? `THE CHOSEN TOPIC${chosen.length > 1 ? "S" : ""}: ${chosen.map((t) => `"${t.title}" (${t.about})`).join("; ")}`
+    : "THE WHOLE VIDEO";
+  const task = summary
+    ? `cut ONE Short of about ${target} seconds that SUMMARISES ${scope} through its best moments: a highlight reel someone can watch instead of that part of the talk. Cover its key points from beginning to end, each told by the speaker's own strongest line`
+    : `cut ONE vertical Short (YouTube Shorts / Reels) of about ${target} seconds made of the BOLDEST, FRESHEST, MOST INSIGHTFUL STATEMENTS from ${scope}: lines that make people stop scrolling, such as a contrarian claim, a surprising number, a sharp lesson learned, a prediction, or a memorable one-liner. Each statement must make sense on its own`;
+  const pick = summary
+    ? `- Pick ${Math.max(3, Math.min(8, Math.round(target / 12)))} to ${Math.max(4, Math.min(MAX_SCENES, Math.round(target / 6)))} moments (never more than ${MAX_SCENES}) (segments) spread across ${chosen.length ? "the chosen topic(s)" : "the WHOLE video, not just one part"}. Together they must last about ${target} seconds (within 15%). Each segment 4-${sceneMax} seconds (never longer than ${sceneMax}): the single best sentence or two for that point.
+- Keep them in the order they appear in the video, so the summary follows the talk. Leave out repeats, filler, slides being read out and Q&A small talk.`
+    : `- Pick ${Math.max(2, Math.min(5, Math.round(target / 20)))} to ${Math.max(3, Math.min(MAX_SCENES, Math.round(target / 8)))} statements (segments, never more than ${MAX_SCENES}). Together they must last about ${target} seconds (within 15%). Each segment 4-${sceneMax} seconds (never longer than ${sceneMax}): the whole statement, with just enough lead-in to understand it.
+- Only genuinely bold or new insights: no generic advice, no obvious facts, no set-up without a payoff, no repeats of the same point. Put the strongest one first.`;
+  const onScreen = await screenText(p, update);
+  const prompt = `You are a short-form video editor. From the timed transcript of this video, ${task}.
+
+Video: ${p.title}
+${focus ? `The creator wants it to be about: ${focus}\n` : ""}${chosen.length ? `Only use moments from the chosen topic${chosen.length > 1 ? "s" : ""}; the transcript below is cut to ${chosen.length > 1 ? "them" : "it"}.\n` : ""}
+Rules:
+${pick}
+- Start and end each segment on a full sentence: never cut a sentence in half. Use the transcript times (HH:MM:SS).
+- The first segment must open with a hook: a bold claim, a surprising number, or a question. Skip greetings, thank-yous, "can you hear me", housekeeping and applause.
+- Keep the segments in the order they appear in the video unless another order clearly tells the idea better.
+- "speaker": who is talking in that segment, as "Full name, role, company" (for example "Priya Raman, Head of Risk, GXS Bank"), or "" if unknown.
+${SPEAKER_RULES}
+- "why": one short line on why this moment works${summary ? " (for a summary: which key point it covers)" : " (the insight, in a few words)"}.
+- "title": the Short's title, under 70 characters, punchy, no hashtags.
+- intro.title: a 3-7 word headline shown on the opening card (a hook, not a label). intro.text: one short line of context (event, speaker or topic), under 60 characters.
+- outro.title: a short closing line or call to action (for example "Follow for more pitches"). outro.text: one short line (event name, date or website from the transcript), or "".
+${GFX_RULES}
+${chosen.length ? "" : `${TOPIC_RULES(all[all.length - 1].end / 60 < 8 ? "3 to 5" : all[all.length - 1].end / 60 < 25 ? "4 to 8" : "6 to 12")}\n`}- Write titles in the video's language. Correct obvious transcription mistakes in names when the right spelling is clear.
+
+${onScreen}<transcript>
+${compactSrt(cues)}
+</transcript>
+
+Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:SS", "end": "HH:MM:SS", "speaker": "...", "why": "..."}], "intro": {"title": "...", "text": "..."}, "outro": {"title": "...", "text": "..."}, "graphics": {"openerTitle": "...", "dateline": "...", "event": "...", "label": "...", "tickerText": "...", "endText": "...", "endSub": "..."}${chosen.length ? "" : `, "topics": [{"title": "...", "category": "...", "start": "HH:MM:SS", "end": "HH:MM:SS", "about": "..."}]`}}`;
+
+  update({ step: "The AI is watching for the best moments…", progress: 0.15 });
+  const t0 = Date.now();
+  const timer = setInterval(() => {
+    const s = Math.round((Date.now() - t0) / 1000);
+    update({ step: `The AI is watching for the best moments… ${s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`} (${summary ? "summarising a whole talk reads all of it: often 3–8 min with Grok, Claude or Gemini CLI" : "a long video usually takes 1–5 min"}; it is still working)`, quiet: true });
+  }, 1000);
+  let out;
+  try {
+    out = await askAI({ engine, ollamaModel }, prompt, draftSchema, (m) => update({ log: m }));
+  } finally {
+    clearInterval(timer);
+  }
+  const d = parseJson(out);
+
+  // Snap every segment to whole subtitle lines, so no sentence is cut off.
+  // ...and no longer than the longest scene allowed: whole lines from the start while they fit
+  const snap = (s, e) => {
+    const inside = cues.filter((c) => c.end > s + 0.2 && c.start < e - 0.2);
+    if (!inside.length) return [s, Math.min(e, s + sceneMax)];
+    let k = 0;
+    while (k + 1 < inside.length && inside[k + 1].end - inside[0].start <= sceneMax) k += 1;
+    return [inside[0].start, Math.min(inside[k].end, inside[0].start + sceneMax + 0.5)];
+  };
+  const segments = (d.segments || [])
+    .map((x) => {
+      const s = tsToSeconds(x.start);
+      const e = tsToSeconds(x.end);
+      if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
+      const [a, b] = snap(s, e);
+      return segment({ start: a, end: b + 0.15, speaker: x.speaker, note: x.why }, p.duration);
+    })
+    .filter(Boolean)
+    // no two clips may repeat the same words: a clip that starts inside the one before it
+    // (in the video) starts where that one ends, or is dropped if nothing is left of it
+    .reduce((list, seg) => {
+      const prev = list.find((x) => seg.start < x.end && seg.end > x.start);
+      if (!prev) return [...list, seg];
+      if (seg.start >= prev.start && seg.end > prev.end + 2) return [...list, { ...seg, start: prev.end }];
+      return list;
+    }, [])
+    .slice(0, MAX_SCENES);
+  if (!segments.length) throw new Error("The AI didn't pick any usable moments. Try again or try another AI.");
+  // v3: every scene needs a name. Clips the AI left unnamed get a second, focused pass
+  // (hand-overs and thank-yous around each clip, and the names shown on screen).
+  if (segments.some((x) => !x.speaker)) {
+    update({ log: `${segments.filter((x) => !x.speaker).length} clip(s) without a name: looking for who speaks…` });
+    try {
+      const named = await findClipSpeakers({ ...p, short: { ...(p.short || {}), segments } }, { engine, ollamaModel }, update);
+      named.segments.forEach((x, k) => {
+        if (!segments[k].speaker && x.speaker) segments[k].speaker = x.speaker;
+      });
+    } catch (e) {
+      update({ log: `Couldn't name every speaker (${e.message}).` });
+    }
+  }
+
+  const total = segments.reduce((a, s) => a + s.end - s.start, 0);
+  update({ log: `Picked ${segments.length} moment${segments.length > 1 ? "s" : ""}, ${Math.round(total)} s in all.` });
+  // the topics come back with a whole-video pick; a pick inside topics keeps the list as it is
+  const topics = chosen.length ? null : tidyTopics(d.topics, p.duration);
+  if (topics?.length) update({ log: `The video covers ${topics.length} topics.` });
+  const prev = tidyShort(p.short, p.duration);
+  const fill = (c, t) => (c?.layers?.length ? { ...c, layers: c.layers.map((l) => (l.type === "text" && l.role === "title" && t.title ? { ...l, text: t.title } : l.type === "text" && l.role === "text" && t.text ? { ...l, text: t.text } : l)) } : c);
+  if (CANVAS_CARDS && prev.intro[0]?.layers?.length) prev.intro[0] = fill(prev.intro[0], d.intro || {});
+  if (CANVAS_CARDS && prev.outro[0]?.layers?.length) prev.outro[0] = fill(prev.outro[0], d.outro || {});
+  return {
+    topics: topics?.length ? topics : null,
+    ...prev,
+    title: String(d.title || "").trim(),
+    segments,
+    look: withGraphics(prev.look, d.graphics),
+    // Fresh cards with the AI's text; keep any logo/image the user already set up.
+    // New text goes on the first card (its title/text layers on a canvas card); the user's
+    // other cards, logos and pictures stay.
+    intro: [card({ ...(prev.intro[0] || { bg: { type: "frame", at: segments[0].start } }), title: d.intro?.title, text: d.intro?.text }), ...prev.intro.slice(1)],
+    outro: [card({ ...(prev.outro[0] || { bg: { type: "color", color: "#111111" } }), title: d.outro?.title, text: d.outro?.text }), ...prev.outro.slice(1)],
+  };
+}
+
+// Ask the AI only for the graphics words (opener headline, dateline, event, label, ticker,
+// closer), from the start and end of the talk (where events and places get named) and the
+// clips in the Short. Quick next to a full draft.
+export async function fillGraphics(p, { engine, ollamaModel, replace = false }, update) {
+  const cues = p.srtText ? parseSrt(p.srtText) : [];
+  if (!cues.length) throw new Error("Add the transcript first (step 1).");
+  const short = tidyShort(p.short, p.duration);
+  const end = cues[cues.length - 1].end;
+  const near = (c) => c.start < 360 || c.end > end - 180 || short.segments.some((s) => c.end > s.start - 20 && c.start < s.end + 20);
+  const prompt = `You write the on-screen words for a news-style vertical Short cut from a talk.
+
+Video: ${p.title}
+Short's title: ${short.title || "(none yet)"}
+Card text already written: ${[...short.intro, ...short.outro].map((c) => [c.title, c.text].filter(Boolean).join(" / ")).filter(Boolean).join(" | ") || "(none)"}
+Speakers: ${[...new Set(short.segments.map((s) => s.speaker).filter(Boolean))].join("; ") || "(unknown)"}
+
+Rules:
+${GFX_RULES}
+
+<transcript excerpts>
+${compactSrt(cues.filter(near))}
+</transcript excerpts>
+
+Reply with ONLY one JSON object: {"openerTitle": "...", "dateline": "...", "event": "...", "label": "...", "tickerText": "...", "endText": "...", "endSub": "..."}`;
+  update({ step: "The AI is writing the graphics text…", progress: 0.2 });
+  const d = parseJson(await askAI({ engine, ollamaModel }, prompt, graphicsSchema, (m) => update({ log: m })));
+  const filled = GFX_FIELDS.filter((k) => String(d[k] || "").trim());
+  update({ log: `Filled ${filled.length} of ${GFX_FIELDS.length} fields.` });
+  return { ...short, look: withGraphics(short.look, d, replace) };
+}
+
+// ---------- the clip editor (like Edit scenes): the AI helps with the clips' text ----------
+
+const clipCues = (cues, s) => cues.filter((c) => c.end > s.start && c.start < s.end);
+const hms = (t) => secondsToTs(t);
+const SAYS = (cues, s) => clipCues(cues, s).map((c) => c.text).join(" ");
+
+// How to tell who is speaking from a transcript (it has no speaker labels).
+const SPEAKER_RULES = `- Who is speaking: work it out from the transcript (the main source) and, when there is any, the text shown on screen.
+  - A host's hand-over NAMES THE NEXT speaker when it comes before their answer ("David, let me start with you", "over to you, Priya", "Priya, what do you think?").
+  - "Thank you, X" / "Thanks, X" right after an answer CLOSES X's turn: X is the person who was speaking BEFORE it, not the next one.
+  - Self-introductions ("I'm Priya from GXS") and references to earlier answers ("building on what Shailesh said": the person saying it is NOT Shailesh) also tell you.
+  - Use the full name and role/company when the transcript or the on-screen text gives them (for example "Shailesh Baidwan, Group President, Maya Group"). Name cards on slides list a name with the role under it.
+  - Never invent a name or role. Correct obvious transcription mistakes in names using the on-screen spelling.`;
+
+// The text shown on screen (slides, name captions), read once per video and kept: it gives full
+// names and roles that talks rarely say out loud. Empty when the video shows none.
+const SCREEN_DIR = path.join(ROOT, "workspace", "screen-text");
+async function screenText(p, update = () => {}) {
+  if (!p.videoPath || !fs.existsSync(p.videoPath)) return "";
+  const st = fs.statSync(p.videoPath);
+  const key = crypto.createHash("sha1").update(`${p.videoPath}|${st.size}|${st.mtimeMs}`).digest("hex").slice(0, 16);
+  const file = path.join(SCREEN_DIR, `${key}.json`);
+  let blocks = null;
+  try {
+    blocks = JSON.parse(fs.readFileSync(file, "utf8")).blocks;
+  } catch {}
+  if (!blocks) {
+    update({ step: "Reading names and titles shown on screen… (once per video, about a minute)" });
+    blocks = await new Promise((resolve) => {
+      const pr = spawn(PY, [path.join(ROOT, "scripts", "screentext.py")], { stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      pr.stdout.on("data", (d) => (out += d));
+      pr.on("error", () => resolve(null));
+      pr.on("close", () => {
+        try {
+          resolve(JSON.parse(out).blocks || []);
+        } catch {
+          resolve(null);
+        }
+      });
+      pr.stdin.end(JSON.stringify({ video: p.videoPath, duration: p.duration || 0 }));
+    });
+    if (!blocks) return ""; // reading failed: carry on with the transcript alone
+    fs.mkdirSync(SCREEN_DIR, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ video: p.videoPath, blocks }));
+  }
+  // the pieces that look like people (a name with a role/company), the most often seen first
+  const useful = blocks
+    .filter((b) => b.text.split(",").length >= 2 || /\b(CEO|CTO|CFO|COO|founder|president|director|head|manager|officer|advisor|adviser|governor|minister|partner|chair|professor|lead|vice|senior|chief|moderator|host)\b/i.test(b.text))
+    .sort((a, b) => b.n - a.n)
+    .slice(0, 50);
+  if (!useful.length) return "";
+  const text = useful.map((b) => `[${hms(b.t)}] ${b.text}`).join("\n").slice(0, 3500);
+  update({ log: `Read ${useful.length} name/title captions on screen.` });
+  return `<on-screen text>\nRead from the video's slides and captions by OCR (expect spelling mistakes and pieces of other text mixed in; a line may belong to a slide shown for a while):\n${text}\n</on-screen text>\n`;
+}
+
+// One clip's text, rewritten: its captions (fixing what transcription misheard) or its
+// voice-over narration. Returns the proposal; the editor decides whether to use it.
+export async function rewriteClipText(p, { engine, ollamaModel, short: raw, index, kind, instruction = "" }) {
+  const cues = p.srtText ? parseSrt(p.srtText) : [];
+  const short = tidyShort(raw || p.short, p.duration);
+  const s = short.segments[index];
+  if (!s) throw new Error("That clip is gone.");
+  const lines = clipCues(cues, s).map((c) => c.text);
+  const ask = instruction.trim() ? `What the editor wants: ${instruction.trim()}\n` : "";
+  if (kind === "captions") {
+    if (!lines.length) throw new Error("This clip has no transcript lines to fix.");
+    const current = s.captionText ? s.captionText.split("\n") : lines;
+    const prompt = `You correct the captions of one clip from a talk. They came from automatic transcription, so they can have misheard words, wrong names and missing punctuation.
+
+Video: ${p.title}
+Speaker: ${s.speaker || "unknown"}
+${ask}
+Rules:
+- Fix only what was misheard or misspelled, and add punctuation and capitals. Never change the meaning, never add or drop what was said, never shorten or summarise.
+- Spell people's, company and product names correctly when the right spelling is clear from the context.
+- Keep exactly ${current.length} lines in the same order: line k of your reply replaces line k below (each is timed to the video).
+
+Lines:
+${current.map((l, k) => `${k + 1}. ${l}`).join("\n")}
+
+Context (the transcript around the clip):
+${compactSrt(cues.filter((c) => c.end > s.start - 60 && c.start < s.end + 30))}
+
+Reply with ONLY one JSON object: {"lines": ["...", "..."]}`;
+    const d = parseJson(await askAI({ engine, ollamaModel }, prompt, { type: "object", additionalProperties: false, required: ["lines"], properties: { lines: { type: "array", items: { type: "string" } } } }));
+    const out = (d.lines || []).map((l) => String(l).replace(/^\s*\d+[.)]\s*/, "").trim());
+    if (!out.length) throw new Error("The AI sent back no captions. Try again.");
+    return { text: (out.length === current.length ? out : [out.join(" ")]).join("\n") };
+  }
+  const secs = s.end - s.start;
+  const prev = short.segments[index - 1];
+  const next = short.segments[index + 1];
+  const nearText = (x) => (!x ? "(none: this is the " + (x === prev ? "first" : "last") + " clip)" : x.audio === "voice" && x.voiceText ? `narration: ${x.voiceText}` : `the speaker says: ${SAYS(cues, x).slice(0, 400)}`);
+  const prompt = `You write the voice-over narration for one clip of a vertical Short cut from a talk. The narrator speaks over the clip while the speaker's own sound goes quiet underneath.
+
+Video: ${p.title}
+Short's title: ${short.title || "(none yet)"}
+This clip: ${hms(s.start)}-${hms(s.end)}, ${Math.round(secs)} seconds, speaker: ${s.speaker || "unknown"}
+The clip before: ${prev ? nearText(prev) : "(none: this is the first clip)"}
+The clip after: ${next ? nearText(next) : "(none: this is the last clip)"}
+Current narration: ${s.voiceText || "(empty: write it)"}
+${ask}
+Rules:
+- About ${Math.max(6, Math.round(secs * 2.4))} words, so it fits the clip.
+- Tell what this moment is about in third person: clear, warm and conversational, easy for a text-to-speech voice to read. Link naturally from the clip before.
+- Never copy the speaker's lines word for word, no quotation marks, no emojis, no stage directions.
+- Do not invent facts, names or numbers. Write in the video's language.
+
+What is said in the clip:
+${SAYS(cues, s) || "(no transcript here)"}
+
+Reply with ONLY one JSON object: {"text": "..."}`;
+  const d = parseJson(await askAI({ engine, ollamaModel }, prompt, { type: "object", additionalProperties: false, required: ["text"], properties: { text: { type: "string" } } }));
+  const text = String(d.text || "").trim();
+  if (!text) throw new Error("The AI sent back no narration. Try again.");
+  return { text };
+}
+
+// Name who is talking in every clip, from introductions in the transcript.
+export async function findClipSpeakers(p, { engine, ollamaModel }, update) {
+  const cues = p.srtText ? parseSrt(p.srtText) : [];
+  if (!cues.length) throw new Error("Add the transcript first (step 1).");
+  const short = tidyShort(p.short, p.duration);
+  if (!short.segments.length) throw new Error("Add some clips first.");
+  const onScreen = await screenText(p, update);
+  const prompt = `Name who is talking in each clip of this talk, panel or interview.
+
+Video: ${p.title}
+
+Clips:
+${short.segments.map((s, k) => `Clip ${k + 1} (${hms(s.start)}-${hms(s.end)}): ${SAYS(cues, s).slice(0, 500)}`).join("\n")}
+
+Rules:
+- One entry per clip, in order (${short.segments.length} in all): "Full name, role, company" (for example "Priya Raman, Head of Risk, GXS Bank"), as much of it as is known.
+- Look at what is said just BEFORE and just AFTER each clip in the full transcript: the hand-over before it and the "thank you" after it.
+${SPEAKER_RULES}
+- "" when it is not clear.
+
+${onScreen}<transcript>
+${compactSrt(cues)}
+</transcript>
+
+Reply with ONLY one JSON object: {"speakers": ["...", "..."]}`;
+  update({ step: "The AI is finding who speaks in each clip…", progress: 0.2 });
+  const d = parseJson(await askAI({ engine, ollamaModel }, prompt, { type: "object", additionalProperties: false, required: ["speakers"], properties: { speakers: { type: "array", items: { type: "string" } } } }, (m) => update({ log: m })));
+  let n = 0;
+  const segments = short.segments.map((s, k) => {
+    const name = String(d.speakers?.[k] || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    if (!name || name === s.speaker) return s;
+    n += 1;
+    return { ...s, speaker: name };
+  });
+  update({ log: `Named the speaker in ${n} clip${n === 1 ? "" : "s"}.` });
+  return { ...short, segments };
+}
+
+// v3: before rendering, who speaks in each line and scene and where they sit, so the screen can
+// show the name and a preview of the framing. Names: kept when set; else the same voice as a
+// named line or scene; else the AI from the transcript and on-screen text (then by voice again).
+export async function checkSpeakers(p, { engine, ollamaModel }, update) {
+  const cues = p.srtText ? parseSrt(p.srtText) : [];
+  const short = tidyShort(p.short, p.duration);
+  const placed = placeQuotes(short.quotes, cues, short.look.quoteMax);
+  const items = [
+    ...placed.quotes.filter((q) => q.start !== null && q.text).map((q) => ({ id: q.id, kind: "line", start: q.start, end: q.end, speaker: q.speaker })),
+    ...short.segments.map((s) => ({ id: s.id, kind: "scene", start: s.start, end: s.end, speaker: s.speaker })),
+  ];
+  if (!items.length) throw new Error("Add some lines or scenes first.");
+  const spans = items.map((it) => ({ start: it.start, len: Math.max(0.5, it.end - it.start), speaker: it.speaker || "" }));
+  update({ step: `Listening for who speaks in ${items.length} lines and scenes`, progress: 0.1 });
+  const voices = await findVoices(p.videoPath, spans);
+  const main = spans.map((s, k) => {
+    s.turns = voices?.clips?.[k] || [];
+    const tot = {};
+    for (const [a, b, v] of s.turns) tot[v] = (tot[v] || 0) + (b - a);
+    const [v, d] = Object.entries(tot).sort((x, y) => y[1] - x[1])[0] || [];
+    return v !== undefined && d >= s.len * 0.5 ? String(v) : null;
+  });
+  if (voices) update({ log: `Heard ${voices.voices} voice${voices.voices === 1 ? "" : "s"}.` });
+  else update({ log: "Voice models not installed (Models page): names come from the AI only." });
+  const byVoice = () => {
+    const nameOf = {};
+    main.forEach((v, k) => v !== null && items[k].speaker && (nameOf[v] ||= items[k].speaker));
+    let n = 0;
+    main.forEach((v, k) => {
+      if (v !== null && !items[k].speaker && nameOf[v]) (items[k].speaker = nameOf[v]), (n += 1);
+    });
+    return n;
+  };
+  let n = byVoice();
+  if (n) update({ log: `Named ${n} by voice.` });
+  const left = items.filter((it) => !it.speaker);
+  for (let k = 0; k < left.length; k += MAX_SCENES) {
+    const part = left.slice(k, k + MAX_SCENES);
+    update({ step: "The AI is naming who speaks…", progress: 0.35 });
+    try {
+      const named = await findClipSpeakers({ ...p, short: { ...short, segments: part.map((it) => ({ start: it.start, end: it.end })) } }, { engine, ollamaModel }, update);
+      named.segments.forEach((x, j) => x.speaker && (part[j].speaker = x.speaker));
+    } catch (e) {
+      update({ log: `The AI couldn't name them (${e.message}).` });
+    }
+  }
+  n = byVoice();
+  if (n) update({ log: `Named ${n} more by voice.` });
+  update({ step: "Finding where each speaker sits", progress: 0.6 });
+  let tracks = [];
+  try {
+    tracks = await findFaces(p.videoPath, spans);
+  } catch (e) {
+    update({ log: `Couldn't find faces (${e.message}).` });
+  }
+  const check = { at: new Date().toISOString(), items: {} };
+  items.forEach((it, k) => {
+    const tr = tracks[k] || { t: [0], x: [0.5], wide: true };
+    const mid = Math.max(0, (it.end - it.start) / 2);
+    let j = 0;
+    while (j + 1 < tr.t.length && tr.t[j + 1] <= mid) j += 1;
+    check.items[it.id] = { t: it.start + mid, x: tr.x[j] ?? 0.5, y: Number.isFinite(tr.y) ? tr.y : 0.4, fw: Number.isFinite(tr.fw) ? tr.fw : 0.06, wide: !!tr.wide, voice: main[k], start: it.start, end: it.end };
+  });
+  const nameOf = Object.fromEntries(items.map((it) => [it.id, it.speaker || ""]));
+  const followed = items.filter((it, k) => !tracks[k]?.wide).length;
+  update({ log: `Named ${items.filter((it) => it.speaker).length} of ${items.length}; the camera follows the speaker in ${followed}.` });
+  return {
+    ...short,
+    quotes: short.quotes.map((q) => (!q.speaker && nameOf[q.id] ? { ...q, speaker: nameOf[q.id] } : q)),
+    segments: short.segments.map((s) => (!s.speaker && nameOf[s.id] ? { ...s, speaker: nameOf[s.id] } : s)),
+    speakerCheck: check,
+  };
+}
+
+// Rewrite every voice-over narration so the Short flows as one story.
+export async function polishClips(p, { engine, ollamaModel }, update) {
+  const cues = p.srtText ? parseSrt(p.srtText) : [];
+  const short = tidyShort(p.short, p.duration);
+  const voiced = short.segments.map((s, k) => [s, k]).filter(([s]) => s.audio === "voice");
+  if (!voiced.length) throw new Error("No clip uses a voice-over yet: switch a clip to Voice-over to narrate it.");
+  const prompt = `You polish the voice-over narration of a vertical Short cut from a talk, so it flows as one story.
+
+Video: ${p.title}
+Short's title: ${short.title || "(none yet)"}
+
+The clips in order:
+${short.segments.map((s, k) => `Clip ${k + 1} (${Math.round(s.end - s.start)} s, ${s.audio === "voice" ? `VOICE-OVER, about ${Math.max(6, Math.round((s.end - s.start) * 2.4))} words: ${s.voiceText || "(empty: write it)"}` : `the speaker is heard: ${SAYS(cues, s).slice(0, 400)}`})`).join("\n")}
+
+Rules:
+- Rewrite only the VOICE-OVER clips (${voiced.length} in all), in order. Smooth links from clip to clip, no repeats, the same facts, each about the length shown.
+- Third person, clear and conversational, easy for a text-to-speech voice to read. No quotation marks, emojis or stage directions. Do not invent facts, names or numbers. Write in the video's language.
+
+Reply with ONLY one JSON object: {"narrations": ["...", "..."]}`;
+  update({ step: "The AI is polishing the narration…", progress: 0.2 });
+  const d = parseJson(await askAI({ engine, ollamaModel }, prompt, { type: "object", additionalProperties: false, required: ["narrations"], properties: { narrations: { type: "array", items: { type: "string" } } } }, (m) => update({ log: m })));
+  const out = (d.narrations || []).map((x) => String(x || "").trim());
+  const segments = [...short.segments];
+  voiced.forEach(([s, k], j) => {
+    if (out[j]) segments[k] = { ...s, voiceText: out[j].slice(0, 2000) };
+  });
+  update({ log: `Polished ${Math.min(out.length, voiced.length)} narration${voiced.length === 1 ? "" : "s"}.` });
+  return { ...short, segments };
+}
+
+// Find one moment in the talk that matches a description and add it as a clip at index.
+export async function findMoment(p, { engine, ollamaModel, what = "", index = 0 }, update) {
+  const cues = p.srtText ? parseSrt(p.srtText) : [];
+  if (!cues.length) throw new Error("Add the transcript first (step 1).");
+  if (!String(what).trim()) throw new Error("Say what the clip should be about.");
+  const short = tidyShort(p.short, p.duration);
+  const onScreen = await screenText(p, update);
+  const prompt = `From the timed transcript of this video, find the ONE moment that best matches: "${String(what).trim()}".
+
+Video: ${p.title}
+Already in the Short (pick something else): ${short.segments.map((s) => `${hms(s.start)}-${hms(s.end)}`).join(", ") || "(nothing yet)"}
+
+Rules:
+- 4 to 40 seconds, starting and ending on full sentences. Use the transcript times (HH:MM:SS).
+- "speaker": who is talking, as "Full name, role, company", or "" if unknown.
+${SPEAKER_RULES}
+- "why": one short line on what the moment says.
+
+${onScreen}<transcript>
+${compactSrt(cues)}
+</transcript>
+
+Reply with ONLY one JSON object: {"start": "HH:MM:SS", "end": "HH:MM:SS", "speaker": "...", "why": "..."}`;
+  update({ step: "The AI is looking for that moment… (it reads the whole talk: often 1–5 min)", progress: 0.15 });
+  const d = parseJson(await askAI({ engine, ollamaModel }, prompt, { type: "object", additionalProperties: false, required: ["start", "end", "speaker", "why"], properties: { start: { type: "string" }, end: { type: "string" }, speaker: { type: "string" }, why: { type: "string" } } }, (m) => update({ log: m })));
+  let a = tsToSeconds(d.start);
+  let b = tsToSeconds(d.end);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) throw new Error("The AI didn't find a usable moment. Try describing it differently.");
+  const inside = cues.filter((c) => c.end > a + 0.2 && c.start < b - 0.2);
+  if (inside.length) [a, b] = [inside[0].start, inside[inside.length - 1].end + 0.15];
+  const seg = segment({ start: a, end: b, speaker: d.speaker, note: d.why }, p.duration);
+  const segments = [...short.segments];
+  segments.splice(Math.max(0, Math.min(segments.length, Number(index) || 0)), 0, seg);
+  update({ log: `Added ${hms(seg.start)}-${hms(seg.end)}: ${seg.note}` });
+  return { ...short, segments };
+}
+
+// ---------- captions and name straps (one .ass subtitle file over the whole Short) ----------
+
+function srtFile(list) {
+  list = [...list].sort((a, b) => a.start - b.start);
+  for (let k = 0; k + 1 < list.length; k++) list[k] = { ...list[k], end: Math.min(list[k].end, list[k + 1].start) };
+  return list
+    .map((c, k) => `${k + 1}\n${secondsToTs(c.start, true).replace(".", ",")} --> ${secondsToTs(c.end, true).replace(".", ",")}\n${c.text}\n`)
+    .join("\n");
+}
+
+// ---------- render ----------
+
+// Video filter for a clip: follow the speaker, whole frame with blurred edges, or centre crop.
+// How much to zoom in when following a speaker. "auto" makes the face about a sixth of the
+// frame's width (a medium shot), capped at 2x so a small 1080p face doesn't get too soft.
+export function speakerZoom(zoom, track, info, W, H) {
+  if (zoom !== "auto") return Number(zoom) || 1;
+  if (!track?.fw || !info?.width || !info?.height) return 1.4;
+  const facePx = track.fw * info.width * (H / info.height); // face width with no zoom
+  return Math.max(1, Math.min(2, (Math.min(W, H) / 6) / facePx));
+}
+
+function clipVideo(inLabel, outLabel, framing, W, H, track, z = 1) {
+  const tail = `fps=30,setsar=1,format=yuv420p[${outLabel}]`;
+  if (framing === "split" && W > H) {
+    // landscape: the whole stage (or the slides) on the left, the speaker on the right
+    const LW = even(W * 0.6);
+    const RW = W - LW;
+    const right =
+      track && !track.wide
+        ? clipVideo(`b_${outLabel}`, `r_${outLabel}`, "speaker", RW, H, track, z).replace(/,fps=30,setsar=1,format=yuv420p\[/, "[").replace(`[r_${outLabel}]`, `,setsar=1[r_${outLabel}]`)
+        : `[b_${outLabel}]scale=${RW}:${H}:force_original_aspect_ratio=increase,crop=${RW}:${H},setsar=1[r_${outLabel}]`;
+    return (
+      `[${inLabel}]split[a_${outLabel}][b_${outLabel}];` +
+      `[a_${outLabel}]scale=${LW}:${H}:force_original_aspect_ratio=increase,crop=${LW}:${H},setsar=1[l_${outLabel}];` +
+      `${right};` +
+      `[l_${outLabel}][r_${outLabel}]hstack,${tail}`
+    );
+  }
+  if (framing === "split") {
+    // the whole stage (or the slides) on top, the speaker below
+    const TH = Math.round((H * 0.42) / 2) * 2;
+    const BH = H - TH;
+    const bottom =
+      track && !track.wide
+        ? clipVideo(`b_${outLabel}`, `bot_${outLabel}`, "speaker", W, BH, track, z).replace(/,fps=30,setsar=1,format=yuv420p\[/, "[").replace(`[bot_${outLabel}]`, `,setsar=1[bot_${outLabel}]`)
+        : Number.isFinite(track?.y)
+          ? // nobody to follow: the row of people (not the slides above them), over a blurred copy
+            `[b_${outLabel}]split[bb_${outLabel}][bf_${outLabel}];` +
+            `[bb_${outLabel}]scale=${W}:${BH}:force_original_aspect_ratio=increase,crop=${W}:${BH},boxblur=20:2[bg_${outLabel}];` +
+            `[bf_${outLabel}]crop=iw:ih*0.42:0:ih*${Math.max(0, Math.min(0.58, (track?.y ?? 0.7) - 0.2)).toFixed(3)},scale=${even(W * 1.25)}:-2,crop=${W}:ih[fg_${outLabel}];` +
+            `[bg_${outLabel}][fg_${outLabel}]overlay=0:(H-h)/2,setsar=1[bot_${outLabel}]`
+          : `[b_${outLabel}]scale=${W}:${BH}:force_original_aspect_ratio=increase,crop=${W}:${BH},setsar=1[bot_${outLabel}]`;
+    return (
+      `[${inLabel}]split[a_${outLabel}][b_${outLabel}];` +
+      `[a_${outLabel}]scale=${W}:${TH}:force_original_aspect_ratio=increase,crop=${W}:${TH},setsar=1[top_${outLabel}];` +
+      `${bottom};` +
+      `[top_${outLabel}][bot_${outLabel}]vstack,${tail}`
+    );
+  }
+  if (framing === "speaker" && track && !track.wide) {
+    const SH = Math.round((H * z) / 2) * 2; // zoomed height
+    // keep the face about a third of the way down, clear of the captions lower down
+    const cy = Number.isFinite(track.y) ? track.y : 0.4;
+    const y = Math.round(Math.max(0, Math.min(SH - H, cy * SH - H * 0.3)));
+    const pts = [];
+    track.t.forEach((t, k) => {
+      const x = track.x[k];
+      if (k === 0 || k === track.t.length - 1 || x !== track.x[k - 1] || x !== track.x[k + 1]) pts.push([t, x]);
+    });
+    const at = (k) => `(${pts[k][1]}*iw-${W / 2})`;
+    let e = at(pts.length - 1);
+    for (let k = pts.length - 2; k >= 0; k--) {
+      const [t0, x0] = pts[k];
+      const [t1, x1] = pts[k + 1];
+      const seg = x0 === x1 ? at(k) : `(${x0}+(${x1 - x0})*(t-${t0})/${Math.max(0.01, t1 - t0)})*iw-${W / 2}`;
+      e = `if(lt(t,${t1}),${seg},${e})`;
+    }
+    return `[${inLabel}]scale=-2:${SH},crop=${W}:${H}:x='max(0,min(iw-${W},${e}))':y=${y},${tail}`;
+  }
+  if (framing === "crop") return `[${inLabel}]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},${tail}`;
+  // whole frame: sharp video in the middle, a blurred, darker copy filling the rest
+  const w4 = Math.round(W / 4 / 2) * 2;
+  const h4 = Math.round(H / 4 / 2) * 2;
+  return (
+    `[${inLabel}]split[b_${outLabel}][f_${outLabel}];` +
+    `[b_${outLabel}]scale=${w4}:${h4}:force_original_aspect_ratio=increase,crop=${w4}:${h4},boxblur=10:2,eq=brightness=-0.08,scale=${W}:${H}[bb_${outLabel}];` +
+    `[f_${outLabel}]scale=${W}:-2[ff_${outLabel}];` +
+    `[bb_${outLabel}][ff_${outLabel}]overlay=(W-w)/2:(H-h)/2,${tail}`
+  );
+}
+
+async function renderClipPiece({ video, info, it, W, H, look, track, out, framing, grade = "" }) {
+  const s = it.seg;
+  const dur = it.t1 - it.t0;
+  const args = ["-y", "-v", "error", "-ss", s.start.toFixed(3), "-t", dur.toFixed(3), "-i", video];
+  if (it.voiceWav) args.push("-i", it.voiceWav);
+  const f = [clipVideo("0:v", "v", framing || look.framing, W, H, track, speakerZoom(look.zoom, track, info, framing === "split" && W > H ? W - even(W * 0.6) : W, framing === "split" && W <= H ? H - Math.round((H * 0.42) / 2) * 2 : H))];
+  const fadeV = `[v]${grade ? `${grade},` : ""}fade=t=in:st=0:d=0.12,fade=t=out:st=${Math.max(0, dur - 0.12).toFixed(3)}:d=0.12[vo]`;
+  f.push(fadeV);
+  const clipA = info.hasAudio ? `[0:a]aresample=48000,aformat=channel_layouts=stereo` : `anullsrc=r=48000:cl=stereo`;
+  if (it.voiceWav) {
+    // Duck the clip sound under the voice-over, then let it come back up when the voice ends.
+    const v = it.voiceDur + 0.1;
+    const lo = look.underVoice;
+    f.push(`${clipA},volume='if(lt(t,${v.toFixed(3)}),${lo},min(1,${lo}+(1-${lo})*(t-${v.toFixed(3)})/0.6))':eval=frame,apad[ca]`);
+    f.push(`[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.5,adelay=100|100,apad[va]`);
+    f.push(`[ca][va]amix=inputs=2:duration=longest:normalize=0,afade=t=in:st=0:d=0.08,afade=t=out:st=${Math.max(0, dur - 0.15).toFixed(3)}:d=0.15[ao]`);
+  } else {
+    f.push(`${clipA},apad,afade=t=in:st=0:d=0.08,afade=t=out:st=${Math.max(0, dur - 0.15).toFixed(3)}:d=0.15[ao]`);
+  }
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
+  await run("ffmpeg", args);
+}
+
+// Draw a card's layers into a transparent PNG (scripts/layers.py).
+function drawLayers(input) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(PY, [path.join(ROOT, "scripts", "layers.py")], { stdio: ["pipe", "pipe", "pipe"] });
+    let err = "";
+    p.stderr.on("data", (d) => (err += d));
+    p.on("error", reject);
+    p.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`Drawing the card failed: ${err.trim().split("\n").pop()}`))));
+    p.stdin.end(JSON.stringify(input));
+  });
+}
+
+// A canvas card: background by ffmpeg (moving blurred video, colour or picture with a slow
+// push-in), the layers on top as one still, a fade in and out, and the voice-over if any.
+async function renderLayeredCard({ video, dir, it, W, H, out }) {
+  const c = it.card;
+  const dur = it.t1 - it.t0;
+  const png = out.replace(/\.mp4$/, "-layers.png");
+  await drawLayers({ W, H, out: png, dir, layers: c.layers });
+  const args = ["-y", "-v", "error"];
+  const f = [];
+  const dim = c.bg.dim ?? 0.22;
+  if (c.bg.type === "image" && c.bg.image && fs.existsSync(path.join(dir, c.bg.image))) {
+    args.push(...(await imageInput(path.join(dir, c.bg.image), dur)));
+    f.push(`[0:v]scale=${W * 2}:${H * 2}:force_original_aspect_ratio=increase,crop=${W * 2}:${H * 2},zoompan=z='min(1+on/900,1.08)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${W}x${H}:fps=30,eq=brightness=${(-dim).toFixed(2)},setsar=1[bg]`);
+  } else if (c.bg.type === "color") {
+    args.push("-f", "lavfi", "-t", dur.toFixed(3), "-i", `color=c=${c.bg.color}:s=${W}x${H}:r=30`);
+    f.push(`[0:v]setsar=1[bg]`);
+  } else {
+    args.push("-ss", (c.bg.at || 0).toFixed(3), "-t", dur.toFixed(3), "-i", video);
+    const blur = c.bg.blur ? `,boxblur=${Math.max(4, Math.round((18 * W) / 1080))}:3` : "";
+    f.push(`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}${blur},eq=brightness=${(-dim).toFixed(2)},fps=30,setsar=1[bg]`);
+  }
+  args.push("-loop", "1", "-t", dur.toFixed(3), "-i", png);
+  f.push(`[bg][1:v]overlay=0:0:format=auto,format=yuv420p,fade=t=in:st=0:d=0.25,fade=t=out:st=${Math.max(0, dur - 0.25).toFixed(3)}:d=0.25[vo]`);
+  if (it.voiceWav) {
+    args.push("-i", it.voiceWav);
+    f.push(`[2:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.5,adelay=150|150,apad[ao]`);
+  } else f.push(`anullsrc=r=48000:cl=stereo[ao]`);
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
+  await run("ffmpeg", args);
+}
+
+// One frame of the video, for the canvas editor's background (cached per time).
+export async function frameAt(p, dir, t) {
+  const at = Math.max(0, Math.min(p.duration - 0.1, Number(t) || 0));
+  const name = `previews/frame-${at.toFixed(1)}.jpg`;
+  const file = path.join(dir, name);
+  if (!fs.existsSync(file)) {
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    await run("ffmpeg", ["-y", "-v", "error", "-ss", at.toFixed(2), "-i", p.videoPath, "-frames:v", "1", "-vf", "scale=-2:960", "-q:v", "3", file]);
+  }
+  return file;
+}
+
+// v3: ffmpeg input arguments for a user's picture: a still repeats; an animated GIF or animated
+// PNG (APNG, often named .png) plays on a loop. "-loop" only works on stills, so check first.
+async function imageInput(file, dur) {
+  let fmt = "";
+  try {
+    fmt = String(await run("ffprobe", ["-v", "error", "-show_entries", "format=format_name", "-of", "csv=p=0", file])).trim();
+  } catch {}
+  const t = dur ? ["-t", Number(dur).toFixed(3)] : [];
+  if (/\b(gif|apng)\b/.test(fmt)) return ["-ignore_loop", "0", ...t, "-i", file];
+  return ["-loop", "1", ...t, "-i", file];
+}
+
+// v3: who goes in the montage: the Speakers card's included people, else everyone Check
+// speakers named (one each, preferring a shot where the face was found)
+function montagePeople(short) {
+  const card = (short.speakersCard?.people || []).filter((x) => x.include && x.speaker);
+  if (card.length) return card.slice(0, 6);
+  const items = short.speakerCheck?.items || {};
+  const seen = new Map();
+  for (const x of [...(short.quotes || []), ...short.segments]) {
+    const it = items[x.id];
+    if (!x.speaker || !it) continue;
+    const prev = seen.get(x.speaker);
+    if (!prev || (prev.wide && !it.wide)) seen.set(x.speaker, { ...it, speaker: x.speaker, photo: "" });
+  }
+  return [...seen.values()].slice(0, 6);
+}
+
+// a square photo of one person: their own picture, or the face cut from the video
+async function facePhoto(p, dir, x, S, vw, vh, f) {
+  const own = x.photo && fs.existsSync(path.join(dir, x.photo)) ? path.join(dir, x.photo) : "";
+  if (own) return run("ffmpeg", ["-y", "-v", "error", "-i", own, "-vf", `scale=${S}:${S}:force_original_aspect_ratio=increase,crop=${S}:${S}`, "-frames:v", "1", f]);
+  const side = Math.round(Math.min(vh, Math.max(0.05, x.fw * 2.6) * vw) / 2) * 2;
+  const cx = Math.round(Math.max(0, Math.min(vw - side, x.x * vw - side / 2)));
+  const cy = Math.round(Math.max(0, Math.min(vh - side, x.y * vh - side / 2)));
+  return run("ffmpeg", ["-y", "-v", "error", "-ss", x.t.toFixed(2), "-i", p.videoPath, "-frames:v", "1", "-vf", `crop=${side}:${side}:${cx}:${cy},scale=${S}:${S}`, f]);
+}
+
+// v3: the speaker montage: one person after another, their round photo swinging in from the
+// side with an accent ring, the name rising beneath it and the role after, then out the other
+// way; a blurred frame of the talk behind.
+async function renderMontagePiece({ p, dir, W, H, info, look, people, bgAt, len, work, out, tag }) {
+  const vw = info.width || 1920;
+  const vh = info.height || 1080;
+  const sd = path.join(work, `montage-${tag}`);
+  await fsp.mkdir(sd, { recursive: true });
+  const u = Math.min(W, H) / 1080;
+  const S = Math.round(Math.min(W * 0.62, H * 0.42) / 2) * 2;
+  const ring = Math.max(4, Math.round(10 * u));
+  const per = 1.1;
+  const t0 = 0.25;
+  const faces = [];
+  for (let k = 0; k < people.length; k++) {
+    const f = path.join(sd, `face_${k}.png`);
+    await facePhoto(p, dir, people[k], S, vw, vh, f);
+    faces.push(f);
+  }
+  const font = look.font && look.font !== "auto" ? look.font : "Helvetica Neue";
+  const accentHex = look.accent || "#FFD400";
+  const cxp = Math.round((W - S) / 2);
+  const cyp = Math.round(H * (W > H ? 0.12 : 0.24));
+  const ty = cyp + S + Math.round(60 * u);
+  const ass = [
+    "[Script Info]", "ScriptType: v4.00+", `PlayResX: ${W}`, `PlayResY: ${H}`, "WrapStyle: 0", "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    `Style: N,${font},${Math.round(76 * u)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,0,${Math.max(1, Math.round(3 * u))},8,0,0,0,1`,
+    `Style: R,${font},${Math.round(40 * u)},&H00DDDDDD,&H00DDDDDD,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,0,${Math.max(1, Math.round(2 * u))},8,0,0,0,1`,
+    "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+  ];
+  const fit = (txt, size) => Math.max(Math.round(size * 0.55), Math.min(size, Math.floor((W - 100 * u) / Math.max(1, txt.length * 0.55))));
+  people.forEach((x, k) => {
+    const [name, ...rest] = x.speaker.split(",").map((v) => v.trim());
+    const role = rest.join(", ");
+    const a = t0 + k * per;
+    const b = a + per;
+    const ns = fit(name, Math.round(76 * u));
+    ass.push(`Dialogue: 2,${assTime(a + 0.15)},${assTime(b - 0.05)},N,,0,0,0,,{\\an8\\fs${ns}\\clip(0,${ty},${W},${ty + Math.round(ns * 1.3)})\\move(${W / 2},${ty + ns},${W / 2},${ty},0,260)\\fad(0,120)}${assText(name.toUpperCase())}`);
+    if (role) {
+      const rs = fit(role, Math.round(40 * u));
+      ass.push(`Dialogue: 2,${assTime(a + 0.3)},${assTime(b - 0.05)},R,,0,0,0,,{\\an8\\pos(${W / 2},${ty + Math.round(ns * 1.3)})\\fs${rs}\\fad(180,120)}${assText(role)}`);
+    }
+  });
+  const assFile = path.join(sd, "montage.ass");
+  await fsp.writeFile(assFile, ass.join("\n") + "\n");
+  const esc = (f) => f.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
+  const args = ["-y", "-v", "error", "-ss", Math.max(0, bgAt).toFixed(2), "-t", len.toFixed(3), "-i", p.videoPath];
+  for (const f of faces) args.push("-loop", "1", "-t", len.toFixed(3), "-i", f);
+  const f = [`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=28:2,eq=brightness=-0.32:saturation=0.6,setsar=1,fps=30[bg]`];
+  const r = S / 2;
+  const R = r + ring;
+  f.push(`color=c=${accentHex.replace("#", "0x")}:s=${R * 2}x${R * 2}:d=${len.toFixed(3)},format=yuva444p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='if(lte(hypot(X-${R},Y-${R}),${R - 1}),255,0)',split=${faces.length}${faces.map((_, k) => `[ring${k}]`).join("")}`);
+  let last = "bg";
+  faces.forEach((_, k) => {
+    const a = t0 + k * per;
+    const b = a + per;
+    // in from the right (eased) over 0.28 s, hold, out to the left over 0.22 s
+    const xin = `if(lt(t,${(a + 0.28).toFixed(3)}),${cxp}+${W}*pow(1-(t-${a.toFixed(3)})/0.28,3),if(gt(t,${(b - 0.22).toFixed(3)}),${cxp}-${W}*pow((t-${(b - 0.22).toFixed(3)})/0.22,2),${cxp}))`;
+    f.push(`[${k + 1}:v]format=yuva444p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='if(lte(hypot(X-${r},Y-${r}),${r - 1}),255,0)'[f${k}]`);
+    f.push(`[${last}][ring${k}]overlay=x='${xin}-${ring}':y=${cyp - ring}:enable='between(t,${a.toFixed(3)},${b.toFixed(3)})'[o${k}a]`);
+    f.push(`[o${k}a][f${k}]overlay=x='${xin}':y=${cyp}:enable='between(t,${a.toFixed(3)},${b.toFixed(3)})'[o${k}]`);
+    last = `o${k}`;
+  });
+  f.push(`[${last}]ass='${esc(assFile)}':fontsdir='${esc(FONTS_DIR)}',format=yuv420p,fade=t=in:st=0:d=0.2,fade=t=out:st=${Math.max(0, len - 0.25).toFixed(3)}:d=0.25[vo]`);
+  f.push("anullsrc=r=48000:cl=stereo[ao]");
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", len.toFixed(3), ...ENCODE, out);
+  await run("ffmpeg", args);
+}
+
+// v3: the speakers card: a blurred frame of the talk behind round photos (cut from the video
+// where Check speakers found each face, or the user's own), each with the name and role.
+async function renderSpeakersPiece({ p, dir, W, H, info, look, sc, bgAt, len, work, out }) {
+  const people = sc.people.filter((x) => x.include && x.speaker).slice(0, 6);
+  const vw = info.width || 1920;
+  const vh = info.height || 1080;
+  const sd = path.join(work, "speakers");
+  await fsp.mkdir(sd, { recursive: true });
+  const land = W > H;
+  const n = people.length;
+  const cols = land ? n : n <= 3 ? 1 : 2;
+  const rows = Math.ceil(n / cols);
+  const u = Math.min(W, H) / 1080;
+  const S = Math.round((land ? Math.min(H * 0.34, (W * 0.8) / n) : cols === 1 ? W * 0.26 : W * 0.3) / 2) * 2;
+  // the photos: square, then round
+  const faces = [];
+  for (let k = 0; k < n; k++) {
+    const x = people[k];
+    const f = path.join(sd, `face_${k}.png`);
+    await facePhoto(p, dir, x, S, vw, vh, f);
+    faces.push(f);
+  }
+  // where each person goes
+  const titleH = Math.round(H * (land ? 0.2 : 0.16));
+  const cellW = W / cols;
+  const textH = Math.round(150 * u);
+  const blockH = cols === 1 && !land ? S : S + textH;
+  const gap = Math.round((land ? 0 : 60) * u);
+  const gridH = rows * blockH + (rows - 1) * gap;
+  const top0 = Math.round(titleH + Math.max(0, (H - titleH - gridH) / 2 - 40 * u));
+  const spots = people.map((_, k) => {
+    const r = Math.floor(k / cols);
+    const c = k % cols;
+    const left = cols === 1 && !land ? Math.round(W * 0.1) : Math.round(c * cellW + (cellW - S) / 2);
+    return { x: left, y: Math.round(top0 + r * (blockH + gap)) };
+  });
+  // the words, as subtitles over the picture
+  const font = look.font && look.font !== "auto" ? look.font : "Helvetica Neue";
+  const fs1 = Math.round(52 * u);
+  const fs2 = Math.round(34 * u);
+  const ass = [
+    "[Script Info]", "ScriptType: v4.00+", `PlayResX: ${W}`, `PlayResY: ${H}`, "WrapStyle: 0", "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    `Style: T,${font},${Math.round(70 * u)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,2,0,1,0,${Math.max(1, Math.round(3 * u))},8,0,0,0,1`,
+    `Style: N,${font},${fs1},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,0,${Math.max(1, Math.round(2 * u))},7,0,0,0,1`,
+    `Style: R,${font},${fs2},&H00DDDDDD,&H00DDDDDD,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,0,${Math.max(1, Math.round(2 * u))},7,0,0,0,1`,
+    "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+  ];
+  const end = assTime(len);
+  const accent = assColor(look.accent || "#FFD400");
+  if (sc.title) ass.push(`Dialogue: 1,${assTime(0.1)},${end},T,,0,0,0,,{\\an8\\pos(${W / 2},${Math.round(titleH * 0.42)})\\fad(300,200)}${assText(sc.title.toUpperCase())}`);
+  if (sc.title) ass.push(`Dialogue: 1,${assTime(0.3)},${end},T,,0,0,0,,{\\an8\\p1\\pos(${W / 2 - Math.round(60 * u)},${Math.round(titleH * 0.42 + 95 * u)})\\1c${accent}\\bord0\\shad0\\fad(300,200)}m 0 0 l ${Math.round(120 * u)} 0 l ${Math.round(120 * u)} ${Math.round(6 * u)} l 0 ${Math.round(6 * u)}{\\p0}`);
+  const wrapTo = (str, size, maxw) => {
+    const words = String(str).split(/\s+/);
+    const lines = [];
+    let cur = "";
+    for (const w of words) {
+      const t = cur ? `${cur} ${w}` : w;
+      if (cur && t.length * size * 0.52 > maxw) (lines.push(cur), (cur = w));
+      else cur = t;
+    }
+    if (cur) lines.push(cur);
+    return lines.slice(0, 3).join("\\N");
+  };
+  people.forEach((x, k) => {
+    const [name, ...rest] = x.speaker.split(",").map((v) => v.trim());
+    const role = rest.join(", ");
+    const at = assTime(0.35 + k * 0.18);
+    const sp = spots[k];
+    if (cols === 1 && !land) {
+      const tx = sp.x + S + Math.round(40 * u);
+      const maxw = W - tx - Math.round(50 * u);
+      ass.push(`Dialogue: 2,${at},${end},N,,0,0,0,,{\\an4\\pos(${tx},${sp.y + S / 2 - Math.round((role ? 30 : 0) * u)})\\fad(300,200)}${assText(wrapTo(name, fs1, maxw)).replace(/\\\\N/g, "\\N")}`);
+      if (role) ass.push(`Dialogue: 2,${at},${end},R,,0,0,0,,{\\an7\\pos(${tx},${sp.y + S / 2 + Math.round(10 * u)})\\fad(300,200)}${assText(wrapTo(role, fs2, maxw)).replace(/\\\\N/g, "\\N")}`);
+    } else {
+      const cx = sp.x + S / 2;
+      const maxw = cellW - Math.round(40 * u);
+      ass.push(`Dialogue: 2,${at},${end},N,,0,0,0,,{\\an8\\pos(${Math.round(cx)},${sp.y + S + Math.round(16 * u)})\\fs${Math.round(fs1 * 0.85)}\\fad(300,200)}${assText(wrapTo(name, fs1 * 0.85, maxw)).replace(/\\\\N/g, "\\N")}`);
+      if (role) ass.push(`Dialogue: 2,${at},${end},R,,0,0,0,,{\\an8\\pos(${Math.round(cx)},${sp.y + S + Math.round(16 * u + fs1 * 0.95)})\\fs${Math.round(fs2 * 0.9)}\\fad(300,200)}${assText(wrapTo(role, fs2 * 0.9, maxw)).replace(/\\\\N/g, "\\N")}`);
+    }
+  });
+  const assFile = path.join(sd, "speakers.ass");
+  await fsp.writeFile(assFile, ass.join("\n") + "\n");
+  const esc = (f) => f.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
+  const args = ["-y", "-v", "error", "-ss", Math.max(0, bgAt).toFixed(2), "-t", len.toFixed(3), "-i", p.videoPath];
+  for (const f of faces) args.push("-loop", "1", "-t", len.toFixed(3), "-i", f);
+  const f = [`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=24:2,eq=brightness=-0.28:saturation=0.7,setsar=1,fps=30[bg]`];
+  let last = "bg";
+  faces.forEach((_, k) => {
+    const r = S / 2;
+    const ring = Math.max(3, Math.round(6 * u));
+    f.push(`[${k + 1}:v]format=yuva444p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='if(lte(hypot(X-${r},Y-${r}),${r - 1}),255,0)',fade=t=in:st=${(0.3 + k * 0.18).toFixed(2)}:d=0.35:alpha=1[f${k}]`);
+    f.push(`color=c=${(look.accent || "#FFD400").replace("#", "0x")}:s=${S + ring * 2}x${S + ring * 2}:d=${len.toFixed(3)},format=yuva444p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='if(lte(hypot(X-${r + ring},Y-${r + ring}),${r + ring - 1}),255,0)',fade=t=in:st=${(0.3 + k * 0.18).toFixed(2)}:d=0.35:alpha=1[r${k}]`);
+    f.push(`[${last}][r${k}]overlay=${spots[k].x - ring}:${spots[k].y - ring}[o${k}a]`);
+    f.push(`[o${k}a][f${k}]overlay=${spots[k].x}:${spots[k].y}[o${k}]`);
+    last = `o${k}`;
+  });
+  f.push(`[${last}]ass='${esc(assFile)}':fontsdir='${esc(FONTS_DIR)}',format=yuv420p,fade=t=in:st=0:d=0.25,fade=t=out:st=${Math.max(0, len - 0.25).toFixed(3)}:d=0.25[vo]`);
+  f.push("anullsrc=r=48000:cl=stereo[ao]");
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", len.toFixed(3), ...ENCODE, out);
+  await run("ffmpeg", args);
+}
+
+async function renderCardPiece({ video, dir, it, W, H, out, accent, hasAudio = false }) {
+  const c = it.card;
+  const dur = it.t1 - it.t0;
+  const args = ["-y", "-v", "error"];
+  const f = [];
+  if (CANVAS_CARDS && c.layers?.length) return renderLayeredCard({ video, dir, it, W, H, out });
+  if (c.style === "editorial") {
+    const png = out.replace(/\.mp4$/, ".jpg");
+    const asset = (a) => (a && fs.existsSync(path.join(dir, a)) ? path.join(dir, a) : "");
+    await drawCard({
+      W, H, out: png, kicker: c.kicker, tags: c.tags, title: c.title, text: c.text,
+      image: asset(c.photo), logo: asset(c.logo?.image), logoPos: c.logo?.pos, accent: accent || "#C8102E",
+    });
+    args.push("-loop", "1", "-t", dur.toFixed(3), "-i", png);
+    // a gentle push-in keeps a still card alive
+    f.push(`[0:v]scale=${W * 2}:${H * 2},zoompan=z='min(1+on/1400,1.05)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${W}x${H}:fps=30,setsar=1,format=yuv420p,fade=t=in:st=0:d=0.25,fade=t=out:st=${Math.max(0, dur - 0.25).toFixed(3)}:d=0.25[vo]`);
+    if (it.voiceWav) {
+      args.push("-i", it.voiceWav);
+      f.push(`[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.5,adelay=150|150,apad[ao]`);
+    } else f.push(`anullsrc=r=48000:cl=stereo[ao]`);
+    args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
+    return run("ffmpeg", args);
+  }
+  // input 0: background
+  if (c.bg.type === "image" && c.bg.image && fs.existsSync(path.join(dir, c.bg.image))) {
+    args.push(...(await imageInput(path.join(dir, c.bg.image), dur)));
+    // slow push-in so a still doesn't look frozen
+    f.push(`[0:v]scale=${W * 2}:${H * 2}:force_original_aspect_ratio=increase,crop=${W * 2}:${H * 2},zoompan=z='min(1+on/900,1.08)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${W}x${H}:fps=30,setsar=1[bg]`);
+  } else if (c.bg.type === "color") {
+    args.push("-f", "lavfi", "-t", dur.toFixed(3), "-i", `color=c=${c.bg.color}:s=${W}x${H}:r=30`);
+    f.push(`[0:v]setsar=1[bg]`);
+  } else if (c.bg.type === "video") {
+    // a part of the uploaded video plays behind the card, sharp and a little darker
+    args.push("-ss", (c.bg.at || 0).toFixed(3), "-t", dur.toFixed(3), "-i", video);
+    const dim = c.bg.dim ?? 0.22;
+    f.push(clipVideo("0:v", "bv", c.bg.fit === "whole" ? "full" : "crop", W, H, null).replace(/\[bv\]$/, `,eq=brightness=${(-dim).toFixed(2)}[bg]`));
+  } else {
+    // a blurred, darkened moment of the video itself
+    args.push("-ss", (c.bg.at || 0).toFixed(3), "-t", dur.toFixed(3), "-i", video);
+    f.push(`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=${Math.max(4, Math.round((18 * W) / 1080))}:3,eq=brightness=-0.22:saturation=0.8,fps=30,setsar=1[bg]`);
+  }
+  let last = "bg";
+  // input 1: logo (optional)
+  if (c.logo?.image && fs.existsSync(path.join(dir, c.logo.image))) {
+    args.push(...(await imageInput(path.join(dir, c.logo.image), dur)));
+    const lw = Math.round(Math.min(W, H) * c.logo.size);
+    const y = c.logo.pos === "top" ? `${Math.round(H * 0.14)}` : c.logo.pos === "bottom" ? `${Math.round(H * 0.8)}-h` : `${Math.round(H * 0.44)}-h/2`;
+    f.push(`[1:v]scale='min(${lw},iw*${Math.round(H * 0.22)}/ih)':-1,format=rgba,fade=t=in:st=0.1:d=0.35:alpha=1[lg]`);
+    f.push(`[${last}][lg]overlay=(W-w)/2:${y}[wl]`);
+    last = "wl";
+  }
+  f.push(`[${last}]format=yuv420p,fade=t=in:st=0:d=0.25,fade=t=out:st=${Math.max(0, dur - 0.25).toFixed(3)}:d=0.25[vo]`);
+  const ai = args.filter((a) => a === "-i").length;
+  // the clip's own sound, if asked for (quieter under a voice-over)
+  const clipSound = c.bg.type === "video" && c.bg.sound && hasAudio;
+  const fades = `afade=t=in:st=0:d=0.2,afade=t=out:st=${Math.max(0, dur - 0.3).toFixed(3)}:d=0.3`;
+  if (it.voiceWav) {
+    args.push("-i", it.voiceWav);
+    if (clipSound) {
+      f.push(`[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.15,apad[cs]`);
+      f.push(`[${ai}:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.5,adelay=150|150,apad[vv]`);
+      f.push(`[cs][vv]amix=inputs=2:duration=longest:normalize=0,${fades}[ao]`);
+    } else f.push(`[${ai}:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.5,adelay=150|150,apad[ao]`);
+  } else if (clipSound) {
+    f.push(`[0:a]aresample=48000,aformat=channel_layouts=stereo,apad,${fades}[ao]`);
+  } else {
+    f.push(`anullsrc=r=48000:cl=stereo[ao]`);
+  }
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
+  await run("ffmpeg", args);
+}
+
+// The music for a Short: your own file (looped), or a generated bed in the style's mood.
+export const MUSIC_LIB = path.join(ROOT, "workspace", "music-library");
+export const musicLibrary = () => (fs.existsSync(MUSIC_LIB) ? fs.readdirSync(MUSIC_LIB).filter((f) => /\.(mp3|m4a|wav|ogg)$/i.test(f)).sort() : []);
+async function musicTrack({ look, st, dir, work, seconds }) {
+  if (look.musicMood === "lib") {
+    const f = look.musicLib && path.join(MUSIC_LIB, look.musicLib);
+    return f && fs.existsSync(f) ? { file: f, loop: true } : null;
+  }
+  if (look.musicMood === "file") {
+    const f = look.musicFile && path.join(dir, look.musicFile);
+    return f && fs.existsSync(f) ? { file: f, loop: true } : null;
+  }
+  const mood = look.musicMood === "auto" ? st.music || "news" : look.musicMood;
+  const out = path.join(work, `music-${mood}.wav`);
+  await new Promise((resolve, reject) => {
+    const pr = spawn(PY, [path.join(ROOT, "scripts", "music.py")], { stdio: ["pipe", "pipe", "pipe"] });
+    let err = "";
+    pr.stderr.on("data", (d) => (err += d));
+    pr.on("error", reject);
+    pr.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`Making the music failed: ${err.trim().split("\n").pop()}`))));
+    pr.stdin.end(JSON.stringify({ mood, seconds: seconds + 0.5, out }));
+  });
+  return { file: out, loop: false };
+}
+
+// Animate a logo into PNG frames (scripts/logoanim.py); returns the frame pattern.
+function animateLogo(input) {
+  return new Promise((resolve, reject) => {
+    const pr = spawn(PY, [path.join(ROOT, "scripts", "logoanim.py")], { stdio: ["pipe", "pipe", "pipe"] });
+    let err = "";
+    pr.stderr.on("data", (d) => (err += d));
+    pr.on("error", reject);
+    pr.on("close", (code) => (code === 0 ? resolve(path.join(input.dir, "f_%03d.png")) : reject(new Error(`Animating the logo failed: ${err.trim().split("\n").pop()}`))));
+    pr.stdin.end(JSON.stringify(input));
+  });
+}
+
+// Where the logo goes in each kind of opener / closer (fractions of the frame).
+const LOGO_SPOT = {
+  wire: { cx: 0.5, cy: 0.36, maxw: 0.62, maxh: 0.12 },
+  news: { cx: 0.5, cy: 0.2, maxw: 0.6, maxh: 0.12 },
+  breaking: { cx: 0.5, cy: 0.2, maxw: 0.6, maxh: 0.12 },
+  corporate: { cx: 0.5, cy: 0.36, maxw: 0.62, maxh: 0.12 },
+  data: { cx: 0.5, cy: 0.36, maxw: 0.62, maxh: 0.12 },
+  kinetic: { cx: 0.5, cy: 0.88, maxw: 0.45, maxh: 0.07 },
+  documentary: { cx: 0.5, cy: 0.44, maxw: 0.5, maxh: 0.09 },
+  minimal: { cx: 0.5, cy: 0.45, maxw: 0.5, maxh: 0.1 },
+  // closers
+  logo: { cx: 0.5, cy: 0.44, maxw: 0.62, maxh: 0.15 },
+  lines: { cx: 0.5, cy: 0.44, maxw: 0.62, maxh: 0.15 },
+};
+
+// The opener (event logo + headline) or closer (end logo + call to action) of a style:
+// background by ffmpeg, the logo animated over it; the text comes later with the overlay.
+async function renderBrandPiece({ video, dir, it, W, H, st, look = {}, logo, work, out, at }) {
+  const dur = it.t1 - it.t0;
+  const which = it.kind;
+  const kind = which === "opener" ? st.opener : st.closer;
+  const bg = bgFor(st, which, look);
+  const hex = (c) => `0x${String(c).replace("#", "")}`;
+  const args = ["-y", "-v", "error"];
+  const f = [];
+  if (bg.type === "video") {
+    args.push("-ss", Math.max(0, at).toFixed(3), "-t", dur.toFixed(3), "-i", video);
+    f.push(`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=${Math.max(4, Math.round((14 * W) / 1080))}:2,eq=brightness=-${bg.dim}:saturation=0.7,fps=30,setsar=1[bg]`);
+  } else if (bg.type === "gradient") {
+    args.push("-f", "lavfi", "-t", dur.toFixed(3), "-i", `gradients=s=${W}x${H}:c0=${hex(bg.c0)}:c1=${hex(bg.c1)}:x0=0:y0=0:x1=${W}:y1=${H}:speed=0.004:r=30`);
+    f.push(`[0:v]format=yuv420p,setsar=1[bg]`);
+  } else {
+    args.push("-f", "lavfi", "-t", dur.toFixed(3), "-i", `color=c=${hex(bg.color)}:s=${W}x${H}:r=30`);
+    f.push(`[0:v]setsar=1[bg]`);
+  }
+  let last = "bg";
+  const logoFile = logo && fs.existsSync(path.join(dir, logo)) ? path.join(dir, logo) : "";
+  if (logoFile) {
+    const spot = LOGO_SPOT[kind] || LOGO_SPOT.logo;
+    const frames = await animateLogo({
+      W, H, logo: logoFile, ...spot, anim: st.logoAnim, delay: which === "opener" ? 0.45 : 0.3, dur: st.logoAnim === "wipe" ? 0.8 : 0.7,
+      fps: 30, accent: st.colors.primary, dir: path.join(work, `${which}-logo`),
+    });
+    args.push("-framerate", "30", "-i", frames);
+    f.push(`[${last}][1:v]overlay=0:0:eof_action=repeat:format=auto[lg]`);
+    last = "lg";
+  }
+  f.push(`[${last}]format=yuv420p,fade=t=in:st=0:d=${which === "opener" ? 0.2 : 0.15},fade=t=out:st=${Math.max(0, dur - 0.3).toFixed(3)}:d=0.3[vo]`);
+  f.push(`anullsrc=r=48000:cl=stereo[ao]`);
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
+  await run("ffmpeg", args);
+}
+
+// Old-style card text (dark cards), drawn in the overlay with the rest of the graphics.
+function cardText(W, H, look) {
+  const titleSize = Math.round(Math.min(W, H) * 0.085);
+  return (it, add, srt) => {
+    const c = it.card;
+    const capLine = (y) => {
+      if (!look.captions || !c.voiceText) return;
+      for (const line of chunkWords(timeWords(c.voiceText, it.t0 + 0.15, it.t0 + 0.15 + it.voiceDur))) {
+        const txt = line.map((w) => w.text).join(" ");
+        add(1, line[0].start, line[line.length - 1].end, "Text", `{\\pos(${W / 2},${y})}${assText(txt)}`);
+        srt.push({ start: line[0].start, end: line[line.length - 1].end, text: txt });
+      }
+    };
+    if (c.style === "editorial" || (CANVAS_CARDS && c.layers?.length)) return capLine(Math.round(H * 0.93));
+    const ty = Math.round(H * (c.logo?.pos === "center" ? 0.66 : 0.47));
+    if (c.title) add(2, it.t0 + 0.1, it.t1 - 0.05, "Title", `{\\pos(${W / 2},${ty})\\fad(250,250)\\q0}${assText(c.title)}`);
+    if (c.text) add(2, it.t0 + 0.3, it.t1 - 0.05, "Text", `{\\pos(${W / 2},${ty + Math.round(titleSize * (c.title.length > 18 ? 1.75 : 1.05))})\\fad(250,250)}${assText(c.text)}`);
+    capLine(Math.round(H * 0.84));
+  };
+}
+
+function metaFor(short, p) {
+  const look = short.look;
+  return {
+    title: look.openerTitle || short.title || short.intro[0]?.title || p.title,
+    dateline: look.dateline,
+    event: look.event,
+    ticker: look.tickerText,
+    endText: look.endText,
+    endSub: look.endSub,
+  };
+}
+
+export async function renderShort(p, dir, update, opts = {}) {
+  const short = tidyShort(p.short, p.duration);
+  if (!short.segments.length && !short.quotes.some((q) => q.text)) throw new Error("Add at least one line or clip (or let the AI pick them).");
+  if (!fs.existsSync(p.videoPath)) throw new Error("The video file is missing.");
+  const [W, H] = frameSize(short.look);
+  const info = await probe(p.videoPath);
+  const cues = p.srtText ? parseSrt(p.srtText) : [];
+  const rid = new Date().toISOString().replace(/[:.]/g, "-");
+  const out = opts.outDir || path.join(dir, "renders", rid);
+  const work = path.join(out, "work");
+  await fsp.mkdir(work, { recursive: true });
+  const look = short.look;
+  const rate = ownPaceVoice(look.voice) ? 0 : look.voiceSpeed;
+  const st = resolveStyle(look);
+  const framing = st.framing === "split" ? "split" : look.framing;
+  const meta = metaFor(short, p);
+  // v3: the user's Bold / Fresh / Insightful lines first (found in the subtitles, up to
+  // quoteMax seconds, by priority), each with its flag; then the key-point scenes, minus any
+  // that repeat those lines.
+  const placed = placeQuotes(short.quotes, cues, look.quoteMax);
+  const quoteClips = placed.quotes.filter((q) => q.use).sort((x, y) => TAGS.indexOf(x.kind) - TAGS.indexOf(y.kind)).map((q) => ({ ...segment({ start: q.start, end: q.end, speaker: q.speaker }, p.duration), flag: q.kind }));
+  const missed = placed.quotes.filter((q) => q.start === null);
+  if (short.quotes.some((q) => q.text)) update({ log: `Lines: ${quoteClips.length} of ${short.quotes.filter((q) => q.text).length} play (${placed.seconds} s)${missed.length ? `; ${missed.length} not found in the subtitles` : ""}.` });
+  const scenes = short.segments.filter((s) => !quoteClips.some((q) => Math.min(q.end, s.end) - Math.max(q.start, s.start) > 0.5 * (s.end - s.start)));
+  if (scenes.length < short.segments.length) update({ log: `Left out ${short.segments.length - scenes.length} scene(s) that repeat a line.` });
+  if (!quoteClips.length && !scenes.length) throw new Error("Nothing to show: add lines or scenes.");
+
+  // 1. Timeline: the style's opener, cards and clips in order, the closer; voice-overs are
+  //    voiced first (they set lengths).
+  // v3: the speaker montage (photos flying in one after another) for the opener and/or closer
+  const montage = montagePeople(short);
+  const reveal = (k) => look[k] !== "montage";
+  const withMontage = (k) => look[k] !== "reveal" && montage.length > 0 && st[k === "openerShow" ? "opener" : "closer"] !== "none";
+  const montageLen = 0.5 + montage.length * 1.1;
+  if ((look.openerShow !== "reveal" || look.closerShow !== "reveal") && !montage.length) update({ log: "No speakers for the montage yet: run Check speakers (or fill the Speakers card)." });
+  const plan = [
+    ...(reveal("openerShow") && st.opener !== "none" && (look.eventLogo || meta.title) ? [{ kind: "opener", len: st.openerSeconds }] : []),
+    ...(withMontage("openerShow") ? [{ kind: "montage", len: montageLen }] : []),
+    ...(look.introCards ? short.intro : []).map((c) => ({ kind: "card", card: c, text: c.voiceText })),
+    ...(short.speakersCard?.on && short.speakersCard.people.some((x) => x.include && x.speaker) ? [{ kind: "speakers", len: short.speakersCard.seconds }] : []),
+    ...quoteClips.map((s) => ({ kind: "clip", seg: s, text: "" })),
+    ...scenes.map((s) => ({ kind: "clip", seg: s, text: s.audio === "voice" ? s.voiceText : "" })),
+    ...(look.outroCards ? short.outro : []).map((c) => ({ kind: "card", card: c, text: c.voiceText })),
+    ...(withMontage("closerShow") ? [{ kind: "montage", len: montageLen }] : []),
+    ...(reveal("closerShow") && st.closer !== "none" && (look.endLogo || meta.endText) ? [{ kind: "closer", len: st.closerSeconds }] : []),
+  ];
+  const voiced = plan.filter((it) => it.text?.trim());
+  for (let k = 0; k < voiced.length; k++) {
+    const it = voiced[k];
+    update({ step: `Voice-over ${k + 1}/${voiced.length}`, progress: 0.05 + 0.25 * (k / Math.max(1, voiced.length)) });
+    const vdir = path.join(work, `voice_${k}`);
+    await fsp.mkdir(vdir, { recursive: true });
+    const chunks = await synthesize(it.text, vdir, { voice: look.voice, ratePercent: rate, cacheDir: path.join(path.dirname(dir), "..", "parler-cache"), log: (m) => update({ log: m }) });
+    it.voiceWav = path.join(work, `voice_${k}.wav`);
+    await concatAudio(chunks, it.voiceWav, path.join(vdir, "list.txt"));
+    it.voiceDur = await duration(it.voiceWav);
+  }
+  let t = 0;
+  for (const it of plan) {
+    const base = it.len || (it.kind === "card" ? it.card.seconds : it.seg.end - it.seg.start);
+    // whole frames (30 fps), so every part's picture and sound are exactly the same length
+    const len = Math.max(1, Math.round(Math.max(base, it.voiceWav ? it.voiceDur + (it.kind === "card" ? 0.6 : 0.4) : 0) * 30)) / 30;
+    it.t0 = t;
+    it.t1 = t + len;
+    t += len;
+    if (it.kind === "clip") it.cues = cues.filter((c) => c.end > it.seg.start && c.start < it.seg.start + len);
+  }
+
+  // 2. Where the speaker is in each clip.
+  const clipsInPlan = plan.filter((it) => it.kind === "clip");
+  let tracks = [];
+  const follow = framing === "speaker" || framing === "split";
+  const unnamed = clipsInPlan.some((it) => !it.seg.speaker);
+  let spans = [];
+  if (follow || (unnamed && look.strap)) {
+    spans = clipsInPlan.map((it) => ({ start: it.seg.start, len: it.t1 - it.t0, speaker: it.seg.speaker || "" }));
+    // listen first: who is heard when (the clips only), so the frame follows the voice
+    update({ step: "Listening for who speaks in each clip", progress: 0.3 });
+    const t0 = Date.now();
+    const voices = await findVoices(p.videoPath, spans);
+    if (voices?.clips) {
+      spans.forEach((s, k) => (s.turns = voices.clips[k] || []));
+      update({ log: `Heard ${voices.voices} voice${voices.voices === 1 ? "" : "s"} in the clips (${Math.round((Date.now() - t0) / 1000)} s).` });
+      // v3: a clip with no name takes the name of another clip where the same voice speaks
+      const main = spans.map((s) => {
+        const tot = {};
+        for (const [a, b, v] of s.turns) tot[v] = (tot[v] || 0) + (b - a);
+        const [v, d] = Object.entries(tot).sort((x, y) => y[1] - x[1])[0] || [];
+        return v !== undefined && d >= s.len * 0.5 ? v : null;
+      });
+      const nameOf = {};
+      main.forEach((v, k) => v !== null && spans[k].speaker && (nameOf[v] ||= spans[k].speaker));
+      let n = 0;
+      main.forEach((v, k) => {
+        if (v !== null && !spans[k].speaker && nameOf[v]) {
+          clipsInPlan[k].seg = { ...clipsInPlan[k].seg, speaker: nameOf[v] };
+          spans[k].speaker = nameOf[v];
+          n += 1;
+        }
+      });
+      if (n) update({ log: `Named ${n} more clip${n === 1 ? "" : "s"} by voice.` });
+    } else update({ log: "Voice models not installed (Models page): following faces only." });
+  }
+  if (follow) {
+    update({ step: "Finding the speaker in each clip", progress: 0.34 });
+    try {
+      tracks = await findFaces(p.videoPath, spans);
+      const n = tracks.filter((x) => !x.wide).length;
+      update({ log: `Following the speaker in ${n} of ${tracks.length} clips${n < tracks.length ? "; the others show the whole frame" : ""}.` });
+    } catch (e) {
+      update({ log: `Couldn't find faces (${e.message}); showing the whole frame instead.` });
+    }
+  }
+
+  // 3. One piece per card / clip, all with the same format so they join without re-encoding.
+  const pieces = [];
+  for (let k = 0; k < plan.length; k++) {
+    const it = plan[k];
+    update({ step: `Making part ${k + 1}/${plan.length}`, progress: 0.35 + 0.45 * (k / plan.length) });
+    const file = path.join(work, `piece_${String(k).padStart(2, "0")}.mp4`);
+    if (it.kind === "opener" || it.kind === "closer") {
+      const at = it.kind === "opener" ? clipsInPlan[0].seg.start : Math.max(0, clipsInPlan[clipsInPlan.length - 1].seg.end - it.len);
+      await renderBrandPiece({ video: p.videoPath, dir, it, W, H, st, look, logo: it.kind === "opener" ? look.eventLogo : look.endLogo || look.eventLogo, work, out: file, at });
+    } else if (it.kind === "montage") await renderMontagePiece({ p, dir, W, H, info, look, people: montage, bgAt: clipsInPlan[0]?.seg.start || 0, len: it.t1 - it.t0, work, out: file, tag: it.t0 < 1 ? "open" : "close" });
+    else if (it.kind === "speakers") await renderSpeakersPiece({ p, dir, W, H, info, look, sc: short.speakersCard, bgAt: clipsInPlan[0]?.seg.start || 0, len: it.t1 - it.t0, work, out: file });
+    else if (it.kind === "card") await renderCardPiece({ video: p.videoPath, dir, it, W, H, out: file, accent: look.cardAccent, hasAudio: info.hasAudio });
+    else await renderClipPiece({ video: p.videoPath, info, it, W, H, look, track: tracks[clipsInPlan.indexOf(it)], out: file, framing, grade: gradeFilter(st) });
+    pieces.push(file);
+  }
+  // The parts are joined in the final pass below, each trimmed to its exact length. (Joining
+  // the encoded files as they are let each part's AAC padding push the sound later and later:
+  // over 100 ms behind the lips by the third clip.)
+
+  // 4. The style's graphics on top, in one pass: captions, straps, ticker, wipes, opener and
+  //    closer text, and the event logo in the corner if the style has one.
+  update({ step: `Adding the ${st.name} graphics`, progress: 0.85 });
+  const { ass, srt } = buildOverlay({ W, H, items: plan, look, st, meta, cardText: cardText(W, H, look) });
+  const assFile = path.join(work, "overlay.ass");
+  await fsp.writeFile(assFile, ass);
+  const final = path.join(out, "short.mp4");
+  const esc = (f) => f.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
+  const assF = `ass='${esc(assFile)}':fontsdir='${esc(FONTS_DIR)}'`;
+  const lineItems = plan.filter((it) => it.kind === "clip" && it.seg.flag);
+  const linesSpan = lineItems.length ? [lineItems[0].t0 + 0.1, lineItems[lineItems.length - 1].t1 - 0.05] : null;
+  const linesLogo = look.linesLogo && fs.existsSync(path.join(dir, look.linesLogo)) ? path.join(dir, look.linesLogo) : "";
+  const bugLogo = st.bug === "logo" && look.eventLogo && fs.existsSync(path.join(dir, look.eventLogo)) ? path.join(dir, look.eventLogo) : "";
+  const clipSpan = clipsInPlan.length ? [clipsInPlan[0].t0 + 0.3, clipsInPlan[clipsInPlan.length - 1].t1] : null;
+  const total = plan.reduce((a, it) => a + (it.t1 - it.t0), 0);
+  const args = ["-y", "-v", "error"];
+  const f = [];
+  for (const file of pieces) args.push("-i", file);
+  plan.forEach((it, k) => {
+    const d = (it.t1 - it.t0).toFixed(6);
+    f.push(`[${k}:v]trim=duration=${d},setpts=PTS-STARTPTS[pv${k}]`);
+    f.push(`[${k}:a]aresample=48000,apad,atrim=duration=${d},asetpts=PTS-STARTPTS[pa${k}]`);
+  });
+  f.push(`${plan.map((_, k) => `[pv${k}][pa${k}]`).join("")}concat=n=${plan.length}:v=1:a=1[jv][ja]`);
+  let v = "jv";
+  if (bugLogo && clipSpan) {
+    const bi = args.filter((x) => x === "-i").length;
+    args.push(...(await imageInput(bugLogo)));
+    const bw = Math.round(Math.min(W, H) * 0.2);
+    f.push(`[${bi}:v]scale='min(${bw},iw*${Math.round(Math.min(W, H) * 0.09)}/ih)':-1,format=rgba,colorchannelmixer=aa=0.9[bug]`);
+    // v3: kept out of the Lines-first part when that has its own logo in the same corner
+    const notLines = linesSpan && linesLogo ? `*not(between(t,${linesSpan[0].toFixed(2)},${linesSpan[1].toFixed(2)}))` : "";
+    f.push(`[jv][bug]overlay=W-w-${Math.round(Math.min(W, H) * 0.05)}:${Math.round(H * 0.04)}:shortest=1:enable='between(t,${clipSpan[0].toFixed(2)},${clipSpan[1].toFixed(2)})${notLines}'[b]`);
+    v = "b";
+  }
+  // v3: the Lines-first logo (picture, GIF or SVG) in the top-right corner while the lines play,
+  // level with the Bold / Fresh / Insightful flag on the left
+  if (linesLogo && linesSpan) {
+    const li = args.filter((x) => x === "-i").length;
+    args.push(...(await imageInput(linesLogo)));
+    const u = Math.min(W, H) / 1080;
+    const lh = Math.round(u * { s: 80, m: 120, l: 170 }[look.linesLogoSize || "m"]);
+    const land = W > H;
+    const cy = Math.round(u * (land ? 50 + 30 : 96 + 38));
+    const [a0, a1] = linesSpan;
+    f.push(`[${li}:v]scale=-2:${lh},format=rgba,fade=t=in:st=${a0.toFixed(2)}:d=0.3:alpha=1,fade=t=out:st=${Math.max(a0, a1 - 0.3).toFixed(2)}:d=0.3:alpha=1[llg]`);
+    f.push(`[${v}][llg]overlay=W-w-${Math.round(u * 40)}:max(${Math.round(u * 20)}\\,${cy}-h/2):shortest=1:enable='between(t,${a0.toFixed(2)},${a1.toFixed(2)})'[ll]`);
+    v = "ll";
+  }
+  f.push(`[${v}]${assF}[v]`);
+  // background music, ducked under speech and voice-overs
+  let a = "[ja]";
+  const music = look.music && look.musicVolume > 0 ? await musicTrack({ look, st, dir, work, seconds: total }) : "";
+  if (music) {
+    update({ step: "Mixing the music", progress: 0.95 });
+    const mi = args.filter((x) => x === "-i").length;
+    if (music.loop) args.push("-stream_loop", "-1");
+    args.push("-i", music.file);
+    const vol = (0.15 + 0.85 * look.musicVolume) * (music.loop ? 0.35 : 1); // own tracks are usually mastered loud
+    f.push(`[ja]asplit[sp][sc]`);
+    f.push(`[${mi}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:${total.toFixed(3)},volume=${vol.toFixed(3)},afade=t=in:st=0:d=0.8,afade=t=out:st=${Math.max(0, total - 2).toFixed(3)}:d=2[mu]`);
+    f.push(`[mu][sc]sidechaincompress=threshold=0.015:ratio=8:attack=40:release=700[md]`);
+    f.push(`[sp][md]amix=inputs=2:duration=first:normalize=0[a]`);
+    a = "[a]";
+  }
+  args.push("-filter_complex", f.join(";"), "-map", "[v]", "-map", a, ...ENCODE, "-movflags", "+faststart", final);
+  await run("ffmpeg", args);
+  await fsp.writeFile(path.join(out, "short.srt"), srtFile(srt));
+  await fsp.writeFile(path.join(out, "edit.json"), JSON.stringify(short, null, 2));
+  if (!process.env.KEEP_WORK) await fsp.rm(work, { recursive: true, force: true });
+
+  return { id: rid, file: `renders/${rid}/short.mp4`, captions: `renders/${rid}/short.srt`, duration: await duration(final), title: short.title || p.title, createdAt: new Date().toISOString() };
+}
+
+// A still of one card, made exactly like the real render (same drawing, text and logo),
+// at half size so it is quick. Saved as previews/<card id>.jpg in the project folder.
+export async function previewCard(p, dir, rawCard, rawLook) {
+  const c = card(rawCard);
+  const look = tidyShort({ look: rawLook }, p.duration).look;
+  const [W, H] = frameSize(look, 540);
+  const work = await fsp.mkdtemp(path.join(dir, ".preview-"));
+  try {
+    const it = { kind: "card", card: { ...c, seconds: Math.min(c.seconds, 2) }, t0: 0, t1: Math.min(c.seconds, 2), voiceDur: 0 };
+    const clip = path.join(work, "card.mp4");
+    await renderCardPiece({ video: p.videoPath, dir, it, W, H, out: clip, accent: look.cardAccent });
+    const { ass } = buildOverlay({ W, H, items: [it], look: { ...look, captions: false }, st: resolveStyle(look), cardText: cardText(W, H, { ...look, captions: false }) });
+    const assFile = path.join(work, "card.ass");
+    await fsp.writeFile(assFile, ass);
+    await fsp.mkdir(path.join(dir, "previews"), { recursive: true });
+    const name = `previews/${path.basename(String(c.id)).replace(/[^\w-]/g, "")}.jpg`;
+    const esc = (f) => f.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
+    // grab the moment after the fade-in, when everything is on screen
+    await run("ffmpeg", ["-y", "-v", "error", "-i", clip, "-ss", String(Math.min(1, it.t1 - 0.3)), "-vf", `ass='${esc(assFile)}':fontsdir='${esc(FONTS_DIR)}'`, "-frames:v", "1", "-q:v", "3", path.join(dir, name)]);
+    return { path: name, at: Date.now() };
+  } finally {
+    await fsp.rm(work, { recursive: true, force: true });
+  }
+}
+
+// v3: a still of the name strap as it will look: a frame of this video (where Check speakers
+// found someone, cropped to the Short's shape around them) with the chosen strap drawn on it.
+export async function previewStrap(p, dir, rawLook) {
+  const short = tidyShort({ ...p.short, look: { ...(p.short?.look || {}), ...rawLook } }, p.duration);
+  const look = { ...short.look, strap: true, strapWhen: "every", strapSeconds: 8 };
+  const [W, H] = frameSize(look, 720);
+  const items = short.speakerCheck?.items || {};
+  const named = [...short.quotes, ...short.segments].filter((x) => x.speaker && items[x.id]);
+  const pick = named.find((x) => !items[x.id].wide) || named[0];
+  const at = pick ? items[pick.id] : { t: short.segments[0]?.start + 1 || Math.min(60, (p.duration || 10) / 2), x: 0.5 };
+  const speaker = pick?.speaker || short.segments.find((x) => x.speaker)?.speaker || "Speaker Name, Role, Company";
+  const work = await fsp.mkdtemp(path.join(dir, ".preview-"));
+  try {
+    // the subtitles of that moment too, so the preview shows how the strap sits with them
+    const cues = (p.srtText ? parseSrt(p.srtText) : []).filter((c) => c.end > at.t - 0.5 && c.start < at.t + 2.5);
+    const it = { kind: "clip", t0: 0, t1: 3, voiceDur: 0, cues, seg: { start: at.t - 0.5, end: at.t + 2.5, speaker, audio: "clip", voiceText: "" } };
+    const { ass } = buildOverlay({ W, H, items: [it], look, st: resolveStyle(look), cardText: cardText(W, H, look) });
+    const assFile = path.join(work, "strap.ass");
+    await fsp.writeFile(assFile, ass);
+    await fsp.mkdir(path.join(dir, "previews"), { recursive: true });
+    const name = "previews/strap.jpg";
+    const esc = (f) => f.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
+    const x = Math.max(0, Math.min(1, at.x ?? 0.5));
+    await run("ffmpeg", [
+      "-y", "-v", "error", "-ss", Math.max(0, at.t - 0.5).toFixed(2), "-t", "3", "-i", p.videoPath,
+      "-vf", `scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}:'max(0,min(iw-ow,${x.toFixed(3)}*iw-ow/2))':(ih-oh)/2,setsar=1,ass='${esc(assFile)}':fontsdir='${esc(FONTS_DIR)}'`,
+      "-ss", "1.7", "-frames:v", "1", "-q:v", "3", path.join(dir, name),
+    ]);
+    return { path: name, at: Date.now(), speaker };
+  } finally {
+    await fsp.rm(work, { recursive: true, force: true });
+  }
+}
+
+// A quick look at a graphics style on this project: a short 720p render of the opener, the
+// first few seconds of the first clip and the closer, then three stills side by side.
+export async function previewStyle(p, dir, look) {
+  const short = tidyShort({ ...p.short, look: { ...(p.short?.look || {}), ...look, resolution: 720 } }, p.duration);
+  const seg = short.segments[0];
+  if (!seg) throw new Error("Add a clip first: the preview uses the first one.");
+  const st = resolveStyle(short.look);
+  const clip = { ...seg, end: Math.min(seg.end, seg.start + 5), audio: "clip", voiceText: "" };
+  const outDir = path.join(dir, "previews", `style-${Date.now()}`);
+  try {
+    await renderShort({ ...p, short: { ...short, intro: [], outro: [], quotes: [], segments: [clip], speakersCard: null, look: { ...short.look, openerShow: "reveal", closerShow: "reveal" } } }, dir, () => {}, { outDir });
+    const file = path.join(outDir, "short.mp4");
+    const len = await duration(file);
+    const op = st.opener !== "none" ? st.openerSeconds : 0;
+    const times = [op ? op - 0.5 : null, op + Math.min(3.2, clip.end - clip.start - 0.3), st.closer !== "none" ? len - 0.4 : null].filter((t) => t !== null);
+    const stills = [];
+    for (const [k, t] of times.entries()) {
+      const f = path.join(outDir, `s${k}.png`);
+      await run("ffmpeg", ["-y", "-v", "error", "-ss", t.toFixed(2), "-i", file, "-frames:v", "1", "-vf", "scale=-2:560", f]);
+      stills.push(f);
+    }
+    await fsp.mkdir(path.join(dir, "previews"), { recursive: true });
+    const name = "previews/style.jpg";
+    const ins = stills.flatMap((f) => ["-i", f]);
+    const filt = stills.length > 1 ? `${stills.map((_, k) => `[${k}:v]pad=iw+12:ih:0:0:color=0x0E0E10[p${k}]`).join(";")};${stills.map((_, k) => `[p${k}]`).join("")}hstack=inputs=${stills.length}` : "null";
+    await run("ffmpeg", ["-y", "-v", "error", ...ins, "-filter_complex", filt, "-q:v", "3", path.join(dir, name)]);
+    return { path: name, at: Date.now(), video: path.relative(dir, file) };
+  } catch (e) {
+    await fsp.rm(outDir, { recursive: true, force: true });
+    throw e;
+  }
+}

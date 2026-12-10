@@ -13,6 +13,8 @@ export default defineConfig({
       "/chapter-files": `http://localhost:${process.env.API_PORT || 5174}`,
       "/shorts-files": `http://localhost:${process.env.API_PORT || 5174}`,
       "/shorts-tpl": `http://localhost:${process.env.API_PORT || 5174}`,
+      "/shorts3-files": `http://localhost:${process.env.API_PORT || 5174}`,
+      "/music-library": `http://localhost:${process.env.API_PORT || 5174}`,
     },
   },
 });

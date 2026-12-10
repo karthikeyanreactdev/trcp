@@ -950,3 +950,75 @@ input.grow { flex: 1 1 220px; min-width: 0; }
 .shcat.on { background: var(--ai-soft); border-color: var(--ai, var(--line)); }
 .shcat .muted { font-size: 11.5px; margin-left: 2px; }
 .shcattag { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--line); color: var(--muted); white-space: nowrap; }
+
+/* Shorts v3: the Bold / Fresh / Insightful lines and their flags */
+.shspeaker.warn { color: #c2410c; }
+.qlines .qmax { font-size: 13px; display: flex; align-items: center; gap: 6px; }
+.qkinds { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 8px; }
+.qkind { display: flex; flex-direction: column; gap: 6px; }
+.qkind textarea { width: 100%; resize: vertical; font: inherit; font-size: 13px; }
+.qflagrow { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.qflag { display: inline-block; font-size: 12px; font-weight: 700; letter-spacing: 0.08em; padding: 3px 9px; border-radius: 3px; white-space: nowrap; }
+.qflag.sm { font-size: 10px; padding: 2px 6px; }
+.qflagset { display: flex; align-items: center; gap: 8px; font-size: 12px; flex-wrap: wrap; }
+.qflagset input:not([type]) { width: 110px; font-size: 12px; }
+.qflagset label { display: flex; align-items: center; gap: 4px; }
+.qfound ol { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.qfound li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.qfound .qtext { flex: 1 1 200px; min-width: 0; }
+.qfound .qstate { font-size: 12px; color: var(--muted); }
+.qfound li.quse .qstate { color: #16a34a; font-weight: 600; }
+.qfound li.qmiss .qstate { color: #c2410c; }
+.qfound li.qskip { opacity: 0.65; }
+.qfound li.qoff { opacity: 0.5; }
+.qfound li.qoff .qtext { text-decoration: line-through; }
+.qsum { margin: 4px 0 8px; font-size: 13px; }
+.qgroup { border-top: 1px solid var(--line, #ddd); padding: 10px 0 6px; display: flex; flex-direction: column; gap: 6px; }
+.qghead { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; }
+.qrow { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 8px; align-items: center; font-size: 13px; padding: 4px 0; }
+.qrow .qinput { min-width: 0; width: 100%; }
+.qrow .qshow { display: flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
+.qrow .qmeta { grid-column: 2 / 4; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.qrow .qstate { font-size: 12px; color: var(--muted); }
+.qrow.quse .qstate { color: #16a34a; font-weight: 600; }
+.qrow.qmiss .qstate { color: #c2410c; }
+.qrow.qoff .qinput, .qrow.qskip .qinput { opacity: 0.55; }
+.qghead .qflagset { margin-left: 0; width: 100%; }
+.qadd { align-self: flex-start; }
+.qrow .qtimes, .qrow .qsaid { grid-column: 2 / 4; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.qrow .qsaid { flex-direction: column; align-items: stretch; gap: 3px; }
+.qrow .qsaid small { font-size: 11px; color: var(--muted); }
+.qrow .qsaid textarea { width: 100%; font: inherit; font-size: 12px; resize: vertical; background: var(--panel2, rgba(0,0,0,0.03)); }
+.qrow .qsaid button { align-self: flex-start; }
+.qcheck { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 8px; font-size: 12px; }
+.qwho { display: flex; align-items: center; gap: 10px; grid-column: 2 / 4; }
+.qwho .qspeaker { flex: 1; min-width: 0; font-size: 13px; }
+.qframe { position: relative; flex: none; border-radius: 4px; overflow: hidden; background: #111; display: flex; align-items: center; justify-content: center; }
+.qframe img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.qframe span { position: absolute; left: 0; right: 0; bottom: 0; font-size: 9px; text-align: center; color: #fff; background: rgba(0, 0, 0, 0.55); padding: 1px 0; }
+.qframe.wide span { background: rgba(194, 65, 12, 0.85); }
+.qframe.stale { outline: 2px dashed #c2410c; }
+.qframe.empty { width: 72px; height: 128px; color: #888; font-size: 18px; background: rgba(0, 0, 0, 0.06); }
+.shclip .qwho { grid-column: auto; margin: 4px 0; }
+.qspk .shhead .check { display: flex; align-items: center; gap: 6px; }
+.qspk h3.inl { display: inline-flex; margin: 0; }
+.qspkbar { gap: 8px; align-items: center; margin: 6px 0; }
+.qspkbar input:not([type]) { width: 170px; }
+.qspkcount { font-size: 12px; margin: 4px 0; }
+.qspklist { display: flex; flex-direction: column; gap: 6px; }
+.qspkrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.qspkrow .grow { flex: 1 1 160px; min-width: 0; }
+.qspkrow.off .qface, .qspkrow.off .grow { opacity: 0.45; }
+.qface { flex: none; border-radius: 50%; background-color: #222; background-repeat: no-repeat; object-fit: cover; display: flex; align-items: center; justify-content: center; color: #888; }
+.qface.empty { background: rgba(0, 0, 0, 0.06); }
+.qshowpick { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 10px; font-size: 12px; }
+.qshowpick .seg { display: inline-flex; border: 1px solid var(--line, #ccc); border-radius: 6px; overflow: hidden; }
+.qshowpick .seg button { border: 0; border-radius: 0; background: transparent; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+.qshowpick .seg button.on { background: var(--ink, #222); color: var(--paper, #fff); }
+.qstrapprev { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 4px; margin: 4px 0 6px; }
+.qstrapprev img { width: 100%; border-radius: 4px; display: block; transition: opacity 0.2s; }
+.qstrapprev img.busy { opacity: 0.5; }
+.qstrapprev .muted { font-size: 11px; }
+.qstrapempty { aspect-ratio: 16 / 9; background: rgba(0, 0, 0, 0.06); border-radius: 4px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: #888; }
+.qlogo { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin: 6px 0 8px; font-size: 12px; }
+.qlogo .impick img { height: 36px; max-width: 120px; object-fit: contain; background: repeating-conic-gradient(#ddd 0 25%, #fff 0 50%) 0 0 / 10px 10px; border-radius: 3px; }
