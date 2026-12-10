@@ -269,7 +269,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   if (capPos && look.captions) {
     const capTop = capY - capSize * 1.1;
     const capBot = capY + capSize * 1.1;
-    if (capBot > lowerY - px(40) && capTop < lowerY + px(170)) strapY = Math.round(capY > H / 2 ? capTop - px(190) : capBot + px(50));
+    if (capBot > lowerY - px(40) && capTop < lowerY + px(170)) strapY = Math.round(capY > H / 2 ? capTop - px(230) : capBot + px(50));
   }
   const clips = items.filter((it) => it.kind === "clip");
   const span = clips.length ? [clips[0].t0, clips[clips.length - 1].t1] : null;
@@ -396,9 +396,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   // kind's own text and colours (look.flags), sliding in from the right.
   function cornerCard(it) {
     const f = it.seg.flag && (look.flags || {})[it.seg.flag];
-    if (!f) return;
+    if (!f || it.seg.cont) return;
+    // v3: one flag over all the parts of a line
+    let end = it.t1;
+    for (let j = items.indexOf(it) + 1; j < items.length && items[j].kind === "clip" && items[j].seg.cont; j++) end = items[j].t1;
     const a = it.t0 + 0.2;
-    const b = it.t1 - 0.1;
+    const b = end - 0.1;
     if (b - a < 0.8) return;
     const label = String(f.text || it.seg.flag).toUpperCase();
     const fs = px(W > H ? 34 : 44);
@@ -429,9 +432,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     let role = rest.join(",").trim();
     const ns = fit(name, px(st.lower === "kinetic" ? 66 : 54), px(36));
     const minRs = px(24);
-    while (role.includes(",") && role.length * 0.52 * minRs > room) role = role.slice(0, role.lastIndexOf(",")).trim();
-    if (role.length * 0.52 * minRs > room) role = role.slice(0, Math.floor(room / (0.52 * minRs)) - 1).trim() + "…";
-    const rs = fit(role, px(34), minRs);
+    // v3: the whole designation: a long one goes onto two lines (split at a comma, or a space,
+    // near the middle) instead of being cut; only beyond two lines is it shortened
+    let rs = fit(role, px(34), minRs);
+    if (role.length * 0.52 * rs > room) {
+      const mid = role.length / 2;
+      const cuts = [...role.matchAll(/, | /g)].map((m) => ({ at: m.index, len: m[0].length, comma: m[0] === ", " }));
+      const best = cuts.sort((a, b) => Math.abs(a.at - mid) - (a.comma ? 4 : 0) - (Math.abs(b.at - mid) - (b.comma ? 4 : 0)))[0];
+      if (best) {
+        let l1 = role.slice(0, best.at + (best.comma ? 1 : 0)).trim();
+        let l2 = role.slice(best.at + best.len).trim();
+        rs = fit(l1.length > l2.length ? l1 : l2, px(34), minRs);
+        const most = Math.floor(room / (0.52 * rs)) - 1;
+        if (l1.length > most) l1 = l1.slice(0, most).trim() + "…";
+        if (l2.length > most) l2 = l2.slice(0, most).trim() + "…";
+        role = `${l1}\n${l2}`;
+      } else role = role.slice(0, Math.floor(room / (0.52 * rs)) - 1).trim() + "…";
+    }
     if (pos[1] === "r") {
       const upper = ["red", "business", "terminal", "kinetic"].includes(st.lower);
       const wide = Math.max(estW(upper ? name.toUpperCase() : name, ns, upper ? 0.66 : 0.58), estW(st.lower === "terminal" || st.lower === "exec" ? role.toUpperCase() : role, rs, 0.58));
@@ -443,7 +460,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         rect(2, a, b, 0, y - px(36), W, px(200), "#000000", { alpha: "70", fade: [300, 300] });
         rect(3, a, b, x, y - px(18), px(110), px(6), C.primary, { grow: 300, fade: [0, 250] });
         add(4, a + 0.2, b, "BodyB", `{\\an7\\fs${ns}\\clip(0,${y},${W},${y + ns + px(10)})\\move(${x},${y + ns},${x},${y},0,320)\\fad(0,250)}${assText(name)}`);
-        if (role) add(4, a + 0.35, b, "Body", `{\\an7\\fs${rs}\\1c&HDDDDDD&\\clip(0,${y + ns + px(12)},${W},${y + ns + px(20) + rs})\\move(${x},${y + ns + px(50)},${x},${y + ns + px(14)},0,320)\\fad(0,250)}${assText(role)}`);
+        if (role) add(4, a + 0.35, b, "Body", `{\\an7\\fs${rs}\\1c&HDDDDDD&\\clip(0,${y + ns + px(12)},${W},${y + ns + px(20) + Math.round(rs * 1.2 * role.split("\n").length)})\\move(${x},${y + ns + px(50)},${x},${y + ns + px(14)},0,320)\\fad(0,250)}${assText(role)}`);
         break;
       }
       case "red": {
@@ -599,9 +616,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if (look.captions) captionsFor(words, it.t1);
     if (st.statPop) statPop(words, it.t1);
     // v3: a name on every line and scene (or only when the speaker changes)
-    if (look.strap && s.speaker && (look.strapWhen !== "change" || s.speaker !== lastSpeaker)) {
+    if (look.strap && s.speaker && !s.cont && (look.strapWhen !== "change" || s.speaker !== lastSpeaker)) {
       const a = it.t0 + 0.4;
-      const b = Math.min(it.t1 - 0.1, a + (st.id === "lower-third" ? Math.max(6, look.strapSeconds) : look.strapSeconds));
+      // v3: over the following parts of the same scene too (they are one scene)
+      let end = it.t1;
+      for (let j = items.indexOf(it) + 1; j < items.length && items[j].kind === "clip" && items[j].seg.cont; j++) end = items[j].t1;
+      const b = Math.min(end - 0.1, a + (st.id === "lower-third" ? Math.max(6, look.strapSeconds) : look.strapSeconds));
       if (b - a > 1) lowerThird(a, b, s.speaker);
     }
     if (s.speaker) lastSpeaker = s.speaker;
@@ -673,6 +693,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   // ---------- transitions at each cut ----------
   for (let k = 1; k < items.length; k++) {
     const t = items[k].t0;
+    if (items[k].seg?.cont) continue; // v3: a cut inside one scene is a plain cut
     switch (st.transition) {
       case "line": {
         // a dark panel with an accent leading edge sweeps across

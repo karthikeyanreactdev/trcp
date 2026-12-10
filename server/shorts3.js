@@ -185,7 +185,7 @@ function tidySpeakersCard(c) {
     title: String(c.title ?? "Speakers").slice(0, 40),
     seconds: Math.max(2, Math.min(8, n(c.seconds, 4))),
     people: (Array.isArray(c.people) ? c.people : []).slice(0, 12).map((x) => ({
-      speaker: String(x.speaker || "").replace(/\s+/g, " ").trim().slice(0, 120),
+      speaker: String(x.speaker || "").replace(/\s+/g, " ").trim().slice(0, 160),
       include: x.include !== false,
       photo: String(x.photo || "").replace(/\.\.+/g, "").slice(0, 200),
       t: n(x.t, 0),
@@ -219,7 +219,8 @@ function quote(q = {}) {
     kind: TAGS.includes(q.kind) ? q.kind : "bold",
     text: String(q.text || "").replace(/\s+/g, " ").trim().slice(0, 600),
     off: q.off === true, // unticked: kept in the list, never shown
-    speaker: String(q.speaker || "").replace(/\s+/g, " ").trim().slice(0, 120), // "Name, role, company"
+    speaker: String(q.speaker || "").replace(/\s+/g, " ").trim().slice(0, 160), // "Name, role, company"
+    parts: tidyParts(q.parts), // several pieces cut together (hand-set)
     // the line as it should play, edited from the words said (trimmed at the start or end);
     // "" = the line as given. Its words are found in the subtitles, which give the times.
     refined: String(q.refined || "").replace(/\s+/g, " ").trim().slice(0, 600),
@@ -265,6 +266,11 @@ export function placeQuotes(quotes, cues, max) {
   // the subtitle words said between two times (a word counts when its middle is inside)
   const said = (a, b) => words.filter((w) => (w.start + w.end) / 2 >= a && (w.start + w.end) / 2 <= b).map((w) => w.text).join(" ");
   const found = quotes.map((q) => {
+    if (q.parts?.length >= 2) {
+      // cut together by hand: those pieces, their words joined
+      const pt = q.parts;
+      return { ...q, start: pt[0].start, end: pt[pt.length - 1].end, edited: true, score: 1, said: pt.map((x) => said(x.start, x.end)).filter(Boolean).join(" … ") };
+    }
     const hand = !q.refined && q.start !== null && q.end !== null && q.end > q.start + 0.3;
     const m = q.refined ? matchQuote(q.refined, cues) : hand ? { start: q.start, end: q.end, score: 1 } : (q.text && matchQuote(q.text, cues)) || null;
     const at = m ? { start: m.start, end: m.end } : { start: null, end: null };
@@ -273,23 +279,69 @@ export function placeQuotes(quotes, cues, max) {
   let used = 0;
   for (const k of TAGS) {
     for (const q of found.filter((x) => x.kind === k)) {
-      const d = q.start === null || q.off ? 0 : q.end - q.start;
+      const d = q.start === null || q.off ? 0 : partsLength(q);
       q.use = d > 0 && used + d <= max + 0.01;
       if (q.use) used += d;
     }
   }
   return { quotes: found, seconds: Math.round(used * 10) / 10 };
 }
+// v3: a scene or line made of several parts of the video played back to back (hard cuts),
+// to leave out what's said in between. In time order, not overlapping, each at least 0.5 s.
+// Fewer than 2 parts = one plain range.
+export function tidyParts(parts, total = Infinity) {
+  if (!Array.isArray(parts)) return [];
+  const out = parts
+    .map((x) => ({ start: Math.max(0, Math.min(total, Number(x?.start))), end: Math.max(0, Math.min(total, Number(x?.end))) }))
+    .filter((x) => Number.isFinite(x.start) && Number.isFinite(x.end) && x.end >= x.start + 0.5)
+    .sort((a, b) => a.start - b.start)
+    .reduce((l, x) => (l.length && x.start < l[l.length - 1].end ? (l[l.length - 1].end = Math.max(l[l.length - 1].end, x.end), l) : [...l, x]), [])
+    .slice(0, 8);
+  return out.length >= 2 ? out : [];
+}
+export const partsLength = (x) => (x.parts?.length >= 2 ? x.parts.reduce((a, p) => a + p.end - p.start, 0) : x.end - x.start);
+// v3: the times a list of lines uses (each part of a line cut into parts)
+export function usedRanges(items) {
+  return items.flatMap((q) => (q.parts?.length >= 2 ? q.parts : [{ start: q.start, end: q.end }])).filter((r) => r.start !== null && r.end > r.start);
+}
+// v3: a scene with the times already used (by the lines, or by an earlier scene) taken out.
+// What's left: its parts outside those times (each at least 1.5 s), or null when too little is
+// left (under 2.5 s in all). No moment plays twice.
+export function clearOf(seg, ranges) {
+  const pieces = (seg.parts?.length >= 2 ? seg.parts : [{ start: seg.start, end: seg.end }]).flatMap((pc) => {
+    let out = [pc];
+    for (const r of ranges) out = out.flatMap((x) => (r.end <= x.start || r.start >= x.end ? [x] : [{ start: x.start, end: r.start }, { start: r.end, end: x.end }]));
+    return out.filter((x) => x.end - x.start >= 1.5);
+  });
+  const len = pieces.reduce((a, x) => a + x.end - x.start, 0);
+  if (len < 2.5) return null;
+  const same = pieces.length === (seg.parts?.length >= 2 ? seg.parts.length : 1) && pieces.every((x, k) => {
+    const o = seg.parts?.length >= 2 ? seg.parts[k] : seg;
+    return Math.abs(x.start - o.start) < 0.01 && Math.abs(x.end - o.end) < 0.01;
+  });
+  if (same) return seg;
+  return pieces.length >= 2 ? { ...seg, parts: pieces, start: pieces[0].start, end: pieces[pieces.length - 1].end, captionText: "" } : { ...seg, parts: [], start: pieces[0].start, end: pieces[0].end, captionText: "" };
+}
+
+// a scene or line as the pieces that play: one per part (the later ones marked as continuing)
+function playPieces(seg) {
+  if (!(seg.parts?.length >= 2)) return [seg];
+  return seg.parts.map((x, k) => ({ ...seg, start: x.start, end: x.end, parts: [], captionText: "", cont: k > 0, more: k < seg.parts.length - 1 }));
+}
+
 function segment(s = {}, total = Infinity) {
-  const start = Math.max(0, Math.min(total, Number(s.start) || 0));
-  const end = Math.max(start + 0.5, Math.min(total, Number(s.end) || start + 5));
+  const parts = tidyParts(s.parts, total);
+  const start = parts.length ? parts[0].start : Math.max(0, Math.min(total, Number(s.start) || 0));
+  const end = parts.length ? parts[parts.length - 1].end : Math.max(start + 0.5, Math.min(total, Number(s.end) || start + 5));
   return {
     id: s.id || uid(),
     start,
     end,
+    parts,
+    flag: s.flag || undefined,
     audio: s.audio === "voice" ? "voice" : "clip",
     voiceText: String(s.voiceText || "").slice(0, 2000),
-    speaker: String(s.speaker || "").replace(/\s+/g, " ").trim().slice(0, 120),
+    speaker: String(s.speaker || "").replace(/\s+/g, " ").trim().slice(0, 160),
     note: String(s.note || "").slice(0, 300),
     // captions corrected in the clip editor, one line per transcript line ("" = the transcript)
     captionText: String(s.captionText || "").replace(/\r/g, "").slice(0, 6000),
@@ -620,11 +672,18 @@ export { GFX_FIELDS };
 // mode "summary": the key points, in order, as a highlight reel (of the whole video or the
 // chosen topics); "insights": the boldest, freshest, most quotable statements (older projects
 // may still say "moment": one strong idea, treated as insights).
-export async function draftShort(p, { engine, ollamaModel, seconds = 45, focus = "", mode = "insights", topicIds = [] }, update) {
+export async function draftShort(p, { engine, ollamaModel, seconds = 45, focus = "", mode = "insights", topicIds = [], cuts = false }, update) {
   const all = p.srtText ? parseSrt(p.srtText) : [];
   const sceneMax = tidyShort(p.short, p.duration).look.sceneMax;
   if (!all.length) throw new Error("Add the transcript first (step 1).");
-  const target = Math.max(15, Math.min(300, Number(seconds) || 45));
+  // v3: the lines play first and count toward the length: the scenes fill the rest, and never
+  // reuse a moment a line already plays
+  const sh0 = tidyShort(p.short, p.duration);
+  const linesUsed = placeQuotes(sh0.quotes, all, sh0.look.quoteMax).quotes.filter((q) => q.use);
+  const linesSec = linesUsed.reduce((a, q) => a + partsLength(q), 0);
+  const lineRanges = usedRanges(linesUsed);
+  const target = Math.max(10, Math.min(300, Math.round((Number(seconds) || 45) - linesSec)));
+  if (linesSec) update({ log: `Lines first take ${linesSec.toFixed(1)} s, so the scenes fill about ${target} s of the ${Number(seconds) || 45} s.` });
   const summary = mode === "summary";
   // the chosen topics (none = the whole video); the AI only sees their part of the transcript
   const chosen = (p.topics || []).filter((t) => (topicIds || []).includes(t.id));
@@ -642,13 +701,18 @@ export async function draftShort(p, { engine, ollamaModel, seconds = 45, focus =
 - Keep them in the order they appear in the video, so the summary follows the talk. Leave out repeats, filler, slides being read out and Q&A small talk.`
     : `- Pick ${Math.max(2, Math.min(5, Math.round(target / 20)))} to ${Math.max(3, Math.min(MAX_SCENES, Math.round(target / 8)))} statements (segments, never more than ${MAX_SCENES}). Together they must last about ${target} seconds (within 15%). Each segment 4-${sceneMax} seconds (never longer than ${sceneMax}): the whole statement, with just enough lead-in to understand it.
 - Only genuinely bold or new insights: no generic advice, no obvious facts, no set-up without a payoff, no repeats of the same point. Put the strongest one first.`;
+  // v3: optional jump cuts inside a scene, to keep the point and drop the filler around it
+  const cutRule = cuts
+    ? `\n- You MAY tighten a segment with cuts: give "parts": [{"start": "HH:MM:SS", "end": "HH:MM:SS"}, ...] (2 or 3 parts, in time order, same speaker, inside the segment's start-end) that leave out filler, digressions or repeats in between. Each part must be whole sentences or clauses that read naturally joined together. Use parts only when it helps; the parts together are the segment's length (still 4-${sceneMax} seconds).`
+    : "";
   const onScreen = await screenText(p, update);
   const prompt = `You are a short-form video editor. From the timed transcript of this video, ${task}.
 
 Video: ${p.title}
 ${focus ? `The creator wants it to be about: ${focus}\n` : ""}${chosen.length ? `Only use moments from the chosen topic${chosen.length > 1 ? "s" : ""}; the transcript below is cut to ${chosen.length > 1 ? "them" : "it"}.\n` : ""}
 Rules:
-${pick}
+${pick}${cutRule}${lineRanges.length ? `\n- These moments are ALREADY in the Short (the creator's own lines). Do NOT pick them, any part of them, or anything that says the same thing: ${lineRanges.map((r) => `${hms(r.start)}-${hms(r.end)}`).join(", ")}. Every segment must be a different moment and a different point.` : ""}
+- Segments must not overlap each other or repeat the same words or point.
 - Start and end each segment on a full sentence: never cut a sentence in half. Use the transcript times (HH:MM:SS).
 - The first segment must open with a hook: a bold claim, a surprising number, or a question. Skip greetings, thank-yous, "can you hear me", housekeeping and applause.
 - Keep the segments in the order they appear in the video unless another order clearly tells the idea better.
@@ -665,7 +729,7 @@ ${onScreen}<transcript>
 ${compactSrt(cues)}
 </transcript>
 
-Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:SS", "end": "HH:MM:SS", "speaker": "...", "why": "..."}], "intro": {"title": "...", "text": "..."}, "outro": {"title": "...", "text": "..."}, "graphics": {"openerTitle": "...", "dateline": "...", "event": "...", "label": "...", "tickerText": "...", "endText": "...", "endSub": "..."}${chosen.length ? "" : `, "topics": [{"title": "...", "category": "...", "start": "HH:MM:SS", "end": "HH:MM:SS", "about": "..."}]`}}`;
+Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:SS", "end": "HH:MM:SS", "speaker": "...", "why": "..."${cuts ? `, "parts": [optional, see the rules]` : ""}}], "intro": {"title": "...", "text": "..."}, "outro": {"title": "...", "text": "..."}, "graphics": {"openerTitle": "...", "dateline": "...", "event": "...", "label": "...", "tickerText": "...", "endText": "...", "endSub": "..."}${chosen.length ? "" : `, "topics": [{"title": "...", "category": "...", "start": "HH:MM:SS", "end": "HH:MM:SS", "about": "..."}]`}}`;
 
   update({ step: "The AI is watching for the best moments…", progress: 0.15 });
   const t0 = Date.now();
@@ -695,6 +759,27 @@ Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:
       const s = tsToSeconds(x.start);
       const e = tsToSeconds(x.end);
       if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
+      // v3: cut into parts (when asked): each part on whole subtitle lines, the parts together
+      // no longer than the longest scene allowed
+      if (cuts && Array.isArray(x.parts) && x.parts.length >= 2) {
+        let room = sceneMax + 0.5;
+        const parts = [];
+        for (const pt of x.parts.slice(0, 3)) {
+          const ps = tsToSeconds(pt.start);
+          const pe = tsToSeconds(pt.end);
+          if (!Number.isFinite(ps) || !Number.isFinite(pe) || pe <= ps) continue;
+          const inside = cues.filter((c) => c.end > ps + 0.2 && c.start < pe - 0.2);
+          const a = inside.length ? inside[0].start : ps;
+          let b = inside.length ? inside[inside.length - 1].end + 0.1 : pe;
+          if (b - a > room) b = a + room;
+          if (b - a < 1) continue;
+          parts.push({ start: a, end: b });
+          room -= b - a;
+          if (room < 1) break;
+        }
+        const tidy = tidyParts(parts, p.duration);
+        if (tidy.length >= 2) return segment({ parts: tidy, speaker: x.speaker, note: x.why }, p.duration);
+      }
       const [a, b] = snap(s, e);
       return segment({ start: a, end: b + 0.15, speaker: x.speaker, note: x.why }, p.duration);
     })
@@ -708,6 +793,23 @@ Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:
       return list;
     }, [])
     .slice(0, MAX_SCENES);
+  // v3: whatever still touches a line (or an earlier scene) is cut out
+  {
+    const taken = [...lineRanges];
+    let cut = 0;
+    const kept = [];
+    for (const sg of segments) {
+      const c = clearOf(sg, taken);
+      if (!c) {
+        cut += 1;
+        continue;
+      }
+      kept.push(c);
+      taken.push(...usedRanges([c]));
+    }
+    if (cut) update({ log: `Dropped ${cut} pick(s) that repeated a line or another scene.` });
+    segments.splice(0, segments.length, ...kept);
+  }
   if (!segments.length) throw new Error("The AI didn't pick any usable moments. Try again or try another AI.");
   // v3: every scene needs a name. Clips the AI left unnamed get a second, focused pass
   // (hand-overs and thank-yous around each clip, and the names shown on screen).
@@ -723,7 +825,7 @@ Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:
     }
   }
 
-  const total = segments.reduce((a, s) => a + s.end - s.start, 0);
+  const total = segments.reduce((a, s) => a + partsLength(s), 0);
   update({ log: `Picked ${segments.length} moment${segments.length > 1 ? "s" : ""}, ${Math.round(total)} s in all.` });
   // the topics come back with a whole-video pick; a pick inside topics keeps the list as it is
   const topics = chosen.length ? null : tidyTopics(d.topics, p.duration);
@@ -789,7 +891,10 @@ const SPEAKER_RULES = `- Who is speaking: work it out from the transcript (the m
   - "Thank you, X" / "Thanks, X" right after an answer CLOSES X's turn: X is the person who was speaking BEFORE it, not the next one.
   - Self-introductions ("I'm Priya from GXS") and references to earlier answers ("building on what Shailesh said": the person saying it is NOT Shailesh) also tell you.
   - Use the full name and role/company when the transcript or the on-screen text gives them (for example "Shailesh Baidwan, Group President, Maya Group"). Name cards on slides list a name with the role under it.
-  - Never invent a name or role. Correct obvious transcription mistakes in names using the on-screen spelling.`;
+  - Never invent a name or role. Correct obvious transcription mistakes in names using the on-screen spelling.
+  - ALWAYS the FULL name (first AND last name), exactly as the on-screen name card spells it. The transcript often has only a first name ("Prasanna", "thanks, Jan"): find that person's full name in the on-screen text ("Prasanna Varadharajan") and use it.
+  - The designation is the person's official JOB TITLE as on their name card or as introduced ("Managing Director", "Chief Executive Officer", "Global Head of Compliance"), never a description of what they do ("runs the Singapore business" is NOT a title). Then the organisation's name as written ("Pine Labs", "Toss Bank").
+  - Write it as "Full name, Designation, Organisation". If the title isn't known, "Full name, Organisation".`;
 
 // The text shown on screen (slides, name captions), read once per video and kept: it gives full
 // names and roles that talks rarely say out loud. Empty when the video shows none.
@@ -825,7 +930,7 @@ async function screenText(p, update = () => {}) {
   }
   // the pieces that look like people (a name with a role/company), the most often seen first
   const useful = blocks
-    .filter((b) => b.text.split(",").length >= 2 || /\b(CEO|CTO|CFO|COO|founder|president|director|head|manager|officer|advisor|adviser|governor|minister|partner|chair|professor|lead|vice|senior|chief|moderator|host)\b/i.test(b.text))
+    .filter((b) => b.text.split(",").length >= 2 || /^[A-Z][\w'’.-]+( [A-Z][\w'’.-]+){1,3}$/.test(b.text.trim()) || /\b(CEO|CTO|CFO|COO|founder|president|director|head|manager|officer|advisor|adviser|governor|minister|partner|chair|professor|lead|vice|senior|chief|moderator|host)\b/i.test(b.text))
     .sort((a, b) => b.n - a.n)
     .slice(0, 50);
   if (!useful.length) return "";
@@ -909,10 +1014,11 @@ export async function findClipSpeakers(p, { engine, ollamaModel }, update) {
 Video: ${p.title}
 
 Clips:
-${short.segments.map((s, k) => `Clip ${k + 1} (${hms(s.start)}-${hms(s.end)}): ${SAYS(cues, s).slice(0, 500)}`).join("\n")}
+${short.segments.map((s, k) => `Clip ${k + 1} (${hms(s.start)}-${hms(s.end)})${s.speaker ? ` [current guess: ${s.speaker}]` : ""}: ${SAYS(cues, s).slice(0, 500)}`).join("\n")}
 
 Rules:
-- One entry per clip, in order (${short.segments.length} in all): "Full name, role, company" (for example "Priya Raman, Head of Risk, GXS Bank"), as much of it as is known.
+- One entry per clip, in order (${short.segments.length} in all): "Full name, Designation, Organisation" (for example "Priya Raman, Head of Risk, GXS Bank"), as complete as the transcript and the on-screen text allow.
+- A clip may come with a current guess: keep the same person, but complete it (full name, official title, organisation) when you can; correct it only when the transcript clearly shows someone else is speaking.
 - Look at what is said just BEFORE and just AFTER each clip in the full transcript: the hand-over before it and the "thank you" after it.
 ${SPEAKER_RULES}
 - "" when it is not clear.
@@ -926,13 +1032,30 @@ Reply with ONLY one JSON object: {"speakers": ["...", "..."]}`;
   const d = parseJson(await askAI({ engine, ollamaModel }, prompt, { type: "object", additionalProperties: false, required: ["speakers"], properties: { speakers: { type: "array", items: { type: "string" } } } }, (m) => update({ log: m })));
   let n = 0;
   const segments = short.segments.map((s, k) => {
-    const name = String(d.speakers?.[k] || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    const name = String(d.speakers?.[k] || "").replace(/\s+/g, " ").trim().slice(0, 160);
     if (!name || name === s.speaker) return s;
     n += 1;
     return { ...s, speaker: name };
   });
   update({ log: `Named the speaker in ${n} clip${n === 1 ? "" : "s"}.` });
   return { ...short, segments };
+}
+
+// v3: how complete a speaker name is: the full name (2+ words) counts most, then a title and an
+// organisation ("Prasanna Varadharajan, Pine Labs" beats "Prasanna, Singapore Business, Pine Labs")
+export function completeness(sp) {
+  const [name = "", ...rest] = String(sp || "").split(",").map((x) => x.trim());
+  return (name.split(/\s+/).filter(Boolean).length >= 2 ? 3 : name ? 1 : 0) + Math.min(2, rest.filter(Boolean).length);
+}
+export const incompleteName = (sp) => completeness(sp) < 5;
+// "Prasanna, Managing Director, Pine Labs" + on-screen "Prasanna Varadharajan" → the full name;
+// only when the on-screen text has exactly one full name starting with that first name
+export function fullNameOnScreen(sp, screen) {
+  const [name, ...rest] = String(sp || "").split(",").map((x) => x.trim());
+  if (!name || name.split(/\s+/).length >= 2 || !screen) return "";
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const found = new Set([...screen.matchAll(new RegExp(`\\b${esc}((?: [A-Z][\\w'’.-]+){1})`, "g"))].map((m) => `${name}${m[1]}`.replace(/ (Head|Chief|Global|Group|Managing|Senior|Vice|Founder|CEO|CTO|Lead|Director|APAC|Asia)\b.*$/, "")).filter((x) => x.split(" ").length >= 2));
+  return found.size === 1 ? [[...found][0], ...rest].filter(Boolean).join(", ") : "";
 }
 
 // v3: before rendering, who speaks in each line and scene and where they sit, so the screen can
@@ -970,17 +1093,33 @@ export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   };
   let n = byVoice();
   if (n) update({ log: `Named ${n} by voice.` });
-  const left = items.filter((it) => !it.speaker);
+  // v3: names that are incomplete (first name only, or no title/organisation) go to the AI too,
+  // with the current guess, and are only replaced by a more complete name for the same person
+  const left = items.filter((it) => !it.speaker || incompleteName(it.speaker));
+  const before = new Map(left.map((it) => [it, it.speaker]));
   for (let k = 0; k < left.length; k += MAX_SCENES) {
     const part = left.slice(k, k + MAX_SCENES);
     update({ step: "The AI is naming who speaks…", progress: 0.35 });
     try {
       const named = await findClipSpeakers({ ...p, short: { ...short, segments: part.map((it) => ({ start: it.start, end: it.end })) } }, { engine, ollamaModel }, update);
-      named.segments.forEach((x, j) => x.speaker && (part[j].speaker = x.speaker));
+      named.segments.forEach((x, j) => {
+        const old = before.get(part[j]) || "";
+        if (x.speaker && (!old || completeness(x.speaker) > completeness(old))) part[j].speaker = x.speaker;
+      });
     } catch (e) {
       update({ log: `The AI couldn't name them (${e.message}).` });
     }
   }
+  // a first name only: the full name from the on-screen name cards, when exactly one matches
+  const screen = await screenText(p, () => {});
+  let fixed = 0;
+  for (const it of items) {
+    const full = it.speaker && fullNameOnScreen(it.speaker, screen);
+    if (full) (it.speaker = full), (fixed += 1);
+  }
+  if (fixed) update({ log: `Completed ${fixed} name(s) from the on-screen name cards.` });
+  const better = items.filter((it) => before.has(it) && before.get(it) && it.speaker !== before.get(it)).length;
+  if (better) update({ log: `Completed or corrected ${better} incomplete name(s).` });
   n = byVoice();
   if (n) update({ log: `Named ${n} more by voice.` });
   update({ step: "Finding where each speaker sits", progress: 0.6 });
@@ -999,12 +1138,14 @@ export async function checkSpeakers(p, { engine, ollamaModel }, update) {
     check.items[it.id] = { t: it.start + mid, x: tr.x[j] ?? 0.5, y: Number.isFinite(tr.y) ? tr.y : 0.4, fw: Number.isFinite(tr.fw) ? tr.fw : 0.06, wide: !!tr.wide, voice: main[k], start: it.start, end: it.end };
   });
   const nameOf = Object.fromEntries(items.map((it) => [it.id, it.speaker || ""]));
+  const changed = new Set(items.filter((it) => before.has(it) && it.speaker && it.speaker !== before.get(it)).map((it) => it.id));
+  for (const it of items) if (fixed && it.speaker) changed.add(it.id);
   const followed = items.filter((it, k) => !tracks[k]?.wide).length;
   update({ log: `Named ${items.filter((it) => it.speaker).length} of ${items.length}; the camera follows the speaker in ${followed}.` });
   return {
     ...short,
-    quotes: short.quotes.map((q) => (!q.speaker && nameOf[q.id] ? { ...q, speaker: nameOf[q.id] } : q)),
-    segments: short.segments.map((s) => (!s.speaker && nameOf[s.id] ? { ...s, speaker: nameOf[s.id] } : s)),
+    quotes: short.quotes.map((q) => ((!q.speaker || changed.has(q.id)) && nameOf[q.id] ? { ...q, speaker: nameOf[q.id] } : q)),
+    segments: short.segments.map((s) => ((!s.speaker || changed.has(s.id)) && nameOf[s.id] ? { ...s, speaker: nameOf[s.id] } : s)),
     speakerCheck: check,
   };
 }
@@ -1174,7 +1315,12 @@ async function renderClipPiece({ video, info, it, W, H, look, track, out, framin
   const args = ["-y", "-v", "error", "-ss", s.start.toFixed(3), "-t", dur.toFixed(3), "-i", video];
   if (it.voiceWav) args.push("-i", it.voiceWav);
   const f = [clipVideo("0:v", "v", framing || look.framing, W, H, track, speakerZoom(look.zoom, track, info, framing === "split" && W > H ? W - even(W * 0.6) : W, framing === "split" && W <= H ? H - Math.round((H * 0.42) / 2) * 2 : H))];
-  const fadeV = `[v]${grade ? `${grade},` : ""}fade=t=in:st=0:d=0.12,fade=t=out:st=${Math.max(0, dur - 0.12).toFixed(3)}:d=0.12[vo]`;
+  // v3: no dip to black at a cut inside a scene (between its parts); a quick sound fade only
+  const fin = it.seg.cont ? "" : "fade=t=in:st=0:d=0.12,";
+  const fout = it.seg.more ? "" : `fade=t=out:st=${Math.max(0, dur - 0.12).toFixed(3)}:d=0.12,`;
+  const ain = it.seg.cont ? 0.03 : 0.08;
+  const aout = it.seg.more ? 0.03 : 0.15;
+  const fadeV = `[v]${grade ? `${grade},` : ""}${fin}${fout}null[vo]`;
   f.push(fadeV);
   const clipA = info.hasAudio ? `[0:a]aresample=48000,aformat=channel_layouts=stereo` : `anullsrc=r=48000:cl=stereo`;
   if (it.voiceWav) {
@@ -1183,9 +1329,9 @@ async function renderClipPiece({ video, info, it, W, H, look, track, out, framin
     const lo = look.underVoice;
     f.push(`${clipA},volume='if(lt(t,${v.toFixed(3)}),${lo},min(1,${lo}+(1-${lo})*(t-${v.toFixed(3)})/0.6))':eval=frame,apad[ca]`);
     f.push(`[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.5,adelay=100|100,apad[va]`);
-    f.push(`[ca][va]amix=inputs=2:duration=longest:normalize=0,afade=t=in:st=0:d=0.08,afade=t=out:st=${Math.max(0, dur - 0.15).toFixed(3)}:d=0.15[ao]`);
+    f.push(`[ca][va]amix=inputs=2:duration=longest:normalize=0,afade=t=in:st=0:d=${ain},afade=t=out:st=${Math.max(0, dur - aout).toFixed(3)}:d=${aout}[ao]`);
   } else {
-    f.push(`${clipA},apad,afade=t=in:st=0:d=0.08,afade=t=out:st=${Math.max(0, dur - 0.15).toFixed(3)}:d=0.15[ao]`);
+    f.push(`${clipA},apad,afade=t=in:st=0:d=${ain},afade=t=out:st=${Math.max(0, dur - aout).toFixed(3)}:d=${aout}[ao]`);
   }
   args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
   await run("ffmpeg", args);
@@ -1674,11 +1820,23 @@ export async function renderShort(p, dir, update, opts = {}) {
   // quoteMax seconds, by priority), each with its flag; then the key-point scenes, minus any
   // that repeat those lines.
   const placed = placeQuotes(short.quotes, cues, look.quoteMax);
-  const quoteClips = placed.quotes.filter((q) => q.use).sort((x, y) => TAGS.indexOf(x.kind) - TAGS.indexOf(y.kind)).map((q) => ({ ...segment({ start: q.start, end: q.end, speaker: q.speaker }, p.duration), flag: q.kind }));
+  const quoteClips = placed.quotes.filter((q) => q.use).sort((x, y) => TAGS.indexOf(x.kind) - TAGS.indexOf(y.kind)).map((q) => ({ ...segment({ id: q.id, start: q.start, end: q.end, parts: q.parts, speaker: q.speaker }, p.duration), flag: q.kind }));
   const missed = placed.quotes.filter((q) => q.start === null);
   if (short.quotes.some((q) => q.text)) update({ log: `Lines: ${quoteClips.length} of ${short.quotes.filter((q) => q.text).length} play (${placed.seconds} s)${missed.length ? `; ${missed.length} not found in the subtitles` : ""}.` });
-  const scenes = short.segments.filter((s) => !quoteClips.some((q) => Math.min(q.end, s.end) - Math.max(q.start, s.start) > 0.5 * (s.end - s.start)));
-  if (scenes.length < short.segments.length) update({ log: `Left out ${short.segments.length - scenes.length} scene(s) that repeat a line.` });
+  // v3: no moment plays twice: the times the lines use, and each earlier scene's, are cut out of
+  // the scenes (a scene with too little left is left out)
+  const taken = usedRanges(quoteClips);
+  const scenes = [];
+  let trimmed = 0;
+  for (const s of short.segments) {
+    const c = clearOf(s, taken);
+    if (!c) continue;
+    if (c !== s) trimmed += 1;
+    scenes.push(c);
+    taken.push(...usedRanges([c]));
+  }
+  if (scenes.length < short.segments.length) update({ log: `Left out ${short.segments.length - scenes.length} scene(s) that repeat a line or another scene.` });
+  if (trimmed) update({ log: `Cut the repeated part out of ${trimmed} scene(s).` });
   if (!quoteClips.length && !scenes.length) throw new Error("Nothing to show: add lines or scenes.");
 
   // 1. Timeline: the style's opener, cards and clips in order, the closer; voice-overs are
@@ -1694,8 +1852,9 @@ export async function renderShort(p, dir, update, opts = {}) {
     ...(withMontage("openerShow") ? [{ kind: "montage", len: montageLen }] : []),
     ...(look.introCards ? short.intro : []).map((c) => ({ kind: "card", card: c, text: c.voiceText })),
     ...(short.speakersCard?.on && short.speakersCard.people.some((x) => x.include && x.speaker) ? [{ kind: "speakers", len: short.speakersCard.seconds }] : []),
-    ...quoteClips.map((s) => ({ kind: "clip", seg: s, text: "" })),
-    ...scenes.map((s) => ({ kind: "clip", seg: s, text: s.audio === "voice" ? s.voiceText : "" })),
+    // v3: a scene or line in several parts plays them back to back
+    ...quoteClips.flatMap(playPieces).map((s) => ({ kind: "clip", seg: s, text: "" })),
+    ...scenes.flatMap((s) => playPieces(s).map((x) => ({ kind: "clip", seg: x, text: s.audio === "voice" && !x.cont ? s.voiceText : "" }))),
     ...(look.outroCards ? short.outro : []).map((c) => ({ kind: "card", card: c, text: c.voiceText })),
     ...(withMontage("closerShow") ? [{ kind: "montage", len: montageLen }] : []),
     ...(reveal("closerShow") && st.closer !== "none" && (look.endLogo || meta.endText) ? [{ kind: "closer", len: st.closerSeconds }] : []),
@@ -1927,7 +2086,7 @@ export async function previewStyle(p, dir, look) {
   const seg = short.segments[0];
   if (!seg) throw new Error("Add a clip first: the preview uses the first one.");
   const st = resolveStyle(short.look);
-  const clip = { ...seg, end: Math.min(seg.end, seg.start + 5), audio: "clip", voiceText: "" };
+  const clip = { ...seg, end: Math.min(seg.parts?.[0]?.end || seg.end, seg.start + 5), parts: [], audio: "clip", voiceText: "" };
   const outDir = path.join(dir, "previews", `style-${Date.now()}`);
   try {
     await renderShort({ ...p, short: { ...short, intro: [], outro: [], quotes: [], segments: [clip], speakersCard: null, look: { ...short.look, openerShow: "reveal", closerShow: "reveal" } } }, dir, () => {}, { outDir });

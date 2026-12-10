@@ -121,6 +121,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const [saved, setSaved] = useState("saved");
   const [job, setJob] = useState(null);
   const [busy, setBusy] = useState("");
+  const [linesInfo, setLinesInfo] = useState({ seconds: 0, ranges: [] }); // v3: what the lines first use
   const [lang, setLang] = useState("");
   const [seconds, setSeconds] = useState(45);
   const [focus, setFocus] = useState("");
@@ -139,6 +140,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const saveTimer = useRef(null);
   const latest = useRef(null);
   const stopAt = useRef(null);
+  const queue = useRef([]); // v3: the next parts of a scene cut into parts
 
   async function load() {
     try {
@@ -221,7 +223,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   }
   async function draft() {
     if (short.segments.length && !confirm("Replace the current clips and card text with the AI's picks? Logos and pictures you added are kept.")) return;
-    const ok = await runJob("draft", `/api/shorts3/${id}/draft`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, seconds, focus, mode, topicIds: topicIds.filter((t) => p.topics?.some((x) => x.id === t)) });
+    const ok = await runJob("draft", `/api/shorts3/${id}/draft`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, seconds, focus, mode, cuts: !!look.pickCuts, topicIds: topicIds.filter((t) => p.topics?.some((x) => x.id === t)) });
     if (ok) setNotice("The AI picked the moments. Check each clip, then make the Short.");
   }
   async function render() {
@@ -260,8 +262,10 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   function playClip(s) {
     const v = videoRef.current;
     if (!v) return;
-    v.currentTime = s.start;
-    stopAt.current = s.end;
+    const parts = s.parts?.length >= 2 ? s.parts : [s];
+    queue.current = parts.slice(1);
+    v.currentTime = parts[0].start;
+    stopAt.current = parts[0].end;
     v.play().catch(() => {});
   }
   useEffect(() => {
@@ -269,8 +273,14 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     if (!v) return;
     const tick = () => {
       if (stopAt.current != null && v.currentTime >= stopAt.current) {
-        v.pause();
-        stopAt.current = null;
+        const next = queue.current.shift();
+        if (next) {
+          v.currentTime = next.start;
+          stopAt.current = next.end;
+        } else {
+          v.pause();
+          stopAt.current = null;
+        }
       }
     };
     v.addEventListener("timeupdate", tick);
@@ -280,8 +290,8 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const total = useMemo(() => {
     if (!short) return 0;
     const cards = [...(short.look?.introCards !== false ? short.intro : []), ...(short.look?.outroCards !== false ? short.outro : [])].reduce((a, c) => a + c.seconds, 0);
-    return cards + short.segments.reduce((a, s) => a + (s.end - s.start), 0) + (short.quotes?.length ? short.look?.quoteMax || 20 : 0);
-  }, [short]);
+    return cards + short.segments.reduce((a, s) => a + plen(s), 0) + linesInfo.seconds;
+  }, [short, linesInfo]);
 
   if (!p || !short) return <p className="hint">Loading…</p>;
   const whisperOk = whisper.installed && whisper.model;
@@ -388,11 +398,19 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
           <select value={look.sceneMax || 12} onChange={(e) => setLook("sceneMax", Number(e.target.value))} disabled={!!busy} title="The longest a scene may be: the AI picks shorter moments, and cuts longer ones at a sentence">
             {[6, 8, 10, 12, 15, 20, 25].map((n) => <option key={n} value={n}>Scenes up to {n} s</option>)}
           </select>
+          <label className="check tight qcutpick" title="Let the AI cut out filler inside a scene (it joins 2-3 parts of the same answer). Off: each scene is one unbroken piece.">
+            <input type="checkbox" checked={!!look.pickCuts} onChange={(e) => setLook("pickCuts", e.target.checked)} disabled={!!busy} /> Cuts inside scenes
+          </label>
           <input className="grow" value={focus} onChange={(e) => setFocus(e.target.value)} disabled={!!busy} placeholder="Optional: what it should be about (e.g. the Mulai pitch, the fraud numbers)" />
           <button className="sm" onClick={draft} disabled={!!busy || !p.transcript}>
             <Icon name="sparkle" /> {busy === "draft" ? "Finding moments…" : short.segments.length ? "Pick again" : mode === "summary" ? (topicIds.length ? "Summarize the topic" + (topicIds.length > 1 ? "s" : "") : "Summarize the video") : "Find bold insights"}
           </button>
         </div>
+        {linesInfo.seconds > 0 && (
+          <p className="hint">
+            The length includes your lines first ({linesInfo.seconds.toFixed(1)} s): Pick fills about {Math.max(10, Math.round(seconds - linesInfo.seconds))} s with scenes, and never reuses a moment a line already plays.
+          </p>
+        )}
         {busy === "draft" && job && <JobStatus job={job} />}
       </section>
 
@@ -435,7 +453,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
 
           <SpeakersCard short={short} setShort={setShort} frameUrl={frameUrl} upload={upload} assetUrl={assetUrl} />
 
-          <QuoteLines short={short} setShort={setShort} upload={upload} assetUrl={assetUrl} projectId={id} playClip={playClip} hasTranscript={!!p.transcript} setError={setError} now={now} duration={p.duration} frameUrl={frameUrl} busy={busy} job={job} check={() => runJob("check", `/api/shorts3/${id}/check-speakers`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel })} />
+          <QuoteLines onPlaced={setLinesInfo} short={short} setShort={setShort} upload={upload} assetUrl={assetUrl} projectId={id} playClip={playClip} hasTranscript={!!p.transcript} setError={setError} now={now} duration={p.duration} frameUrl={frameUrl} busy={busy} job={job} check={() => runJob("check", `/api/shorts3/${id}/check-speakers`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel })} />
 
           <ClipEditor
             short={short}
@@ -453,6 +471,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
             setError={setError}
             hasTranscript={!!p.transcript}
             frameUrl={frameUrl}
+            linesInfo={linesInfo}
           />
 
           {CANVAS_CARDS ? (
@@ -819,7 +838,7 @@ const linesIn = (cues, s) => cues.filter((c) => c[1] > s.start + 0.05 && c[0] < 
 // what a clip's captions say: the edited text, or the transcript
 const captionsOf = (cues, s) => s.captionText || linesIn(cues, s).join("\n");
 
-function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projectId, busy, job, runJob, flush, setError, hasTranscript, frameUrl }) {
+function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projectId, busy, job, runJob, flush, setError, hasTranscript, frameUrl, linesInfo = { seconds: 0, ranges: [] } }) {
   const [history, setHistory] = useState([]); // earlier versions of the clips, for Undo
   const [finding, setFinding] = useState(false);
   const [inserting, setInserting] = useState(null); // position with the "add clip here" box open
@@ -893,7 +912,7 @@ function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projec
 
   const aiBusy = aiAt !== null || !!busy;
   const voiced = segs.filter((s) => s.audio === "voice").length;
-  const total = segs.reduce((a, s) => a + s.end - s.start, 0);
+  const total = segs.reduce((a, s) => a + plen(s), 0);
   const named = segs.filter((s) => s.speaker).length;
 
   // Cmd/Ctrl+F opens Find & replace while the Short is on screen.
@@ -924,7 +943,8 @@ function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projec
       <div className="toolbar">
         <div className="stats">
           <span><b>{segs.length}</b>/{MAX_SCENES} scenes</span>
-          <span><b>{fmt(total)}</b> of video</span>
+          <span><b>{fmt(total)}</b> of scenes</span>
+          {linesInfo.seconds > 0 && <span>+ <b>{linesInfo.seconds.toFixed(1)} s</b> lines first = <b>{fmt(total + linesInfo.seconds)}</b></span>}
           {voiced > 0 && <span>{voiced} with voice-over</span>}
           {segs.length > 0 && <span>{named}/{segs.length} speakers named</span>}
         </div>
@@ -950,6 +970,7 @@ function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projec
       <ClipInsert at={0} open={inserting === 0} setOpen={setInserting} blank={blank} find={findMoment} working={busy === "moment" && inserting === 0} disabled={aiBusy} canFind={hasTranscript} full={segs.length >= MAX_SCENES} />
       {segs.map((s, k) => (
         <div key={s.id}>
+          <Overlap s={s} k={k} segs={segs} lines={linesInfo.ranges} />
           <ClipRow
             s={s}
             k={k}
@@ -986,7 +1007,7 @@ function ClipRow({ s, k, n, lines, max, now, play, set, snap, editing, setEditin
   const edited = !!s.captionText && s.captionText !== lines.join("\n");
   const capLines = caps ? caps.split("\n").length : 0;
   const voiceWords = (s.voiceText || "").split(/\s+/).filter(Boolean).length;
-  const fitWords = Math.max(6, Math.round((s.end - s.start) * 2.4));
+  const fitWords = Math.max(6, Math.round(plen(s) * 2.4));
   const [more, setMore] = useState(false);
   if (!editing) {
     return (
@@ -994,7 +1015,7 @@ function ClipRow({ s, k, n, lines, max, now, play, set, snap, editing, setEditin
         <div className="shcliphead">
           <span className="snum">{k + 1}</span>
           <span className="shtimes">{fmt(s.start)} – {fmt(s.end)}</span>
-          <span className="muted">{(s.end - s.start).toFixed(1)} s · {s.audio === "voice" ? "voice-over" : "clip sound"}</span>
+          <span className="muted">{plen(s).toFixed(1)} s{s.parts?.length >= 2 ? ` · ${s.parts.length} parts` : ""} · {s.audio === "voice" ? "voice-over" : "clip sound"}</span>
           <div className="tools">
             <button className="iconbtn" onClick={play} title="Play this clip in the player"><Icon name="play" /></button>
             <button className="iconbtn" onClick={() => onMove(-1)} disabled={k === 0 || aiBusy} title="Move up"><Icon name="up" /></button>
@@ -1023,9 +1044,15 @@ function ClipRow({ s, k, n, lines, max, now, play, set, snap, editing, setEditin
     <article className={`scene shclip${working ? " working" : ""}`}>
       <div className="shcliphead">
         <span className="snum">{k + 1}</span>
-        <TimeBox label="from" value={s.start} max={max} now={now} onChange={(t) => set({ start: t, end: Math.max(t + 0.5, s.end) }, true)} />
-        <TimeBox label="to" value={s.end} max={max} now={now} onChange={(t) => set({ end: Math.max(s.start + 0.5, t) }, true)} />
-        <span className="muted">{(s.end - s.start).toFixed(1)} s</span>
+        {s.parts?.length >= 2 ? (
+          <span className="shtimes">{fmt(s.start)} – {fmt(s.end)}</span>
+        ) : (
+          <>
+            <TimeBox label="from" value={s.start} max={max} now={now} onChange={(t) => set({ start: t, end: Math.max(t + 0.5, s.end) }, true)} />
+            <TimeBox label="to" value={s.end} max={max} now={now} onChange={(t) => set({ end: Math.max(s.start + 0.5, t) }, true)} />
+          </>
+        )}
+        <span className="muted">{plen(s).toFixed(1)} s</span>
         <div className="tools">
           <button className="iconbtn" onClick={play} title="Play this clip in the player"><Icon name="play" /></button>
           <button className="iconbtn" onClick={() => onMove(-1)} disabled={k === 0 || aiBusy} title="Move up"><Icon name="up" /></button>
@@ -1038,6 +1065,7 @@ function ClipRow({ s, k, n, lines, max, now, play, set, snap, editing, setEditin
         </div>
       </div>
       {s.note && <p className="hint shnote">AI: {s.note}</p>}
+      <PartsEditor x={s} max={max} now={now} play={play} onChange={(part) => set({ ...part, captionText: "" }, true)} />
 
       <div className="field shcaps">
         <label>
@@ -1482,6 +1510,81 @@ function ShowPick({ k, look, setLook, short }) {
   );
 }
 
+// v3: how long a scene or line plays: its parts added up (the gaps between them are cut out)
+const plen = (x) => (x?.parts?.length >= 2 ? x.parts.reduce((a, p) => a + p.end - p.start, 0) : (x?.end ?? 0) - (x?.start ?? 0));
+
+// v3: a scene or line cut into parts. "Cut" splits it in two (at the player's time if inside,
+// else the middle); trim the parts' edges to leave out what's said in between.
+function PartsEditor({ x, max, now, play, onChange, onlySplit = false }) {
+  const parts = x.parts?.length >= 2 ? x.parts : null;
+  const split = () => {
+    const at = now > x.start + 0.6 && now < x.end - 0.6 ? now : (x.start + x.end) / 2;
+    onChange({ parts: [{ start: x.start, end: at }, { start: at, end: x.end }] });
+  };
+  if (!parts) {
+    return (
+      <button className="ghost xs qcut" onClick={split} title="Cut into parts, to leave out a section in between (splits at the player's time, or the middle)">
+        ✂ Cut into parts
+      </button>
+    );
+  }
+  if (onlySplit) return null;
+  const save = (list) => {
+    const clean = list.filter((p) => p.end > p.start + 0.4).sort((a, b) => a.start - b.start);
+    if (clean.length >= 2) onChange({ parts: clean, start: clean[0].start, end: clean[clean.length - 1].end });
+    else onChange({ parts: [], start: (clean[0] || x).start, end: (clean[0] || x).end });
+  };
+  const setP = (k, part) => save(parts.map((p, j) => (j === k ? { ...p, ...part } : p)));
+  return (
+    <div className="qparts">
+      <div className="qpartshead">
+        <b>✂ {parts.length} parts</b>
+        <span className="muted">{plen({ parts }).toFixed(1)} s play · {(x.end - x.start - plen({ parts })).toFixed(1)} s cut out</span>
+        {play && <button className="ghost xs" onClick={play} title="Play the parts back to back"><Icon name="play" /> Play</button>}
+      </div>
+      {parts.map((p, k) => (
+        <div key={k} className="qpart">
+          <span className="muted">Part {k + 1}</span>
+          <TimeBox label="from" value={p.start} max={max} now={now} onChange={(t) => setP(k, { start: t, end: Math.max(t + 0.5, p.end) })} />
+          <TimeBox label="to" value={p.end} max={max} now={now} onChange={(t) => setP(k, { end: Math.max(p.start + 0.5, t) })} />
+          <span className="muted">{(p.end - p.start).toFixed(1)} s</span>
+          {k < parts.length - 1 && parts[k + 1].start - p.end > 0.05 && <span className="qgap">✂ {(parts[k + 1].start - p.end).toFixed(1)} s cut</span>}
+          {k < parts.length - 1 && parts[k + 1].start - p.end <= 0.05 && <span className="hint">no gap yet: move this end or the next start</span>}
+          <button className="iconbtn danger" onClick={() => save(parts.filter((_, j) => j !== k))} title="Remove this part"><Icon name="trash" /></button>
+        </div>
+      ))}
+      <div className="row tightrow">
+        <button className="ghost xs" onClick={() => { const l = parts[parts.length - 1]; save([...parts, { start: Math.min(max || Infinity, l.end + 1), end: Math.min(max || Infinity, l.end + 4) }]); }} disabled={parts.length >= 8}>
+          <Icon name="plus" size={12} /> Add part
+        </button>
+        <button className="ghost xs" onClick={() => save([{ start: parts[0].start, end: parts[parts.length - 1].end }])} title="Back to one piece, from the first part's start to the last part's end">
+          <Icon name="undo" /> Join back
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// v3: a scene that plays a moment a line (or an earlier scene) already plays: that part is cut
+// out when the Short is made, so nothing plays twice
+const KIND_NAME = { bold: "Bold", fresh: "Fresh", insightful: "Insightful" };
+function Overlap({ s, k, segs, lines }) {
+  const mine = s.parts?.length >= 2 ? s.parts : [s];
+  const over = (r) => mine.reduce((a, x) => a + Math.max(0, Math.min(x.end, r.end) - Math.max(x.start, r.start)), 0);
+  const hits = [
+    ...lines.map((r) => [over(r), `a ${KIND_NAME[r.kind] || ""} line`]),
+    ...segs.slice(0, k).flatMap((o, j) => (o.parts?.length >= 2 ? o.parts : [o]).map((r) => [over(r), `scene ${j + 1}`])),
+  ].filter(([d]) => d > 0.3);
+  if (!hits.length) return null;
+  const d = hits.reduce((a, [x]) => a + x, 0);
+  const left = plen(s) - d;
+  return (
+    <p className="hint warn qover">
+      ⚠ {d.toFixed(1)} s of this scene repeats {[...new Set(hits.map(([, w]) => w))].join(" and ")}: {left >= 2.5 ? `that part is cut out when the Short is made (${left.toFixed(1)} s left)` : "it will be left out of the Short"}. Change its times to use a different moment.
+    </p>
+  );
+}
+
 function StrapPreview({ look, preview }) {
   const [img, setImg] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -1572,6 +1675,7 @@ function SpeakersCard({ short, setShort, frameUrl, upload, assetUrl }) {
       </div>
       {c.people.length > 0 && (
         <>
+          {!c.on && <p className="hint warn qspkoff">This card is <b>off</b>: it is not in the video. Tick <b>Speakers card</b> above to put it in (before the clips). The photos are still used by the speaker montage if you pick it.</p>}
           <p className="muted qspkcount">{included} of {c.people.length} on the card{included > 6 ? " (the first 6 fit)" : ""}</p>
           <div className="qspklist">
             {c.people.map((x, i) => (
@@ -1627,18 +1731,23 @@ const KINDS = [
   ["fresh", "Fresh", "#22C55E", "FRESH"],
   ["insightful", "Insightful", "#0EA5E9", "INSIGHTFUL"],
 ];
-function QuoteLines({ short, setShort, upload, assetUrl, projectId, playClip, hasTranscript, setError, now, duration, frameUrl, busy, job, check }) {
+function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, playClip, hasTranscript, setError, now, duration, frameUrl, busy, job, check }) {
   const look = short.look;
   const quotes = short.quotes || [];
   const max = look.quoteMax || 20;
   const [found, setFound] = useState({});
-  const key = JSON.stringify([quotes.map((q) => [q.id, q.kind, q.text, q.refined, q.off, q.start, q.end]), max]);
+  const key = JSON.stringify([quotes.map((q) => [q.id, q.kind, q.text, q.refined, q.off, q.start, q.end, q.parts]), max]);
   useEffect(() => {
     if (!quotes.some((q) => q.text) || !hasTranscript) return setFound({});
     const t = setTimeout(() => {
       api
         .post(`/api/shorts3/${projectId}/match-quotes`, { quotes, max })
-        .then((r) => setFound({ ...Object.fromEntries(r.quotes.map((q, k) => [quotes[k]?.id, q])), seconds: r.seconds }))
+        .then((r) => {
+          setFound({ ...Object.fromEntries(r.quotes.map((q, k) => [quotes[k]?.id, q])), seconds: r.seconds });
+          // the times the shown lines use, so the scenes can count them and avoid them
+          const used = r.quotes.filter((q) => q.use);
+          onPlaced?.({ seconds: r.seconds || 0, ranges: used.flatMap((q) => (q.parts?.length >= 2 ? q.parts : [{ start: q.start, end: q.end }]).map((x) => ({ ...x, kind: q.kind }))) });
+        })
         .catch((e) => setError(e.message));
     }, 500);
     return () => clearTimeout(t);
@@ -1655,8 +1764,8 @@ function QuoteLines({ short, setShort, upload, assetUrl, projectId, playClip, ha
     : m.start === null ? ["miss", q.refined ? "refined text not found: only delete words, or Undo edit" : "not found in the subtitles"]
     : q.off ? ["off", "not shown"]
     : m.use ? ["use", "in the video"]
-    : m.end - m.start > max ? ["skip", `too long: ${(m.end - m.start).toFixed(1)} s, the limit is ${max} s`]
-    : m.use && m.end - m.start > (look.sceneMax || 12) + 0.05 ? ["use", `in the video · longer than ${look.sceneMax || 12} s: shorten it?`]
+    : plen(m) > max ? ["skip", `too long: ${plen(m).toFixed(1)} s, the limit is ${max} s`]
+    : m.use && plen(m) > (look.sceneMax || 12) + 0.05 ? ["use", `in the video · longer than ${look.sceneMax || 12} s: shorten it?`]
     : ["skip", `no room: ${max} s used by the lines above`];
   const shown = quotes.filter((q) => found[q.id]?.use).length;
   return (
@@ -1725,8 +1834,8 @@ function QuoteLines({ short, setShort, upload, assetUrl, projectId, playClip, ha
                   <button className="iconbtn danger" onClick={() => remove(q.id)} title="Delete this line"><Icon name="trash" /></button>
                   <div className="qmeta">
                     {m && m.start !== null && (
-                      <button className="ghost xs" onClick={() => playClip({ start: m.start, end: m.end })} title="Play it in the player">
-                        <Icon name="play" /> {(m.end - m.start).toFixed(1)} s
+                      <button className="ghost xs" onClick={() => playClip({ start: m.start, end: m.end, parts: q.parts })} title="Play it in the player">
+                        <Icon name="play" /> {plen({ ...m, parts: q.parts }).toFixed(1)} s
                       </button>
                     )}
                     <span className="qstate">{label}</span>
@@ -1737,11 +1846,15 @@ function QuoteLines({ short, setShort, upload, assetUrl, projectId, playClip, ha
                       <input className="qspeaker" value={q.speaker || ""} onChange={(e) => change(q.id, { speaker: e.target.value })} placeholder="Who speaks: Name, role, company (Check speakers fills it)" />
                     </div>
                   )}
-                  {m && m.start !== null && (
+                  {m && m.start !== null && q.parts?.length >= 2 && (
+                    <PartsEditor x={{ ...m, parts: q.parts }} max={duration} now={now} play={() => playClip({ parts: q.parts, start: m.start, end: m.end })} onChange={(part) => change(q.id, part.parts.length ? { parts: part.parts, refined: "", start: null, end: null } : { parts: [], refined: "", start: part.start, end: part.end })} />
+                  )}
+                  {m && m.start !== null && !(q.parts?.length >= 2) && (
                     <div className="qtimes">
                       <TimeBox label="Start" value={m.start} max={duration} now={now} onChange={(t) => change(q.id, { refined: "", start: t, end: Math.max(t + 0.5, m.end) })} />
                       <TimeBox label="End" value={m.end} max={duration} now={now} onChange={(t) => change(q.id, { refined: "", start: m.start, end: Math.max(m.start + 0.5, t) })} />
                       <span className="muted">{(m.end - m.start).toFixed(1)} s</span>
+                      <PartsEditor x={m} max={duration} now={now} onlySplit onChange={(part) => change(q.id, { parts: part.parts, refined: "", start: null, end: null })} />
                     </div>
                   )}
                   {(m?.said || q.refined) && (
@@ -1749,9 +1862,9 @@ function QuoteLines({ short, setShort, upload, assetUrl, projectId, playClip, ha
                       <small>
                         Refined text: what plays. Change the times above, or delete words from the start or end here{m?.edited ? " · edited" : ""}
                       </small>
-                      <textarea rows={3} value={q.refined || m?.said || ""} onChange={(e) => change(q.id, { refined: e.target.value, start: null, end: null })} />
+                      <textarea rows={3} value={q.refined || m?.said || ""} readOnly={q.parts?.length >= 2} title={q.parts?.length >= 2 ? "Cut into parts: change the parts' times above" : ""} onChange={(e) => change(q.id, { refined: e.target.value, start: null, end: null, parts: [] })} />
                       {m?.edited && (
-                        <button className="ghost xs" onClick={() => change(q.id, { refined: "", start: null, end: null })} title="Back to the whole line as found: times and refined text">
+                        <button className="ghost xs" onClick={() => change(q.id, { refined: "", start: null, end: null, parts: [] })} title="Back to the whole line as found: times and refined text">
                           <Icon name="undo" /> Undo edit
                         </button>
                       )}
