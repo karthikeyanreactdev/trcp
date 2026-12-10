@@ -19,7 +19,7 @@ import { spawn } from "node:child_process";
 import { run, probe, duration, concatCopy, concatAudio } from "./ffmpeg.js";
 import { compactSrt, parseSrt, secondsToTs, tsToSeconds } from "./srt.js";
 import { synthesize, ownPaceVoice } from "./tts.js";
-import { findFaces } from "./render.js";
+import { findFaces, findVoices } from "./render.js";
 import { runOllama } from "./ollama.js";
 import { runCli } from "./cli.js";
 import { streamFinal, textOf } from "./script.js";
@@ -91,6 +91,14 @@ export const DEFAULT_LOOK = {
   // Caption word highlight: the word being said lights up (none | color | pop).
   wordHighlight: "none",
   highlightColor: "#FFD400",
+  // Caption background: the style's own | box (always) | none (outlined text), its colour and
+  // opacity ("" / null = the style's), and where captions sit (0 = auto, else % from the top).
+  captionBg: "style",
+  captionBgColor: "",
+  captionBgOpacity: null,
+  captionPos: 0,
+  // The closer's background colour ("" = the style's).
+  closerBgColor: "",
   // Background music under the whole Short, quieter while someone talks.
   music: true,
   musicMood: "auto", // auto (the style's) | upbeat | news | corporate | calm | file
@@ -180,6 +188,12 @@ export function tidyShort(short = {}, total = Infinity) {
   look.outroCards = look.outroCards !== false;
   if (!["none", "color", "pop"].includes(look.wordHighlight)) look.wordHighlight = "none";
   if (!/^#[0-9a-f]{6}$/i.test(look.highlightColor || "")) look.highlightColor = "#FFD400";
+  if (!["style", "box", "none"].includes(look.captionBg)) look.captionBg = "style";
+  if (!/^#[0-9a-f]{6}$/i.test(look.captionBgColor || "")) look.captionBgColor = "";
+  look.captionBgOpacity = look.captionBgOpacity === null || look.captionBgOpacity === undefined || look.captionBgOpacity === "" || !Number.isFinite(Number(look.captionBgOpacity)) ? null : Math.max(0, Math.min(100, Math.round(Number(look.captionBgOpacity))));
+  look.captionPos = Math.max(0, Math.min(90, Math.round(Number(look.captionPos) || 0)));
+  if (look.captionPos && look.captionPos < 10) look.captionPos = 10;
+  if (!/^#[0-9a-f]{6}$/i.test(look.closerBgColor || "")) look.closerBgColor = "";
   if (!["auto", "upbeat", "news", "corporate", "calm", "file"].includes(look.musicMood)) look.musicMood = "auto";
   look.musicFile = String(look.musicFile || "").replace(/\.\.+/g, "").slice(0, 200);
   look.musicVolume = Math.max(0, Math.min(1, Number.isFinite(Number(look.musicVolume)) ? Number(look.musicVolume) : 0.35));
@@ -282,7 +296,14 @@ export function createShortsStore(root) {
     },
     setShort(id, short) {
       const p = load(id);
-      p.short = tidyShort(short, p.duration);
+      const { topics, ...rest } = short || {};
+      if (Array.isArray(topics)) p.topics = topics;
+      p.short = tidyShort(rest, p.duration);
+      return view(save(p));
+    },
+    setTopics(id, topics) {
+      const p = load(id);
+      p.topics = topics;
       return view(save(p));
     },
     // Images and logos are saved into the project folder; the edit refers to them by name.
@@ -318,6 +339,54 @@ export function createShortsStore(root) {
 
 // ---------- AI: pick the best moments ----------
 
+// One topic of the video: what is talked about from start to end.
+const TOPIC_ITEM = {
+  type: "object",
+  additionalProperties: false,
+  required: ["title", "category", "start", "end", "about"],
+  properties: { title: { type: "string" }, category: { type: "string" }, start: { type: "string" }, end: { type: "string" }, about: { type: "string" } },
+};
+const TOPIC_RULES = (n) => `- "topics": the ${n} main topics the video covers, in the order they come up, together covering the whole talk (skip only greetings and housekeeping). Each: "title" (2-6 words, specific, e.g. "Why credit and fraud are one risk", not "Introduction"), "start" and "end" (HH:MM:SS, from the transcript), "about" (one line, under 120 characters, on what is said), "category" (the subject area, 1-2 words, e.g. "Payments", "Technology", "Fraud & risk", "Lending", "Regulation", "Customers", "Business", "Funding"; reuse the same category name for topics in the same area, so they group; 2 to 6 different categories in all).`;
+function tidyTopics(list, total) {
+  return (Array.isArray(list) ? list : [])
+    .map((t) => {
+      const start = tsToSeconds(t.start);
+      const end = tsToSeconds(t.end);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+      return { id: uid(), title: String(t.title || "").trim().slice(0, 80), category: String(t.category || "").replace(/\s+/g, " ").trim().slice(0, 30), about: String(t.about || "").trim().slice(0, 200), start: Math.max(0, start), end: Math.min(total || Infinity, end) };
+    })
+    .filter((t) => t && t.title)
+    .slice(0, 16);
+}
+
+// The topics a video covers, so the editor can pick one (or several) to cut a Short from.
+export async function findTopics(p, { engine, ollamaModel }, update) {
+  const cues = p.srtText ? parseSrt(p.srtText) : [];
+  if (!cues.length) throw new Error("Add the transcript first (step 1).");
+  const mins = (cues[cues.length - 1].end || 0) / 60;
+  const n = mins < 8 ? "3 to 5" : mins < 25 ? "4 to 8" : "6 to 12";
+  const prompt = `List the topics this video covers, from its timed transcript.
+
+Video: ${p.title}
+
+Rules:
+${TOPIC_RULES(n)}
+- Use the transcript times. Topics must not overlap and must follow the talk's order.
+- Write in the video's language. Correct obvious transcription mistakes in names.
+
+<transcript>
+${compactSrt(cues)}
+</transcript>
+
+Reply with ONLY one JSON object: {"topics": [{"title": "...", "category": "...", "start": "HH:MM:SS", "end": "HH:MM:SS", "about": "..."}]}`;
+  update({ step: "The AI is listing the topics in the video… (it reads the whole talk: often 1–4 min)", progress: 0.15 });
+  const d = parseJson(await askAI({ engine, ollamaModel }, prompt, { type: "object", additionalProperties: false, required: ["topics"], properties: { topics: { type: "array", items: TOPIC_ITEM } } }, (m) => update({ log: m })));
+  const topics = tidyTopics(d.topics, p.duration);
+  if (!topics.length) throw new Error("The AI didn't list any topics. Try again or try another AI.");
+  update({ log: `Found ${topics.length} topics.` });
+  return topics;
+}
+
 const draftSchema = {
   type: "object",
   additionalProperties: false,
@@ -335,6 +404,7 @@ const draftSchema = {
     },
     intro: { type: "object", additionalProperties: false, required: ["title", "text"], properties: { title: { type: "string" }, text: { type: "string" } } },
     outro: { type: "object", additionalProperties: false, required: ["title", "text"], properties: { title: { type: "string" }, text: { type: "string" } } },
+    topics: { type: "array", items: TOPIC_ITEM },
   },
 };
 // The words the broadcast graphics show (see graphics.js), as the AI fills them in.
@@ -393,40 +463,54 @@ async function askAI({ engine, ollamaModel }, prompt, schema, log) {
 // The AI reads the timed transcript and picks the moments that make the strongest Short,
 // names who is talking, and writes the intro and outro card text.
 export { GFX_FIELDS };
-export async function draftShort(p, { engine, ollamaModel, seconds = 45, focus = "", mode = "moment" }, update) {
-  const cues = p.srtText ? parseSrt(p.srtText) : [];
-  if (!cues.length) throw new Error("Add the transcript first (step 1).");
+// mode "summary": the key points, in order, as a highlight reel (of the whole video or the
+// chosen topics); "insights": the boldest, freshest, most quotable statements (older projects
+// may still say "moment": one strong idea, treated as insights).
+export async function draftShort(p, { engine, ollamaModel, seconds = 45, focus = "", mode = "insights", topicIds = [] }, update) {
+  const all = p.srtText ? parseSrt(p.srtText) : [];
+  if (!all.length) throw new Error("Add the transcript first (step 1).");
   const target = Math.max(15, Math.min(300, Number(seconds) || 45));
   const summary = mode === "summary";
+  // the chosen topics (none = the whole video); the AI only sees their part of the transcript
+  const chosen = (p.topics || []).filter((t) => (topicIds || []).includes(t.id));
+  const inTopics = (c) => chosen.some((t) => c.end > t.start - 3 && c.start < t.end + 3);
+  const cues = chosen.length ? all.filter(inTopics) : all;
+  if (!cues.length) throw new Error("No transcript lines in the chosen topics. Pick other topics or the whole video.");
+  const scope = chosen.length
+    ? `THE CHOSEN TOPIC${chosen.length > 1 ? "S" : ""}: ${chosen.map((t) => `"${t.title}" (${t.about})`).join("; ")}`
+    : "THE WHOLE VIDEO";
   const task = summary
-    ? `cut ONE Short of about ${target} seconds that SUMMARISES THE WHOLE VIDEO through its best moments: a highlight reel someone can watch instead of the full talk. Cover the key points from beginning to end (for example the problem, the idea or product, how it works, the proof or numbers, the result or ask), each told by the speaker's own strongest line`
-    : `cut ONE vertical Short (YouTube Shorts / Reels) of about ${target} seconds, in the style of popular talk clips: one strong, self-contained idea that hooks in the first 2 seconds and pays off at the end`;
+    ? `cut ONE Short of about ${target} seconds that SUMMARISES ${scope} through its best moments: a highlight reel someone can watch instead of that part of the talk. Cover its key points from beginning to end, each told by the speaker's own strongest line`
+    : `cut ONE vertical Short (YouTube Shorts / Reels) of about ${target} seconds made of the BOLDEST, FRESHEST, MOST INSIGHTFUL STATEMENTS from ${scope}: lines that make people stop scrolling, such as a contrarian claim, a surprising number, a sharp lesson learned, a prediction, or a memorable one-liner. Each statement must make sense on its own`;
   const pick = summary
-    ? `- Pick ${Math.max(3, Math.min(8, Math.round(target / 12)))} to ${Math.max(4, Math.min(12, Math.round(target / 6)))} moments (segments) spread across the WHOLE video, not just one part. Together they must last about ${target} seconds (within 15%). Each segment 4-25 seconds: the single best sentence or two for that point.
+    ? `- Pick ${Math.max(3, Math.min(8, Math.round(target / 12)))} to ${Math.max(4, Math.min(12, Math.round(target / 6)))} moments (segments) spread across ${chosen.length ? "the chosen topic(s)" : "the WHOLE video, not just one part"}. Together they must last about ${target} seconds (within 15%). Each segment 4-25 seconds: the single best sentence or two for that point.
 - Keep them in the order they appear in the video, so the summary follows the talk. Leave out repeats, filler, slides being read out and Q&A small talk.`
-    : `- Pick 1 to 4 moments (segments) from the transcript. Together they must last about ${target} seconds (within 15%). Each segment 4-60 seconds.`;
+    : `- Pick ${Math.max(2, Math.min(5, Math.round(target / 20)))} to ${Math.max(3, Math.min(8, Math.round(target / 8)))} statements (segments). Together they must last about ${target} seconds (within 15%). Each segment 4-25 seconds: the whole statement, with just enough lead-in to understand it.
+- Only genuinely bold or new insights: no generic advice, no obvious facts, no set-up without a payoff, no repeats of the same point. Put the strongest one first.`;
+  const onScreen = await screenText(p, update);
   const prompt = `You are a short-form video editor. From the timed transcript of this video, ${task}.
 
 Video: ${p.title}
-${focus ? `The creator wants it to be about: ${focus}\n` : ""}
+${focus ? `The creator wants it to be about: ${focus}\n` : ""}${chosen.length ? `Only use moments from the chosen topic${chosen.length > 1 ? "s" : ""}; the transcript below is cut to ${chosen.length > 1 ? "them" : "it"}.\n` : ""}
 Rules:
 ${pick}
 - Start and end each segment on a full sentence: never cut a sentence in half. Use the transcript times (HH:MM:SS).
 - The first segment must open with a hook: a bold claim, a surprising number, or a question. Skip greetings, thank-yous, "can you hear me", housekeeping and applause.
 - Keep the segments in the order they appear in the video unless another order clearly tells the idea better.
-- "speaker": who is talking in that segment, as "Name, role or company" from introductions and context in the transcript (for example "Priya Raman, GXS Bank"), or "" if unknown. Never invent a name.
-- "why": one short line on why this moment works${summary ? " (for a summary: which key point it covers)" : ""}.
+- "speaker": who is talking in that segment, as "Full name, role, company" (for example "Priya Raman, Head of Risk, GXS Bank"), or "" if unknown.
+${SPEAKER_RULES}
+- "why": one short line on why this moment works${summary ? " (for a summary: which key point it covers)" : " (the insight, in a few words)"}.
 - "title": the Short's title, under 70 characters, punchy, no hashtags.
 - intro.title: a 3-7 word headline shown on the opening card (a hook, not a label). intro.text: one short line of context (event, speaker or topic), under 60 characters.
 - outro.title: a short closing line or call to action (for example "Follow for more pitches"). outro.text: one short line (event name, date or website from the transcript), or "".
 ${GFX_RULES}
-- Write titles in the video's language. Correct obvious transcription mistakes in names when the right spelling is clear.
+${chosen.length ? "" : `${TOPIC_RULES(all[all.length - 1].end / 60 < 8 ? "3 to 5" : all[all.length - 1].end / 60 < 25 ? "4 to 8" : "6 to 12")}\n`}- Write titles in the video's language. Correct obvious transcription mistakes in names when the right spelling is clear.
 
-<transcript>
+${onScreen}<transcript>
 ${compactSrt(cues)}
 </transcript>
 
-Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:SS", "end": "HH:MM:SS", "speaker": "...", "why": "..."}], "intro": {"title": "...", "text": "..."}, "outro": {"title": "...", "text": "..."}, "graphics": {"openerTitle": "...", "dateline": "...", "event": "...", "label": "...", "tickerText": "...", "endText": "...", "endSub": "..."}}`;
+Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:SS", "end": "HH:MM:SS", "speaker": "...", "why": "..."}], "intro": {"title": "...", "text": "..."}, "outro": {"title": "...", "text": "..."}, "graphics": {"openerTitle": "...", "dateline": "...", "event": "...", "label": "...", "tickerText": "...", "endText": "...", "endSub": "..."}${chosen.length ? "" : `, "topics": [{"title": "...", "category": "...", "start": "HH:MM:SS", "end": "HH:MM:SS", "about": "..."}]`}}`;
 
   update({ step: "The AI is watching for the best moments…", progress: 0.15 });
   const t0 = Date.now();
@@ -456,16 +540,28 @@ Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:
       const [a, b] = snap(s, e);
       return segment({ start: a, end: b + 0.15, speaker: x.speaker, note: x.why }, p.duration);
     })
-    .filter(Boolean);
+    .filter(Boolean)
+    // no two clips may repeat the same words: a clip that starts inside the one before it
+    // (in the video) starts where that one ends, or is dropped if nothing is left of it
+    .reduce((list, seg) => {
+      const prev = list.find((x) => seg.start < x.end && seg.end > x.start);
+      if (!prev) return [...list, seg];
+      if (seg.start >= prev.start && seg.end > prev.end + 2) return [...list, { ...seg, start: prev.end }];
+      return list;
+    }, []);
   if (!segments.length) throw new Error("The AI didn't pick any usable moments. Try again or try another AI.");
 
   const total = segments.reduce((a, s) => a + s.end - s.start, 0);
   update({ log: `Picked ${segments.length} moment${segments.length > 1 ? "s" : ""}, ${Math.round(total)} s in all.` });
+  // the topics come back with a whole-video pick; a pick inside topics keeps the list as it is
+  const topics = chosen.length ? null : tidyTopics(d.topics, p.duration);
+  if (topics?.length) update({ log: `The video covers ${topics.length} topics.` });
   const prev = tidyShort(p.short, p.duration);
   const fill = (c, t) => (c?.layers?.length ? { ...c, layers: c.layers.map((l) => (l.type === "text" && l.role === "title" && t.title ? { ...l, text: t.title } : l.type === "text" && l.role === "text" && t.text ? { ...l, text: t.text } : l)) } : c);
   if (CANVAS_CARDS && prev.intro[0]?.layers?.length) prev.intro[0] = fill(prev.intro[0], d.intro || {});
   if (CANVAS_CARDS && prev.outro[0]?.layers?.length) prev.outro[0] = fill(prev.outro[0], d.outro || {});
   return {
+    topics: topics?.length ? topics : null,
     ...prev,
     title: String(d.title || "").trim(),
     segments,
@@ -514,6 +610,57 @@ Reply with ONLY one JSON object: {"openerTitle": "...", "dateline": "...", "even
 const clipCues = (cues, s) => cues.filter((c) => c.end > s.start && c.start < s.end);
 const hms = (t) => secondsToTs(t);
 const SAYS = (cues, s) => clipCues(cues, s).map((c) => c.text).join(" ");
+
+// How to tell who is speaking from a transcript (it has no speaker labels).
+const SPEAKER_RULES = `- Who is speaking: work it out from the transcript (the main source) and, when there is any, the text shown on screen.
+  - A host's hand-over NAMES THE NEXT speaker when it comes before their answer ("David, let me start with you", "over to you, Priya", "Priya, what do you think?").
+  - "Thank you, X" / "Thanks, X" right after an answer CLOSES X's turn: X is the person who was speaking BEFORE it, not the next one.
+  - Self-introductions ("I'm Priya from GXS") and references to earlier answers ("building on what Shailesh said": the person saying it is NOT Shailesh) also tell you.
+  - Use the full name and role/company when the transcript or the on-screen text gives them (for example "Shailesh Baidwan, Group President, Maya Group"). Name cards on slides list a name with the role under it.
+  - Never invent a name or role. Correct obvious transcription mistakes in names using the on-screen spelling.`;
+
+// The text shown on screen (slides, name captions), read once per video and kept: it gives full
+// names and roles that talks rarely say out loud. Empty when the video shows none.
+const SCREEN_DIR = path.join(ROOT, "workspace", "screen-text");
+async function screenText(p, update = () => {}) {
+  if (!p.videoPath || !fs.existsSync(p.videoPath)) return "";
+  const st = fs.statSync(p.videoPath);
+  const key = crypto.createHash("sha1").update(`${p.videoPath}|${st.size}|${st.mtimeMs}`).digest("hex").slice(0, 16);
+  const file = path.join(SCREEN_DIR, `${key}.json`);
+  let blocks = null;
+  try {
+    blocks = JSON.parse(fs.readFileSync(file, "utf8")).blocks;
+  } catch {}
+  if (!blocks) {
+    update({ step: "Reading names and titles shown on screen… (once per video, about a minute)" });
+    blocks = await new Promise((resolve) => {
+      const pr = spawn(PY, [path.join(ROOT, "scripts", "screentext.py")], { stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      pr.stdout.on("data", (d) => (out += d));
+      pr.on("error", () => resolve(null));
+      pr.on("close", () => {
+        try {
+          resolve(JSON.parse(out).blocks || []);
+        } catch {
+          resolve(null);
+        }
+      });
+      pr.stdin.end(JSON.stringify({ video: p.videoPath, duration: p.duration || 0 }));
+    });
+    if (!blocks) return ""; // reading failed: carry on with the transcript alone
+    fs.mkdirSync(SCREEN_DIR, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ video: p.videoPath, blocks }));
+  }
+  // the pieces that look like people (a name with a role/company), the most often seen first
+  const useful = blocks
+    .filter((b) => b.text.split(",").length >= 2 || /\b(CEO|CTO|CFO|COO|founder|president|director|head|manager|officer|advisor|adviser|governor|minister|partner|chair|professor|lead|vice|senior|chief|moderator|host)\b/i.test(b.text))
+    .sort((a, b) => b.n - a.n)
+    .slice(0, 50);
+  if (!useful.length) return "";
+  const text = useful.map((b) => `[${hms(b.t)}] ${b.text}`).join("\n").slice(0, 3500);
+  update({ log: `Read ${useful.length} name/title captions on screen.` });
+  return `<on-screen text>\nRead from the video's slides and captions by OCR (expect spelling mistakes and pieces of other text mixed in; a line may belong to a slide shown for a while):\n${text}\n</on-screen text>\n`;
+}
 
 // One clip's text, rewritten: its captions (fixing what transcription misheard) or its
 // voice-over narration. Returns the proposal; the editor decides whether to use it.
@@ -584,7 +731,7 @@ export async function findClipSpeakers(p, { engine, ollamaModel }, update) {
   if (!cues.length) throw new Error("Add the transcript first (step 1).");
   const short = tidyShort(p.short, p.duration);
   if (!short.segments.length) throw new Error("Add some clips first.");
-  const near = (c) => c.start < 420 || short.segments.some((s) => c.end > s.start - 90 && c.start < s.end);
+  const onScreen = await screenText(p, update);
   const prompt = `Name who is talking in each clip of this talk, panel or interview.
 
 Video: ${p.title}
@@ -593,12 +740,14 @@ Clips:
 ${short.segments.map((s, k) => `Clip ${k + 1} (${hms(s.start)}-${hms(s.end)}): ${SAYS(cues, s).slice(0, 500)}`).join("\n")}
 
 Rules:
-- One entry per clip, in order (${short.segments.length} in all): "Name, role or company" (for example "Priya Raman, GXS Bank") from introductions, the host's hand-overs and context in the transcript.
-- "" when it is not clear. Never invent a name. Correct obvious transcription mistakes in names.
+- One entry per clip, in order (${short.segments.length} in all): "Full name, role, company" (for example "Priya Raman, Head of Risk, GXS Bank"), as much of it as is known.
+- Look at what is said just BEFORE and just AFTER each clip in the full transcript: the hand-over before it and the "thank you" after it.
+${SPEAKER_RULES}
+- "" when it is not clear.
 
-<transcript excerpts>
-${compactSrt(cues.filter(near))}
-</transcript excerpts>
+${onScreen}<transcript>
+${compactSrt(cues)}
+</transcript>
 
 Reply with ONLY one JSON object: {"speakers": ["...", "..."]}`;
   update({ step: "The AI is finding who speaks in each clip…", progress: 0.2 });
@@ -650,6 +799,7 @@ export async function findMoment(p, { engine, ollamaModel, what = "", index = 0 
   if (!cues.length) throw new Error("Add the transcript first (step 1).");
   if (!String(what).trim()) throw new Error("Say what the clip should be about.");
   const short = tidyShort(p.short, p.duration);
+  const onScreen = await screenText(p, update);
   const prompt = `From the timed transcript of this video, find the ONE moment that best matches: "${String(what).trim()}".
 
 Video: ${p.title}
@@ -657,10 +807,11 @@ Already in the Short (pick something else): ${short.segments.map((s) => `${hms(s
 
 Rules:
 - 4 to 40 seconds, starting and ending on full sentences. Use the transcript times (HH:MM:SS).
-- "speaker": who is talking, as "Name, role or company", or "" if unknown. Never invent a name.
+- "speaker": who is talking, as "Full name, role, company", or "" if unknown.
+${SPEAKER_RULES}
 - "why": one short line on what the moment says.
 
-<transcript>
+${onScreen}<transcript>
 ${compactSrt(cues)}
 </transcript>
 
@@ -725,7 +876,13 @@ function clipVideo(inLabel, outLabel, framing, W, H, track, z = 1) {
     const bottom =
       track && !track.wide
         ? clipVideo(`b_${outLabel}`, `bot_${outLabel}`, "speaker", W, BH, track, z).replace(/,fps=30,setsar=1,format=yuv420p\[/, "[").replace(`[bot_${outLabel}]`, `,setsar=1[bot_${outLabel}]`)
-        : `[b_${outLabel}]scale=${W}:${BH}:force_original_aspect_ratio=increase,crop=${W}:${BH},setsar=1[bot_${outLabel}]`;
+        : Number.isFinite(track?.y)
+          ? // nobody to follow: the row of people (not the slides above them), over a blurred copy
+            `[b_${outLabel}]split[bb_${outLabel}][bf_${outLabel}];` +
+            `[bb_${outLabel}]scale=${W}:${BH}:force_original_aspect_ratio=increase,crop=${W}:${BH},boxblur=20:2[bg_${outLabel}];` +
+            `[bf_${outLabel}]crop=iw:ih*0.42:0:ih*${Math.max(0, Math.min(0.58, (track?.y ?? 0.7) - 0.2)).toFixed(3)},scale=${even(W * 1.25)}:-2,crop=${W}:ih[fg_${outLabel}];` +
+            `[bg_${outLabel}][fg_${outLabel}]overlay=0:(H-h)/2,setsar=1[bot_${outLabel}]`
+          : `[b_${outLabel}]scale=${W}:${BH}:force_original_aspect_ratio=increase,crop=${W}:${BH},setsar=1[bot_${outLabel}]`;
     return (
       `[${inLabel}]split[a_${outLabel}][b_${outLabel}];` +
       `[a_${outLabel}]scale=${W}:${TH}:force_original_aspect_ratio=increase,crop=${W}:${TH},setsar=1[top_${outLabel}];` +
@@ -963,11 +1120,11 @@ const LOGO_SPOT = {
 
 // The opener (event logo + headline) or closer (end logo + call to action) of a style:
 // background by ffmpeg, the logo animated over it; the text comes later with the overlay.
-async function renderBrandPiece({ video, dir, it, W, H, st, logo, work, out, at }) {
+async function renderBrandPiece({ video, dir, it, W, H, st, look = {}, logo, work, out, at }) {
   const dur = it.t1 - it.t0;
   const which = it.kind;
   const kind = which === "opener" ? st.opener : st.closer;
-  const bg = bgFor(st, which);
+  const bg = bgFor(st, which, look);
   const hex = (c) => `0x${String(c).replace("#", "")}`;
   const args = ["-y", "-v", "error"];
   const f = [];
@@ -1084,9 +1241,18 @@ export async function renderShort(p, dir, update, opts = {}) {
   const clipsInPlan = plan.filter((it) => it.kind === "clip");
   let tracks = [];
   if (framing === "speaker" || framing === "split") {
-    update({ step: "Finding the speaker in each clip", progress: 0.32 });
+    const spans = clipsInPlan.map((it) => ({ start: it.seg.start, len: it.t1 - it.t0, speaker: it.seg.speaker || "" }));
+    // listen first: who is heard when (the clips only), so the frame follows the voice
+    update({ step: "Listening for who speaks in each clip", progress: 0.3 });
+    const t0 = Date.now();
+    const voices = await findVoices(p.videoPath, spans);
+    if (voices?.clips) {
+      spans.forEach((s, k) => (s.turns = voices.clips[k] || []));
+      update({ log: `Heard ${voices.voices} voice${voices.voices === 1 ? "" : "s"} in the clips (${Math.round((Date.now() - t0) / 1000)} s).` });
+    } else update({ log: "Voice models not installed (Models page): following faces only." });
+    update({ step: "Finding the speaker in each clip", progress: 0.34 });
     try {
-      tracks = await findFaces(p.videoPath, clipsInPlan.map((it) => ({ start: it.seg.start, len: it.t1 - it.t0 })));
+      tracks = await findFaces(p.videoPath, spans);
       const n = tracks.filter((x) => !x.wide).length;
       update({ log: `Following the speaker in ${n} of ${tracks.length} clips${n < tracks.length ? "; the others show the whole frame" : ""}.` });
     } catch (e) {
@@ -1102,7 +1268,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     const file = path.join(work, `piece_${String(k).padStart(2, "0")}.mp4`);
     if (it.kind === "opener" || it.kind === "closer") {
       const at = it.kind === "opener" ? short.segments[0].start : Math.max(0, short.segments[short.segments.length - 1].end - it.len);
-      await renderBrandPiece({ video: p.videoPath, dir, it, W, H, st, logo: it.kind === "opener" ? look.eventLogo : look.endLogo || look.eventLogo, work, out: file, at });
+      await renderBrandPiece({ video: p.videoPath, dir, it, W, H, st, look, logo: it.kind === "opener" ? look.eventLogo : look.endLogo || look.eventLogo, work, out: file, at });
     } else if (it.kind === "card") await renderCardPiece({ video: p.videoPath, dir, it, W, H, out: file, accent: look.cardAccent, hasAudio: info.hasAudio });
     else await renderClipPiece({ video: p.videoPath, info, it, W, H, look, track: tracks[clipsInPlan.indexOf(it)], out: file, framing, grade: gradeFilter(st) });
     pieces.push(file);

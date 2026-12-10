@@ -11,6 +11,10 @@ import { which } from "./cli.js";
 
 const OLLAMA = process.env.OLLAMA_URL || "http://localhost:11434";
 const WHISPER_DIR = process.env.WHISPER_MODEL_DIR || path.join(os.homedir(), ".cache", "whisper-cpp");
+export const VOICE_DIR = path.join(os.homedir(), ".cache", "recap-voices");
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+// the Python package that runs the voice models, in the app's own Python setup
+const hasSherpa = () => fs.readdirSync(path.join(ROOT, "tts-env", "lib"), { withFileTypes: true }).some((d) => fs.existsSync(path.join(ROOT, "tts-env", "lib", d.name, "site-packages", "sherpa_onnx")));
 
 const MODELS = [
   {
@@ -43,6 +47,33 @@ const MODELS = [
     url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin",
     link: "https://huggingface.co/ggml-org/whisper-vad",
     where: "~/.cache/whisper-cpp",
+  },
+  {
+    id: "voice-segmentation",
+    kind: "file",
+    name: "Pyannote segmentation 3.0 (sherpa-onnx)",
+    purpose: "Hears where speech is and when the voice changes, for Follow speaker in Shorts",
+    size: 6958444,
+    dir: VOICE_DIR,
+    file: "sherpa-onnx-pyannote-segmentation-3-0/model.onnx",
+    archive: "sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2",
+    link: "https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models",
+    where: "~/.cache/recap-voices",
+    needs: "sherpa",
+  },
+  {
+    id: "voice-id",
+    kind: "file",
+    name: "WeSpeaker ResNet34 voice ID",
+    purpose: "Tells voices apart, so each speaker is framed and named the same all through a Short",
+    size: 26530589,
+    dir: VOICE_DIR,
+    file: "wespeaker_en_voxceleb_resnet34_LM.onnx",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
+    link: "https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models",
+    where: "~/.cache/recap-voices",
+    needs: "sherpa",
   },
   {
     id: "indic-parler-tts",
@@ -86,9 +117,11 @@ export async function modelList({ fresh = false } = {}) {
         blocked: !ollama.running ? (which("ollama") ? "Open the Ollama app first." : "Install Ollama from ollama.com/download first.") : null,
       });
     } else if (m.kind === "file") {
-      const p = path.join(WHISPER_DIR, m.file);
+      const p = path.join(m.dir || WHISPER_DIR, m.file);
       Object.assign(out, { present: fileSize(p) > 0, blocked: null });
-      if (!which("whisper-cli")) out.note = "Also needs whisper-cpp: brew install whisper-cpp";
+      if (m.needs === "sherpa") {
+        if (!hasSherpa()) out.note = "Also needs the sherpa-onnx Python package: tts-env/bin/python -m pip install sherpa-onnx";
+      } else if (!which("whisper-cli")) out.note = "Also needs whisper-cpp: brew install whisper-cpp";
     } else if (m.kind === "parler") {
       const st = parler || { step: "env" };
       out.present = st.step === "ready";
@@ -140,8 +173,9 @@ async function pullOllama(m, job) {
 }
 
 async function downloadFile(m, job) {
-  fs.mkdirSync(WHISPER_DIR, { recursive: true });
-  const dest = path.join(WHISPER_DIR, m.file);
+  const dir = m.dir || WHISPER_DIR;
+  fs.mkdirSync(dir, { recursive: true });
+  const dest = path.join(dir, m.archive || m.file);
   const part = `${dest}.part`;
   const r = await fetch(m.url, { redirect: "follow" });
   if (!r.ok || !r.body) throw new Error(`Download failed (${r.status}).`);
@@ -154,6 +188,13 @@ async function downloadFile(m, job) {
   });
   await pipeline(src, fs.createWriteStream(part));
   fs.renameSync(part, dest);
+  if (m.archive) {
+    // a packed folder (.tar.bz2): unpack it next to where it was saved, then drop the archive
+    job.status = "unpacking";
+    const { execFileSync } = await import("node:child_process");
+    execFileSync("tar", ["xjf", dest, "-C", dir]);
+    fs.rmSync(dest, { force: true });
+  }
 }
 
 export function startModelDownload(id) {

@@ -176,6 +176,13 @@ export function buildOverlay({ W, H, items, look, st, meta = {}, cardText }) {
     );
   const text = (layer, a, b, style, x, y, s, tags = "") => add(layer, a, b, style, `{\\an7\\pos(${x},${y})${tags}}${assText(s)}`);
   const estW = (s, size, k = 0.56) => String(s).length * size * k;
+  const lightBg = (hex) => {
+    const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || "");
+    if (!m) return false;
+    const lin = (v) => ((v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    const [r, g, b] = m.slice(1).map((h) => lin(parseInt(h, 16)));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.35;
+  };
   // small text in a dark accent colour (dark red, navy) is hard to read on dark video: lighten it
   const readable = (hex) => {
     const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || "");
@@ -207,6 +214,16 @@ export function buildOverlay({ W, H, items, look, st, meta = {}, cardText }) {
   const capVariant = st.captions;
   const capSize = { bold: px(92), clean: px(56), boxed: px(56), kinetic: px(96), minimal: px(42), editorial: px(60), doc: px(44) }[capVariant] || px(50);
   const capFont = { bold: "Arial Black", kinetic: HF, editorial: "Georgia", doc: "Georgia" }[capVariant] || F;
+  // the caption background: the style's own, always a box, or none (outlined text instead)
+  const capBgMode = ["box", "none"].includes(look.captionBg) ? look.captionBg : "style";
+  const capBgColor = /^#[0-9a-f]{6}$/i.test(look.captionBgColor || "") ? look.captionBgColor : "#000000";
+  const capBgCustom = capBgMode === "box" || /^#[0-9a-f]{6}$/i.test(look.captionBgColor || "") || Number.isFinite(look.captionBgOpacity);
+  const capBgAlpha = Number.isFinite(look.captionBgOpacity)
+    ? Math.round((1 - Math.max(0, Math.min(100, look.captionBgOpacity)) / 100) * 255).toString(16).padStart(2, "0").toUpperCase()
+    : capVariant === "boxed" ? "30" : "50";
+  // dark text on a light, mostly solid box
+  const capText = lightBg(capBgColor) && 100 - parseInt(capBgAlpha, 16) / 2.55 > 45 ? "#141414" : "#FFFFFF";
+  const capStyle = (def) => (capBgMode === "box" ? "CapBox" : capBgMode === "none" ? (def === "CapBox" ? "CapLine" : def) : def);
   const capMax = { bold: 4, clean: 7, boxed: 6, kinetic: 3, minimal: 7, editorial: 5, doc: 8 }[capVariant] || 6;
   const dark = C.ink;
   const head = `[Script Info]
@@ -222,7 +239,8 @@ Style: Title,Arial Black,${px(92)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,0
 Style: Text,Arial,${px(48)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,${px(3)},0,5,${px(80)},${px(80)},0,1
 Style: Box,Arial,10,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 Style: Cap,${capFont},${capSize},&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,${capVariant === "bold" ? 0 : -1},${capVariant === "doc" ? -1 : 0},0,0,100,100,0,0,1,${capVariant === "bold" ? Math.round(capSize * 0.07) : capVariant === "kinetic" ? Math.round(capSize * 0.05) : 0},${capVariant === "minimal" || capVariant === "doc" ? Math.max(1, Math.round(capSize * 0.06)) : capVariant === "bold" ? Math.round(capSize * 0.06) : 0},5,${px(70)},${px(70)},0,1
-Style: CapBox,${capFont},${capSize},&H00FFFFFF,&H00FFFFFF,${col("#000000", capVariant === "boxed" ? "30" : "50")},&H00000000,-1,0,0,0,100,100,0,0,3,${Math.round(capSize * 0.28)},0,5,${px(70)},${px(70)},0,1
+Style: CapBox,${capFont},${capSize},${col(capText)},&H00FFFFFF,${col(capBgColor, capBgAlpha)},&H00000000,-1,0,0,0,100,100,0,0,3,${Math.round(capSize * 0.28)},0,5,${px(70)},${px(70)},0,1
+Style: CapLine,${capFont},${capSize},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,${Math.max(2, Math.round(capSize * 0.07))},${Math.max(1, Math.round(capSize * 0.05))},5,${px(70)},${px(70)},0,1
 Style: Head,${HF},${px(80)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 Style: Body,${F},${px(40)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 Style: BodyB,${F},${px(40)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
@@ -239,7 +257,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   const headH = st.headline ? px(92) : 0;
   const headY = (st.ticker ? tickerY : H - px(60)) - headH - px(6);
   const lowerY = (st.headline ? headY : st.ticker ? tickerY : H - px(120)) - px(210);
-  const capY = Math.min(lowerY - px(36) - Math.round(capSize * 0.9), Math.round(H * (capVariant === "bold" || capVariant === "kinetic" ? 0.64 : 0.66)));
+  // where the captions sit: the style's place (above the name strap), or a set height on screen
+  const capPos = Number(look.captionPos) || 0; // 0 = auto, else 10..90 (% from the top)
+  const capY = capPos
+    ? Math.round(H * Math.max(0.08, Math.min(0.92, capPos / 100)))
+    : Math.min(lowerY - px(36) - Math.round(capSize * 0.9), Math.round(H * (capVariant === "bold" || capVariant === "kinetic" ? 0.64 : 0.66)));
   const clips = items.filter((it) => it.kind === "clip");
   const span = clips.length ? [clips[0].t0, clips[clips.length - 1].t1] : null;
 
@@ -354,20 +376,28 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       rect(3, a + 0.2, b, W / 2 - px(260), cy, px(520), px(5), C.primary, { grow: 450 });
       if (st.closer === "lines") rect(3, a + 0.32, b, W / 2 - px(170), cy + px(14), px(340), px(5), C.secondary, { grow: 450 });
     }
-    const tc = st.id === "editorial" ? C.text : "#FFFFFF";
+    const own = /^#[0-9a-f]{6}$/i.test(look.closerBgColor || "") ? look.closerBgColor : "";
+    const tc = own ? (lightBg(own) ? "#141414" : "#FFFFFF") : st.id === "editorial" ? C.text : "#FFFFFF";
     if (line) add(4, a + 0.9, b, "Head", `{\\an8\\fs${px(60)}\\1c${col(tc)}\\clip(0,${cy + px(40)},${W},${cy + px(130)})\\move(${W / 2},${cy + px(110)},${W / 2},${cy + px(44)},0,380)\\q2}${assText(trimTo(line, px(60), 0, W - px(80), 0.56))}`);
-    if (sub2) add(4, a + 1.2, b, "Body", `{\\an8\\pos(${W / 2},${cy + px(130)})\\fs${px(34)}\\q2\\1c${col(st.id === "editorial" ? C.primary : readable(C.secondary === "#FFFFFF" ? C.primary : C.secondary))}\\fad(300,200)}${assText(trimTo(sub2, px(34), 0, W - px(100), 0.56))}`);
+    if (sub2) add(4, a + 1.2, b, "Body", `{\\an8\\pos(${W / 2},${cy + px(130)})\\fs${px(34)}\\q2\\1c${col(own && lightBg(own) ? C.primary : st.id === "editorial" ? C.primary : readable(C.secondary === "#FFFFFF" ? C.primary : C.secondary))}\\fad(300,200)}${assText(trimTo(sub2, px(34), 0, W - px(100), 0.56))}`);
   }
 
   // ---------- lower thirds ----------
   function lowerThird(a, b, speaker) {
     const [name0, ...rest] = speaker.split(",");
-    const name = name0.trim();
-    const role = rest.join(",").trim();
     const x = px(70);
     const y = lowerY;
-    const ns = px(st.lower === "kinetic" ? 66 : 54);
-    const rs = px(34);
+    // long names and roles must fit across the screen (9:16 is narrow): smaller text first, then
+    // the role is cut at a comma ("Senior Advisor, Office of the UN…" keeps "Senior Advisor")
+    const room = W - x * 2 - px(40);
+    const fit = (txt, size, min) => Math.max(min, Math.min(size, Math.floor(room / Math.max(1, txt.length * 0.52))));
+    const name = name0.trim();
+    let role = rest.join(",").trim();
+    const ns = fit(name, px(st.lower === "kinetic" ? 66 : 54), px(36));
+    const minRs = px(24);
+    while (role.includes(",") && role.length * 0.52 * minRs > room) role = role.slice(0, role.lastIndexOf(",")).trim();
+    if (role.length * 0.52 * minRs > room) role = role.slice(0, Math.floor(room / (0.52 * minRs)) - 1).trim() + "…";
+    const rs = fit(role, px(34), minRs);
     switch (st.lower) {
       case "wire": {
         // an orange line draws on, the name and role rise into place above a soft dark band
@@ -459,16 +489,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       if (capVariant === "bold") {
         const big = Math.round(capSize * 1.32);
         const txt = hl ? timed() : line.map((w, j) => (j === k ? `{\\fs${big}}${assText(w.text)}{\\fs${capSize}}` : assText(w.text))).join(" ");
-        add(1, a, b, "Cap", `{${pos}\\fscx92\\fscy92\\t(0,90,\\fscx100\\fscy100)}${txt}`);
+        add(1, a, b, capStyle("Cap"), `{${pos}\\fscx92\\fscy92\\t(0,90,\\fscx100\\fscy100)}${txt}`);
       } else if (capVariant === "kinetic") {
         // each word pops on as it is said
-        add(1, a, b, "Cap", `{${pos}}${timed({ appear: true, upper: true })}`);
+        add(1, a, b, capStyle("Cap"), `{${pos}}${timed({ appear: true, upper: true })}`);
       } else if (capVariant === "clean" || capVariant === "boxed") {
-        add(1, a, b, "CapBox", `{${pos}\\fad(80,60)}${hl ? timed({ box: true }) : assText(plain)}`);
+        const sty = capStyle("CapBox");
+        add(1, a, b, sty, `{${pos}\\fad(80,60)}${hl ? timed({ box: sty === "CapBox" }) : assText(plain)}`);
       } else if (capVariant === "editorial") {
-        add(1, a, b, "CapBox", `{${pos}\\3c&H101416&\\3a&H40&\\fad(80,60)}${hl ? timed({ box: true }) : assText(plain)}`);
+        const sty = capStyle("CapBox");
+        add(1, a, b, sty, `{${pos}${sty === "CapBox" && !capBgCustom ? "\\3c&H101416&\\3a&H40&" : ""}\\fad(80,60)}${hl ? timed({ box: sty === "CapBox" }) : assText(plain)}`);
       } else {
-        add(1, a, b, "Cap", `{${pos}\\fad(120,100)}${hl ? timed() : assText(plain)}`);
+        const sty = capStyle("Cap");
+        add(1, a, b, sty, `{${pos}\\fad(120,100)}${hl ? timed({ box: sty === "CapBox" }) : assText(plain)}`);
       }
     }
   }
@@ -639,7 +672,8 @@ export function gradeFilter(st) {
 }
 
 // Opener / closer background for ffmpeg: a lavfi source or the video itself.
-export function bgFor(st, which) {
+export function bgFor(st, which, look = {}) {
+  if (which === "closer" && /^#[0-9a-f]{6}$/i.test(look.closerBgColor || "")) return { type: "color", color: look.closerBgColor };
   const kind = which === "opener" ? st.opener : st.closer;
   const C = st.colors;
   if (kind === "news" || kind === "breaking") return { type: "video", dim: 0.45 };

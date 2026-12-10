@@ -1,6 +1,7 @@
 // Render pipeline: Tamil TTS per scene -> movie clips cut to fit -> recap video,
 // optional YouTube Shorts parts, Tamil captions (.srt) and upload metadata.
 import fs from "node:fs/promises";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { ownPaceVoice, synthesize } from "./tts.js";
 import { concatAudio, concatCopy, duration, probe, run } from "./ffmpeg.js";
@@ -139,6 +140,31 @@ async function nameTag(speaker, outFile, k, W, H) {
 }
 
 // Where the speaking person is in every clip (scripts/faces.py), for 9:16 "follow the speaker".
+// Who speaks when in each clip, by voice (the sound split by voice, sherpa-onnx). Listens to
+// the clips only, all in one go so a voice keeps its number across clips. null when the voice
+// models aren't installed (then the picture alone decides).
+const VOICE_DIR = path.join(os.homedir(), ".cache", "recap-voices");
+const VOICE_SEG = path.join(VOICE_DIR, "sherpa-onnx-pyannote-segmentation-3-0", "model.onnx");
+const VOICE_EMB = path.join(VOICE_DIR, "wespeaker_en_voxceleb_resnet34_LM.onnx");
+export function findVoices(moviePath, clips) {
+  if (!existsSync(VOICE_SEG) || !existsSync(VOICE_EMB)) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const p = spawn(PY, [path.join(ROOT, "scripts", "voices.py")], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.on("error", () => resolve(null));
+    p.on("close", () => {
+      try {
+        const r = JSON.parse(out);
+        resolve(r.error ? null : r);
+      } catch {
+        resolve(null);
+      }
+    });
+    p.stdin.end(JSON.stringify({ video: moviePath, seg: VOICE_SEG, emb: VOICE_EMB, clips: clips.map((c) => ({ start: c.start, len: c.len })) }));
+  });
+}
+
 export function findFaces(moviePath, clips) {
   return new Promise((resolve, reject) => {
     const p = spawn(PY, [path.join(ROOT, "scripts", "faces.py")], { stdio: ["pipe", "pipe", "pipe"] });
@@ -156,7 +182,7 @@ export function findFaces(moviePath, clips) {
         reject(new Error(`Finding faces failed (${code}): ${err.split("\n").filter((l) => !/WARN/.test(l)).slice(-3).join(" ")}`));
       }
     });
-    p.stdin.end(JSON.stringify({ video: moviePath, model: FACE_MODEL, clips: clips.map((c) => ({ start: c.start, len: c.len })), step: 0.5 }));
+    p.stdin.end(JSON.stringify({ video: moviePath, model: FACE_MODEL, clips: clips.map((c) => ({ start: c.start, len: c.len, speaker: c.speaker || "", turns: c.turns || [] })), step: 0.5 }));
   });
 }
 

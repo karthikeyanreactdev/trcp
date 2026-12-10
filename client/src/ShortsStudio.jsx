@@ -123,7 +123,8 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const [lang, setLang] = useState("");
   const [seconds, setSeconds] = useState(45);
   const [focus, setFocus] = useState("");
-  const [mode, setMode] = useState("moment"); // "moment": one strong idea; "summary": best moments of the whole talk
+  const [mode, setMode] = useState("insights"); // "insights": bold, fresh statements; "summary": the key points in order
+  const [topicIds, setTopicIds] = useState([]); // chosen topics to cut from (none = the whole video)
   const [title, setTitle] = useState("");
   const [voices, setVoices] = useState({});
   const [cues, setCues] = useState([]); // transcript lines [start, end, text]: what each clip says
@@ -219,7 +220,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   }
   async function draft() {
     if (short.segments.length && !confirm("Replace the current clips and card text with the AI's picks? Logos and pictures you added are kept.")) return;
-    const ok = await runJob("draft", `/api/shorts/${id}/draft`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, seconds, focus, mode });
+    const ok = await runJob("draft", `/api/shorts/${id}/draft`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, seconds, focus, mode, topicIds: topicIds.filter((t) => p.topics?.some((x) => x.id === t)) });
     if (ok) setNotice("The AI picked the moments. Check each clip, then make the Short.");
   }
   async function render() {
@@ -357,11 +358,24 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
       <section className="card chstep">
         <div className="chstephead">
           <h3><span className="snum">2</span> Pick the moments with AI</h3>
-          <span className="hint">{mode === "summary" ? "The AI picks the best line for each key point across the whole talk, in order: a highlight summary." : "The AI finds the strongest self-contained moment, names the speaker and writes the card text."} You can also add clips by hand below.</span>
+          <span className="hint">
+            {mode === "summary" ? "The AI picks the best line for each key point, in order: a highlight summary" : "The AI picks the boldest, freshest, most insightful statements, strongest first"}
+            {topicIds.length ? ` from the ${topicIds.length === 1 ? "chosen topic" : `${topicIds.length} chosen topics`}.` : " from the whole video."} You can also add clips by hand below.
+          </span>
         </div>
+        <Topics
+          topics={p.topics || []}
+          chosen={topicIds}
+          setChosen={setTopicIds}
+          busy={busy}
+          canRun={!!p.transcript}
+          find={() => runJob("topics", `/api/shorts/${id}/topics`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel })}
+          play={(t) => { const v = videoRef.current; if (v) { v.currentTime = t.start; v.play().catch(() => {}); } }}
+        />
+        {busy === "topics" && job && <JobStatus job={job} />}
         <div className="seg sm shmode">
-          <button className={mode === "moment" ? "on" : ""} onClick={() => setMode("moment")} disabled={!!busy}>One strong moment</button>
-          <button className={mode === "summary" ? "on" : ""} onClick={() => { setMode("summary"); if (seconds < 60) setSeconds(60); }} disabled={!!busy}>Summary of the whole talk</button>
+          <button className={mode !== "summary" ? "on" : ""} onClick={() => setMode("insights")} disabled={!!busy} title="Bold, fresh, insightful statements that work on their own">Bold insights</button>
+          <button className={mode === "summary" ? "on" : ""} onClick={() => { setMode("summary"); if (seconds < 60) setSeconds(60); }} disabled={!!busy} title="The key points in order, as a highlight reel">Summarize</button>
         </div>
         <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={{}} exclude={["chat"]} />
         <div className="row wrap chgo">
@@ -370,7 +384,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
           </select>
           <input className="grow" value={focus} onChange={(e) => setFocus(e.target.value)} disabled={!!busy} placeholder="Optional: what it should be about (e.g. the Mulai pitch, the fraud numbers)" />
           <button className="sm" onClick={draft} disabled={!!busy || !p.transcript}>
-            <Icon name="sparkle" /> {busy === "draft" ? "Finding moments…" : short.segments.length ? "Pick again" : mode === "summary" ? "Summarise the talk" : "Find the best moments"}
+            <Icon name="sparkle" /> {busy === "draft" ? "Finding moments…" : short.segments.length ? "Pick again" : mode === "summary" ? (topicIds.length ? "Summarize the topic" + (topicIds.length > 1 ? "s" : "") : "Summarize the video") : "Find bold insights"}
           </button>
         </div>
         {busy === "draft" && job && <JobStatus job={job} />}
@@ -498,32 +512,85 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
                       : "The middle of the picture, filling the screen."}
                 </span>
               </div>
-              <div className="field">
-                <label>On screen</label>
-                <label className="check tight"><input type="checkbox" checked={look.captions} onChange={(e) => setLook("captions", e.target.checked)} /> Big captions of what is said</label>
+              <div className="field setbox">
+                <label className="check setmain"><input type="checkbox" checked={look.captions} onChange={(e) => setLook("captions", e.target.checked)} /> <b>Captions</b> <span className="muted">what is said, as text on screen</span></label>
                 {look.captions && (
-                  <span className="row tightrow" title="The word being said lights up in the caption">
-                    <span className="hint">Spoken word</span>
-                    <select value={look.wordHighlight || "none"} onChange={(e) => setLook("wordHighlight", e.target.value)}>
-                      <option value="none">No highlight</option>
-                      <option value="color">Highlight in colour</option>
-                      <option value="pop">Colour and pop</option>
-                    </select>
-                    {look.wordHighlight && look.wordHighlight !== "none" && (
-                      <input type="color" value={look.highlightColor || "#FFD400"} onChange={(e) => setLook("highlightColor", e.target.value)} title="Highlight colour" />
+                  <div className="setrows">
+                    <span className="setlab">Word being said</span>
+                    <span className="setctl">
+                      <select value={look.wordHighlight || "none"} onChange={(e) => setLook("wordHighlight", e.target.value)}>
+                        <option value="none">Not highlighted</option>
+                        <option value="color">Colour</option>
+                        <option value="pop">Colour + grows</option>
+                      </select>
+                      {look.wordHighlight && look.wordHighlight !== "none" && (
+                        <label className="swatch">Colour <input type="color" value={look.highlightColor || "#FFD400"} onChange={(e) => setLook("highlightColor", e.target.value)} /></label>
+                      )}
+                    </span>
+
+                    <span className="setlab">Background</span>
+                    <span className="setctl">
+                      <select value={look.captionBg || "style"} onChange={(e) => setLook("captionBg", e.target.value)}>
+                        <option value="style">Style's own</option>
+                        <option value="box">A box in my colour</option>
+                        <option value="none">None (outlined text)</option>
+                      </select>
+                    </span>
+
+                    {look.captionBg === "box" && (
+                      <>
+                        <span className="setlab">Box colour</span>
+                        <span className="setctl">
+                          <input type="color" value={look.captionBgColor || "#000000"} onChange={(e) => setLook("captionBgColor", e.target.value)} />
+                          <span className="hint">text turns dark on a light box</span>
+                        </span>
+                        <span className="setlab">Box strength</span>
+                        <span className="setctl">
+                          <span className="hint">see-through</span>
+                          <input type="range" min="0" max="100" step="5" value={look.captionBgOpacity ?? 70} onChange={(e) => setLook("captionBgOpacity", Number(e.target.value))} />
+                          <span className="hint">solid · {look.captionBgOpacity ?? 70}%</span>
+                        </span>
+                      </>
                     )}
-                  </span>
+
+                    <span className="setlab">Position</span>
+                    <span className="setctl">
+                      <select value={[0, 20, 35, 50, 65, 80].includes(look.captionPos || 0) ? look.captionPos || 0 : "custom"} onChange={(e) => e.target.value !== "custom" && setLook("captionPos", Number(e.target.value))}>
+                        <option value={0}>Automatic</option>
+                        <option value={20}>Top</option>
+                        <option value={35}>Upper middle</option>
+                        <option value={50}>Middle</option>
+                        <option value={65}>Lower middle</option>
+                        <option value={80}>Bottom</option>
+                        {![0, 20, 35, 50, 65, 80].includes(look.captionPos || 0) && <option value="custom">My own height</option>}
+                      </select>
+                    </span>
+                    {(look.captionPos || 0) > 0 && (
+                      <>
+                        <span className="setlab">Height</span>
+                        <span className="setctl">
+                          <span className="hint">top</span>
+                          <input type="range" min="10" max="90" step="1" value={look.captionPos} onChange={(e) => setLook("captionPos", Number(e.target.value))} />
+                          <span className="hint">bottom · {look.captionPos}% down</span>
+                        </span>
+                      </>
+                    )}
+                  </div>
                 )}
-                <label className="check tight"><input type="checkbox" checked={look.strap} onChange={(e) => setLook("strap", e.target.checked)} /> Name strap when someone new talks</label>
+              </div>
+              <div className="field setbox">
+                <label className="check setmain"><input type="checkbox" checked={look.strap} onChange={(e) => setLook("strap", e.target.checked)} /> <b>Name strap</b> <span className="muted">the speaker's name when someone new talks</span></label>
                 {look.strap && (
-                  <span className="row tightrow">
-                    <span className="hint">Strap colour</span>
-                    <input type="color" value={look.accent} onChange={(e) => setLook("accent", e.target.value)} />
-                    <span className="hint">for</span>
-                    <select value={look.strapSeconds} onChange={(e) => setLook("strapSeconds", Number(e.target.value))}>
-                      {[3, 4.5, 6, 8].map((n) => <option key={n} value={n}>{n} s</option>)}
-                    </select>
-                  </span>
+                  <div className="setrows">
+                    <span className="setlab">Strap colour</span>
+                    <span className="setctl"><input type="color" value={look.accent} onChange={(e) => setLook("accent", e.target.value)} /></span>
+                    <span className="setlab">Stays on for</span>
+                    <span className="setctl">
+                      <select value={look.strapSeconds} onChange={(e) => setLook("strapSeconds", Number(e.target.value))}>
+                        {[3, 4.5, 6, 8].map((n) => <option key={n} value={n}>{n} seconds</option>)}
+                      </select>
+                    </span>
+                  </div>
                 )}
               </div>
               <div className="field">
@@ -620,6 +687,65 @@ function TimeBox({ value, max, onChange, now, label }) {
         <button className="ghost xs" onClick={() => onChange(Math.round(now() * 10) / 10)} title="Use the player's position">⤓ now</button>
       )}
     </span>
+  );
+}
+
+// The topics the video covers (the AI lists them with each whole-video pick, or on request).
+// Choosing some limits the next pick to them; none chosen = the whole video.
+function Topics({ topics, chosen, setChosen, busy, canRun, find, play }) {
+  const toggle = (id) => setChosen(chosen.includes(id) ? chosen.filter((x) => x !== id) : [...chosen, id]);
+  const ids = new Set(topics.map((t) => t.id));
+  const on = chosen.filter((x) => ids.has(x));
+  // categories (Payments, Technology…) in the order they first come up, with their topics
+  const cats = [];
+  for (const t of topics) {
+    const c = (t.category || "").trim();
+    if (!c) continue;
+    let g = cats.find((x) => x.name.toLowerCase() === c.toLowerCase());
+    if (!g) cats.push((g = { name: c, ids: [] }));
+    g.ids.push(t.id);
+  }
+  const catOn = (g) => g.ids.every((x) => on.includes(x));
+  const toggleCat = (g) => setChosen(catOn(g) ? on.filter((x) => !g.ids.includes(x)) : [...new Set([...on, ...g.ids])]);
+  return (
+    <div className="shtopics">
+      <div className="row wrap shtopichead">
+        <b>Topics in this video</b>
+        <span className="hint">{topics.length ? "Pick one or more to cut the Short from them only, or use the whole video." : "The AI lists them with the next pick, or now."}</span>
+        <button className="ghost sm" onClick={find} disabled={!!busy || !canRun} title={canRun ? "The AI reads the transcript and lists the topics" : "Needs the transcript from step 1"}>
+          <Icon name="list" /> {busy === "topics" ? "Listing topics…" : topics.length ? "List again" : "List the topics"}
+        </button>
+      </div>
+      {cats.length > 0 && (
+        <div className="shcats" role="group" aria-label="Categories">
+          <span className="hint">Categories</span>
+          {cats.map((g) => (
+            <button key={g.name} className={`shcat ${catOn(g) ? "on" : ""}`} onClick={() => toggleCat(g)} disabled={!!busy} title={`Pick every ${g.name} topic (${g.ids.length})`}>
+              {g.name} <span className="muted">{g.ids.length}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {topics.length > 0 && (
+        <ul className="shtopiclist">
+          <li className={on.length ? "" : "on"}>
+            <label className="tick"><input type="checkbox" checked={!on.length} onChange={() => setChosen([])} disabled={!!busy} /> <b>Whole video</b></label>
+          </li>
+          {topics.map((t) => (
+            <li key={t.id} className={on.includes(t.id) ? "on" : ""}>
+              <label className="tick">
+                <input type="checkbox" checked={on.includes(t.id)} onChange={() => toggle(t.id)} disabled={!!busy} />
+                <span>
+                  <b>{t.title}</b> {t.category && <span className="shcattag">{t.category}</span>} <span className="muted">{fmt(t.start)}–{fmt(t.end)}</span>
+                  {t.about && <span className="shtopicabout">{t.about}</span>}
+                </span>
+              </label>
+              <button className="iconbtn" onClick={() => play(t)} title="Play this topic in the player"><Icon name="play" /></button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
   );
 }
 
@@ -886,7 +1012,7 @@ function ClipRow({ s, k, n, lines, max, now, play, set, snap, editing, setEditin
           <button className={s.audio === "clip" ? "on" : ""} onClick={() => set({ audio: "clip" }, true)} title="Hear the people in the video">Clip sound</button>
           <button className={s.audio === "voice" ? "on" : ""} onClick={() => set({ audio: "voice" }, true)} title="Your narration over the clip">Voice-over</button>
         </div>
-        <input className="grow" data-clip={`${s.id}:speaker`} value={s.speaker} onFocus={snap} onChange={(e) => set({ speaker: e.target.value })} placeholder="Who's speaking: Name, role or company (for the name strap)" />
+        <input className="grow" data-clip={`${s.id}:speaker`} value={s.speaker} onFocus={snap} onChange={(e) => set({ speaker: e.target.value })} placeholder="Who's speaking: Name, role, company (for the name strap)" />
       </div>
       {s.audio === "voice" && (
         <div className="field">
@@ -1435,6 +1561,16 @@ function Graphics({ id, p, short, look, setLook, upload, assetUrl, flush, busy, 
           <div className="grid3">
             {field("endText", "Line", "e.g. Follow for more")}
             {field("endSub", "Small line", "e.g. www.yourevent.com")}
+            <div className="field">
+              <label>Closer background</label>
+              <span className="row tightrow">
+                <select value={look.closerBgColor ? "color" : "style"} onChange={(e) => setLook("closerBgColor", e.target.value === "color" ? "#111111" : "")}>
+                  <option value="style">Style's own</option>
+                  <option value="color">My colour</option>
+                </select>
+                {look.closerBgColor && <input type="color" value={look.closerBgColor} onChange={(e) => setLook("closerBgColor", e.target.value)} title="Closer background colour" />}
+              </span>
+            </div>
           </div>
         )}
       </div>

@@ -67,40 +67,55 @@ def mouth_motion(a, b, box):
 
 def clip_track(cap, det, start, length, step, fps):
     times = [min(length, k * step) for k in range(int(math.ceil(length / step)) + 1)]
-    gap = max(1, int(round(fps * 0.1)))  # second frame ~0.1 s later, to see the mouth move
+    gap = max(1, int(round(fps * 0.07)))  # mouth looked at over 4 frames ~0.07 s apart
     cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000)
     want = {int(round(t * fps)): i for i, t in enumerate(times)}
-    want_after = {k + gap: i for k, i in want.items()}
-    last = max(want_after) if want_after else 0
-    first_frames, after_frames = {}, {}
+    last = (max(want) if want else 0) + 3 * gap
+    # 1. Faces at every sample. How much each mouth moves is measured on the full-size picture
+    #    over 4 frames (a talking mouth keeps changing, a listening one barely does), minus how
+    #    much the eyes move (a head turning or someone walking moves both).
+    seen = [[] for _ in times]
+    open_ = []  # (sample, faces, [mouth stacks], [eye stacks]) still collecting frames
     for n in range(last + 1):
-        ok, frame = cap.read()
+        if not cap.grab():
+            break
+        need = n in want or any(n - o[0] in (gap, 2 * gap, 3 * gap) for o in open_)
+        if not need:
+            continue
+        ok, frame = cap.retrieve()
         if not ok:
             break
-        if n in want or n in want_after:
-            h, w = frame.shape[:2]
+        h, w = frame.shape[:2]
+        k = w / WORK_W
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if n in want:
             small = cv2.resize(frame, (WORK_W, int(h * WORK_W / w)))
-            if n in want:
-                first_frames[want[n]] = small
-            if n in want_after:
-                after_frames[want_after[n]] = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-
-    # 1. Faces at every sample, with how much the mouth moves beyond the head itself.
-    seen = []  # per sample: list of faces
-    for i, _t in enumerate(times):
-        frame = first_frames.get(i)
-        faces = detect(det, frame) if frame is not None else []
-        nxt = after_frames.get(i)
-        if faces and nxt is not None:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            faces = detect(det, small)
             for f in faces:
-                m, e = mouth_motion(gray, nxt, f["mouth"]), mouth_motion(gray, nxt, f["eyes"])
-                f["talk"] = max(0.0, m - e)
-                f["live"] = (m + e) / 2  # a photo on a screen or poster barely changes at all
+                f["mb"] = tuple(int(v * k) for v in f["mouth"])
+                f["eb"] = tuple(int(v * k) for v in f["eyes"])
+                f["ms"], f["es"] = [], []
+            seen[want[n]] = faces
+            open_.append((n, faces))
+        for o in open_:
+            if n - o[0] in (0, gap, 2 * gap, 3 * gap):
+                for f in o[1]:
+                    x1, y1, x2, y2 = f["mb"]
+                    f["ms"].append(gray[y1:y2, x1:x2].astype(np.float32))
+                    x1, y1, x2, y2 = f["eb"]
+                    f["es"].append(gray[y1:y2, x1:x2].astype(np.float32))
+        open_ = [o for o in open_ if n - o[0] < 3 * gap]
+
+    def wobble(stack):
+        if len(stack) < 2 or stack[0].size == 0 or any(s.shape != stack[0].shape for s in stack):
+            return 0.0
+        return float(np.mean(np.std(np.stack(stack), axis=0)))
+
+    for faces in seen:
         for f in faces:
-            f.setdefault("talk", 0.0)
-            f.setdefault("live", 1.0)
-        seen.append(faces)
+            m, e = wobble(f.pop("ms")), wobble(f.pop("es"))
+            f["talk"] = max(0.0, m - e)
+            f["live"] = (m + e) / 2  # a photo on a screen or poster barely changes at all
 
     # 2. Group faces into people by position (a person stays at about the same x).
     tracks = []  # {"xs": {sample: cx}, "talk": [..], "w": [..]}
@@ -142,47 +157,169 @@ def clip_track(cap, det, start, length, step, fps):
         front = 0.15 if float(np.median([tr["cy"][k] for k in idx])) > FRONT_Y else 1.0
         return front * alive * presence * presence * conf ** 4 * (1.0 + 0.04 * talk) / (1.0 + 25.0 * spread)
 
-    win = max(2, int(round(4.0 / step)))
-    xs = [None] * n
-    cur = None
-    chosen = []
-    for lo in range(0, n, win):
-        hi = min(n, lo + win)
-        ranked = sorted(tracks, key=lambda tr: score(tr, lo, hi), reverse=True)
-        best = ranked[0] if score(ranked[0], lo, hi) > MIN_SCORE else None
-        if best is None:
+    # 3. One person per clip: the speaker of a clip is nearly always one person, and a crop that
+    #    jumps between panellists looks worse than any steady choice.
+    #    a) someone clearly talking (their mouth moves far more than anyone else's): them.
+    #    b) otherwise the face that moves far more than the others (talking with a microphone in
+    #       front of the mouth still moves the head and face).
+    #    c) otherwise, only when one person is in the shot: that person.
+    #    d) otherwise (a panel of people sitting alike, nobody clearly talking): the whole frame,
+    #       rather than guessing and showing the wrong person.
+    def talk_of(tr):
+        v = list(tr["talk"].values())
+        return float(np.percentile(v, 75)) if len(v) >= 3 else 0.0
+
+    people = [tr for tr in tracks if score(tr, 0, n) > MIN_SCORE]
+    if not people:
+        return {"t": [0.0], "x": [0.5], "wide": True}
+    by_talk = sorted(people, key=talk_of, reverse=True)
+    by_score = sorted(people, key=lambda tr: score(tr, 0, n), reverse=True)
+
+    # how animated a face is overall: someone talking (even with a microphone hiding the mouth)
+    # nods, turns and moves their face far more than people sitting and listening
+    def anim_of(tr):
+        v = list(tr["live"].values())
+        return float(np.median(v)) if v else 0.0
+
+    by_anim = sorted(people, key=anim_of, reverse=True)
+    best, why, sure = None, "", 0.0
+    present = [tr for tr in people if len(tr["xs"]) >= 0.3 * n]
+    # with several people in the shot, a real talker's mouth moves 10+ times more than anyone
+    # else's; a listener touching their chin or face only reaches a few times
+    need = 6.0 if len(present) >= 2 else 2.0
+    if talk_of(by_talk[0]) >= 0.3 and (len(by_talk) == 1 or talk_of(by_talk[0]) >= need * talk_of(by_talk[1])):
+        best, why = by_talk[0], "talk"
+        sure = talk_of(by_talk[0]) / max(0.05, talk_of(by_talk[1]) if len(by_talk) > 1 else 0.05)
+    elif len(people) > 1 and anim_of(by_anim[0]) >= 1.8 * anim_of(by_anim[1]):
+        best, why = by_anim[0], "anim"
+        sure = anim_of(by_anim[0]) / max(0.05, anim_of(by_anim[1]))
+    if best is None and len(by_talk) > 1 and by_talk[0] is by_anim[0] and talk_of(by_talk[0]) >= 0.3:
+        # both signals point at the same person, each a bit ahead of everyone else: the mouth
+        # moves most AND the face moves most (a mic over the mouth weakens each on its own)
+        rt = talk_of(by_talk[0]) / max(0.05, talk_of(by_talk[1]))
+        ra = anim_of(by_anim[0]) / max(0.05, anim_of(by_anim[1]))
+        if rt >= 1.3 and ra >= 1.3:
+            best, why, sure = by_talk[0], "both", min(rt, ra)
+    if best is None and len(present) <= 1:
+        # nobody visibly talking: only safe when there is just one person in the shot. With
+        # several, the speaker may be the one the camera can't see well (turned sideways, behind
+        # a head in the audience), and the clearest face is then a listener sitting next to them.
+        best, why = by_score[0], "solo"
+
+    def follow(tr):
+        xs = [tr["xs"].get(k) for k in range(n)]
+        known = [x for x in xs if x is not None]
+        if not known:
+            return None
+        prev, filled = known[0], []
+        for x in xs:  # gaps (no face) filled from neighbours
+            prev = x if x is not None else prev
+            filled.append(prev)
+        held, out = filled[0], []
+        for x in filled:  # hold still unless the face moves noticeably: no wobble
+            if abs(x - held) > 0.06:
+                held = x
+            out.append(round(held, 4))
+        # where the face sits up/down and how big it is (whole clip, so the crop doesn't bob)
+        return {"t": [round(t, 3) for t in times], "x": out, "wide": False,
+                "y": round(float(np.median(list(tr["cy"].values()))), 4), "fw": round(float(np.median(list(tr["w"].values()))), 4)}
+
+    wide = {"t": [0.0], "x": [0.5], "wide": True}
+    if present:
+        # where the row of people is (up/down), so a split screen can show them, not the slides
+        wide["y"] = round(float(np.median([np.median(list(tr["cy"].values())) for tr in present])), 4)
+    pick = (follow(best) if best is not None else None) or wide
+    # everyone in the shot, so a later pass can follow someone else (the named speaker's seat)
+    pick["people"] = [{"x": round(float(np.median(list(tr["xs"].values()))), 4), "follow": follow(tr)} for tr in present]
+    pick["why"], pick["sure"] = why, round(float(sure), 2)
+    pick["picked"] = round(float(np.median(list(best["xs"].values()))), 4) if best is not None else None
+    return pick
+
+
+def name_key(name):
+    # "Shailesh Baidwan, Group President" and "Shailesh, Maya" are the same person
+    first = (name or "").split(",")[0].strip().lower()
+    return first.split()[0] if first else ""
+
+
+def by_seat(results, clips):
+    """In a panel (several people sitting in the shot) everyone keeps their seat. The clips where
+    the speaker is plain to see tell which seat belongs to whom. Who that is comes from the voice
+    heard (when the sound was split by voice) or else the clip's speaker name. That then decides
+    the clips where the picture alone can't (the speaker turned away, a mic over the mouth, a
+    listener touching their face): the frame follows the seat of whoever is heard, switching when
+    the voice changes, and a guess that lands on someone else's seat becomes the whole frame."""
+    NEAR = 0.035
+    MIN_TURN = 1.2  # shorter turns ("yes", "thank you") don't move the frame
+
+    def main_voice(c):
+        turns = [t for t in (c.get("turns") or []) if t[1] - t[0] >= MIN_TURN]
+        if not turns:
+            return None
+        time = {}
+        for a, b, v in turns:
+            time[v] = time.get(v, 0) + (b - a)
+        v, t = max(time.items(), key=lambda kv: kv[1])
+        return f"v{v}" if t >= 0.5 * float(c.get("len") or t) else None
+
+    # who each clip is: its main voice (the sound) or else the name on the clip
+    who = [main_voice(c) or (f"n:{name_key(c.get('speaker'))}" if name_key(c.get("speaker")) else "") for c in clips]
+    votes = {}
+    for r, k in zip(results, who):
+        # any clear pick counts (talk: 6x anyone else, face movement: 1.8x); a seat claimed by two
+        # people goes to the one with more and surer picks
+        if k and len(r.get("people", [])) >= 2 and r.get("why") in ("talk", "anim", "both") and r.get("picked") is not None:
+            votes.setdefault(k, []).append((r["picked"], r["sure"]))
+    # a voice and a name are the same person when they share clips: their seats join up
+    for c, k in zip(clips, who):
+        n = name_key(c.get("speaker"))
+        if k.startswith("v") and n and f"n:{n}" in votes and k not in votes:
+            votes[k] = votes[f"n:{n}"]
+    seat = {k: float(np.median([x for x, _ in v])) for k, v in votes.items() if max(x for x, _ in v) - min(x for x, _ in v) < 2 * NEAR}
+    # two people on one seat: one of them was a listener mistaken for the speaker. The one seen
+    # there in more clips (then: more surely) keeps it.
+    weight = {k: (len(votes[k]), sum(w for _, w in votes[k])) for k in seat}
+    lose = {k for k in seat if any(kk != k and abs(seat[kk] - seat[k]) < NEAR and weight[kk] > weight[k] and kk[:1] == k[:1] for kk in seat)}
+    seat = {k: x for k, x in seat.items() if k not in lose}
+
+    out = []
+    for r, c, k in zip(results, clips, who):
+        people = r.pop("people", [])
+        picked = r.pop("picked", None)
+        if len(people) < 2 or not seat:
+            out.append(r)
             continue
-        # Stay with the current person unless the new one is clearly better.
-        if cur is not None and cur is not best and score(cur, lo, hi) > 0 and score(best, lo, hi) < score(cur, lo, hi) * 1.5:
-            best = cur
-        cur = best
-        chosen.append(best)
-        for k in range(lo, hi):
-            xs[k] = best["xs"].get(k)
-    # Nobody worth following (only the audience, a photo, or no faces): show the whole frame.
-    if not chosen:
-        return {"t": [0.0], "x": [0.5], "wide": True}
-    # Fill gaps (no face) from neighbours, centre if nothing was ever found.
-    known = [x for x in xs if x is not None]
-    if not known:
-        return {"t": [0.0], "x": [0.5], "wide": True}
-    prev = known[0]
-    filled = []
-    for x in xs:
-        prev = x if x is not None else prev
-        filled.append(prev)
-    # Hold still unless the face moves noticeably: no wobble from detection noise.
-    held, out = filled[0], []
-    for x in filled:
-        if abs(x - held) > 0.06:
-            held = x
-        out.append(round(held, 4))
-    # Where the followed face sits up/down and how big it is (whole clip, so the crop doesn't bob):
-    # used to zoom in on the speaker and keep their head in the upper part of the frame.
-    cys = [tr["cy"][k] for tr in chosen for k in tr["cy"]]
-    ws = [tr["w"][k] for tr in chosen for k in tr["w"]]
-    return {"t": [round(t, 3) for t in times], "x": out, "wide": False,
-            "y": round(float(np.median(cys)), 4), "fw": round(float(np.median(ws)), 4)}
+
+        def at_seat(key):
+            x = seat.get(key)
+            hit = [p for p in people if x is not None and abs(p["x"] - x) < NEAR and p["follow"]]
+            return hit[0]["follow"] if hit else None
+
+        turns = [t for t in (c.get("turns") or []) if t[1] - t[0] >= MIN_TURN]
+        if turns:
+            # follow whoever is heard, moment by moment
+            base = next((p["follow"] for p in people if p["follow"]), None)
+            times = base["t"] if base else r["t"]
+            xs, ys, fws, src = [], [], [], None
+            for i, t in enumerate(times):
+                v = next((f"v{tv}" for a, b, tv in turns if a - 0.3 <= t < b), None)
+                f = at_seat(v) if v else None
+                src = f or src
+                xs.append(src["x"][min(i, len(src["x"]) - 1)] if src else None)
+            if any(x is not None for x in xs):
+                first = next(x for x in xs if x is not None)
+                xs = [first if x is None else x for x in xs]
+                cur = at_seat(k) or next(f for f in (at_seat(f"v{tv}") for _, _, tv in turns) if f)
+                r = {"t": times, "x": xs, "wide": False, "y": cur["y"], "fw": cur["fw"], "why": "voice"}
+                out.append(r)
+                continue
+        mine = at_seat(k)
+        if mine:
+            r = {**mine, "why": "seat"}
+        elif picked is not None and any(abs(picked - x) < NEAR for kk, x in seat.items() if kk != k) and (k or r.get("sure", 0) < 3):
+            r = {"t": [0.0], "x": [0.5], "wide": True, "why": "other's seat", **({"y": r["y"]} if r.get("y") is not None else {})}
+        out.append(r)
+    return out
 
 
 def main():
@@ -195,7 +332,7 @@ def main():
     fps = cap.get(cv2.CAP_PROP_FPS) or 25
     step = float(req.get("step", 0.5))
     result = [clip_track(cap, det, float(c["start"]), float(c["len"]), step, fps) for c in req["clips"]]
-    print(json.dumps(result))
+    print(json.dumps(by_seat(result, req["clips"])))
 
 
 if __name__ == "__main__":

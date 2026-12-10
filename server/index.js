@@ -18,7 +18,7 @@ import { modelList, startModelDownload } from "./models.js";
 import { PARLER_PAGE, parlerStatus, saveHfToken, startHfLogin, startParlerDownload } from "./parler.js";
 import { rewriteScene, polishScript } from "./scene.js";
 import { labelSpeakers } from "./speakers.js";
-import { createShortsStore, draftShort, fillGraphics, renderShort, previewCard, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment } from "./shorts.js";
+import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment } from "./shorts.js";
 import { styleList } from "./graphics.js";
 import { createTemplateStore } from "./card-templates.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
@@ -612,6 +612,10 @@ app.post("/api/shorts/:id/draft", chapterRoute((req) => {
     const short = await draftShort(p, req.body, update);
     return shortsStore.setShort(p.id, short);
   });
+}));
+app.post("/api/shorts/:id/topics", chapterRoute((req) => {
+  const p = shortsStore.load(req.params.id);
+  return startShortJob(p.id, "shorts-topics", async (update) => shortsStore.setTopics(p.id, await findTopics(p, req.body, update)));
 }));
 app.post("/api/shorts/:id/fill-graphics", chapterRoute((req) => {
   const p = shortsStore.load(req.params.id);

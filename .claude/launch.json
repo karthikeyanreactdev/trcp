@@ -4,8 +4,26 @@
     {
       "name": "dev",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "dev"],
+      "runtimeArgs": [
+        "run",
+        "dev"
+      ],
       "port": 5173
+    },
+    {
+      "name": "dev-5175",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "concurrently",
+        "-k",
+        "-n",
+        "api,web",
+        "-c",
+        "blue,green",
+        "node --watch server/index.js",
+        "vite --port 5175 --strictPort"
+      ],
+      "port": 5175
     }
   ]
 }
