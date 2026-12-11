@@ -514,6 +514,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
 
           <section className="card">
             <h3><Icon name="sliders" /> Look and sound</h3>
+            <p className="hint">Your settings and logos are saved as the default for new projects.</p>
             <div className="grid3">
               <div className="field framing">
                 <label>Framing</label>
@@ -543,6 +544,33 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
                         ? "The whole stage (or the slides) on top, the speaker below."
                       : "The middle of the picture, filling the screen."}
                 </span>
+              </div>
+              <div className="field setbox">
+                <label className="check setmain"><input type="checkbox" checked={look.tighten !== false} onChange={(e) => setLook("tighten", e.target.checked)} /> <b>Remove pauses</b> <span className="muted">cut out silence between words</span></label>
+                {look.tighten !== false && (
+                  <div className="setrows">
+                    <span className="setlab">Cut pauses over</span>
+                    <span className="setctl">
+                      <select value={Math.round((look.silenceMin || 0.15) * 1000)} onChange={(e) => setLook("silenceMin", Number(e.target.value) / 1000)}>
+                        {[80, 100, 150, 200, 300, 500, 1000].map((n) => <option key={n} value={n}>{n} ms</option>)}
+                      </select>
+                    </span>
+                    <span className="setlab">Keep around words</span>
+                    <span className="setctl">
+                      <select value={Math.round((look.silencePad || 0.04) * 1000)} onChange={(e) => setLook("silencePad", Number(e.target.value) / 1000)}>
+                        {[20, 30, 40, 50, 80, 100].map((n) => <option key={n} value={n}>{n} ms</option>)}
+                      </select>
+                    </span>
+                    <span className="setlab">Silence level</span>
+                    <span className="setctl">
+                      <select value={look.silenceDb || 0} onChange={(e) => setLook("silenceDb", Number(e.target.value))}>
+                        <option value={0}>Auto</option>
+                        {[-25, -30, -35, -40, -45, -50, -55, -60].map((d) => <option key={d} value={d}>{d} dB</option>)}
+                      </select>
+                    </span>
+                  </div>
+                )}
+                <label className="check setmain"><input type="checkbox" checked={look.wholeSentences !== false} onChange={(e) => setLook("wholeSentences", e.target.checked)} /> <b>Full sentences</b> <span className="muted">never stop mid-sentence</span></label>
               </div>
               <div className="field setbox">
                 <label className="check setmain"><input type="checkbox" checked={look.captions} onChange={(e) => setLook("captions", e.target.checked)} /> <b>Captions</b> <span className="muted">what is said, as text on screen</span></label>
@@ -1738,14 +1766,16 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
   const quotes = short.quotes || [];
   const max = look.quoteMax || 20;
   const [found, setFound] = useState({});
-  const key = JSON.stringify([quotes.map((q) => [q.id, q.kind, q.text, q.refined, q.off, q.start, q.end, q.parts]), max]);
+  const [again, setAgain] = useState(0); // v4: asks again once the video's pauses are found
+  const key = JSON.stringify([quotes.map((q) => [q.id, q.kind, q.text, q.refined, q.off, q.start, q.end, q.parts]), max, look.wholeSentences, look.tighten, look.silenceDb, look.silenceMin, look.silencePad, again]);
   useEffect(() => {
     if (!quotes.some((q) => q.text) || !hasTranscript) return setFound({});
     const t = setTimeout(() => {
       api
         .post(`/api/shorts4/${projectId}/match-quotes`, { quotes, max })
         .then((r) => {
-          setFound({ ...Object.fromEntries(r.quotes.map((q, k) => [quotes[k]?.id, q])), seconds: r.seconds });
+          setFound({ ...Object.fromEntries(r.quotes.map((q, k) => [quotes[k]?.id, q])), seconds: r.seconds, scanning: r.scanning, tightened: r.tightened });
+          if (r.scanning) setTimeout(() => setAgain((n) => n + 1), 6000);
           // the times the shown lines use, so the scenes can count them and avoid them
           const used = r.quotes.filter((q) => q.use);
           onPlaced?.({ seconds: r.seconds || 0, ranges: used.flatMap((q) => (q.parts?.length >= 2 ? q.parts : [{ start: q.start, end: q.end }]).map((x) => ({ ...x, kind: q.kind }))) });
@@ -1766,7 +1796,7 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
     : m.start === null ? ["miss", q.refined ? "refined text not found: only delete words, or Undo edit" : "not found in the subtitles"]
     : q.off ? ["off", "not shown"]
     : m.use ? ["use", "in the video"]
-    : plen(m) > max ? ["skip", `too long: ${plen(m).toFixed(1)} s, the limit is ${max} s`]
+    : (m.len ?? plen(m)) > max ? ["skip", `too long: ${(m.len ?? plen(m)).toFixed(1)} s, the limit is ${max} s`]
     : m.use && plen(m) > (look.sceneMax || 12) + 0.05 ? ["use", `in the video · longer than ${look.sceneMax || 12} s: shorten it?`]
     : ["skip", `no room: ${max} s used by the lines above`];
   const shown = quotes.filter((q) => found[q.id]?.use).length;
@@ -1785,6 +1815,7 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
         Add the lines as they are said. The app finds each one in the subtitles (its time comes from there). Tick <b>Show</b> for the ones you want in the video. They play first, Bold → Fresh → Insightful, up to {max} s, then the key-point scenes.
       </p>
       {!hasTranscript && <p className="hint warn">Add the transcript first (step 1): the lines are found in it.</p>}
+      {found.scanning && <p className="hint">Finding pauses…</p>}
       <div className="qlogo">
         <span className="setlab"><b>Corner logo</b> <span className="muted">top right while the lines play (the flags go top left). PNG, GIF (animates) or SVG.</span></span>
         <span className="row tightrow">
@@ -1840,8 +1871,12 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
                         <Icon name="play" /> {plen({ ...m, parts: q.parts }).toFixed(1)} s
                       </button>
                     )}
+                    {m && m.start !== null && found.tightened && m.len < plen({ ...m, parts: q.parts }) - 0.05 && (
+                      <span className="qtight" title="Length after removing pauses">→ {m.len.toFixed(1)} s</span>
+                    )}
                     <span className="qstate">{label}</span>
                   </div>
+                  {m?.finish?.unsure && <p className="qfinish warn">⚠ Check the ending: {m.finish.unsure}</p>}
                   {m && m.start !== null && (
                     <div className="qwho">
                       <FramePreview c={short.speakerCheck?.items?.[q.id]} at={m} frameUrl={frameUrl} aspect={look.aspect} />
@@ -2308,11 +2343,11 @@ function EventCard({ p, id, setP, busy, job, runJob, setError }) {
       <div className="chstephead">
         <h3><span className="snum">★</span> Event</h3>
         <span className="hint">
-          {ag ? <>From <b>{ag.event.title}</b>{ag.how === "video id" ? " · matched by the video id" : ag.how === "title" ? " · matched by the title" : ""}</> : "The event's agenda export gives exact speaker names, titles, organisations and photos, and the event name."}
+          {ag ? <>{ag.event.title}</> : "Load the event file to get speaker names and photos."}
         </span>
       </div>
       {events === null ? null : !events.length ? (
-        <div className="row wrap">{filePick("Load event data (.json)…")}<span className="hint">The agenda export: the event and its sessions with speakers and moderators. Loaded once for all v4 projects.</span></div>
+        <div className="row wrap">{filePick("Load event data (.json)…")}</div>
       ) : (
         <>
           <div className="row wrap">
@@ -2323,10 +2358,10 @@ function EventCard({ p, id, setP, busy, job, runJob, setError }) {
             )}
             <input className="evq" placeholder="Find a session…" value={q} onChange={(e) => setQ(e.target.value)} disabled={!!busy} />
             <select className="evsel" value={ag?.event?.id === eid ? ag.session.id : ""} onChange={(e) => pick(e.target.value)} disabled={!!busy}>
-              <option value="">{ag ? "— No session (don't use event data)" : `— Pick this video's session (${shown.length})`}</option>
+              <option value="">{ag ? "— None" : "— Pick the session"}</option>
               {shown.map((s) => <option key={s.id} value={s.id}>{s.date.slice(5)} {hm(s.start)} · {s.stage} · {s.title}</option>)}
             </select>
-            {filePick("Load newer data…")}
+            {filePick("Load again…")}
           </div>
           {ag && (
             <>
@@ -2348,9 +2383,8 @@ function EventCard({ p, id, setP, busy, job, runJob, setError }) {
               </div>
               <div className="row wrap">
                 <button className="primary sm" disabled={!!busy} onClick={() => runJob("event", `/api/shorts4/${id}/agenda/apply`, {})}>
-                  <Icon name="wand" /> {busy === "event" ? "Using the event data…" : "Use for names, photos and event name"}
+                  <Icon name="wand" /> {busy === "event" ? "Applying…" : "Use these names and photos"}
                 </button>
-                <span className="hint">Sets every line and scene to these exact names (for the name straps), fills the Speakers card with their photos (saved into this project from the event's links), and puts “{ag.event.title}” and the date in the opener. Check speakers and Find who speaks also pick only from these people.</span>
               </div>
               {busy === "event" && job && <JobStatus job={job} />}
             </>
@@ -2360,3 +2394,4 @@ function EventCard({ p, id, setP, busy, job, runJob, setError }) {
     </section>
   );
 }
+

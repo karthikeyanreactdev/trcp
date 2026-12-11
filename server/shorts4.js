@@ -261,19 +261,19 @@ export function sentenceEndAt(words, t, maxExtra = 15) {
   if (punct) {
     while (k < words.length - 1 && !endsSentence(words[k].text)) {
       if (words[k + 1].end - words[j].end > maxExtra) {
-        unsure = `no end of the sentence within ${maxExtra} s after “${words[j].text}”`;
+        unsure = "the sentence is very long";
         break;
       }
       k += 1;
     }
-    if (k === words.length - 1 && !endsSentence(words[k].text)) unsure = "the transcript ends mid-sentence";
+    if (k === words.length - 1 && !endsSentence(words[k].text)) unsure = "the subtitles end mid-sentence";
     // a full stop followed by a small letter: an abbreviation, or a sentence split by the captions
     const nx = words[k + 1];
-    if (!unsure && nx && /^[a-z]/.test(nx.text) && /\.["'”’)\]]*$/.test(words[k].text)) unsure = `“${words[k].text} ${nx.text}”: the sentence may go on`;
+    if (!unsure && nx && /^[a-z]/.test(nx.text) && /\.["'”’)\]]*$/.test(words[k].text)) unsure = "it may continue";
   } else {
     // no punctuation in this transcript: go on while the words clearly continue
     while (k < words.length - 1 && words[k + 1].end - words[j].end <= maxExtra && (CONTINUES.has(norm(words[k].text)) || (/^[a-z]/.test(words[k + 1].text) && words[k + 1].start - words[k].end < 0.35))) k += 1;
-    unsure = "the transcript has no punctuation: the end of the sentence is a guess";
+    unsure = "no full stops in the subtitles";
   }
   // the clip ends after that word (a little after, but not into the next word)
   const next = words[k + 1];
@@ -293,84 +293,115 @@ export function lastSentenceEndIn(words, a, b) {
 }
 
 // ---------- v4: pauses (silence) ----------
-// The silences in the whole video are found once (ffmpeg silencedetect, every pause of 50 ms or
-// more) and kept per video and level; what counts as a pause to remove (longer than silenceMin)
-// and the padding kept around words are applied afterwards, so changing them needs no new scan.
+// The video's loudness is measured once, every 10 ms, and kept per video (workspace/silence).
+// The pauses are then found in it for any clip and setting with no new scan: runs quieter than
+// the level, longer than silenceMin. The automatic level is set per clip, from that stretch's
+// own background and speech levels (rooms and microphones differ across a talk).
 const SILENCE_DIR = path.join(ROOT, "workspace", "silence");
-function ffmpegLog(args) {
-  return new Promise((resolve, reject) => {
-    const pr = spawn("ffmpeg", ["-hide_banner", "-nostats", ...args], { stdio: ["ignore", "ignore", "pipe"] });
-    let err = "";
-    pr.stderr.on("data", (d) => (err += d));
-    pr.on("error", reject);
-    pr.on("close", (code) => (code === 0 ? resolve(err) : reject(new Error(`ffmpeg exited ${code}: ${err.split("\n").slice(-3).join(" ")}`))));
-  });
-}
+const STEP = 0.01;
 function silenceFile(videoPath) {
   let size = 0;
   try {
     size = fs.statSync(videoPath).size;
   } catch {}
-  return path.join(SILENCE_DIR, `${crypto.createHash("sha1").update(`${videoPath}|${size}`).digest("hex").slice(0, 16)}.json`);
+  return path.join(SILENCE_DIR, `${crypto.createHash("sha1").update(`${videoPath}|${size}`).digest("hex").slice(0, 16)}.env`);
 }
-const readJson = (f) => {
+const envs = new Map();
+// the loudness envelope (dB, one value per 10 ms) when the video was measured already, else null
+export function cachedSilence(p) {
+  const f = silenceFile(p.videoPath);
+  if (envs.has(f)) return envs.get(f);
   try {
-    return JSON.parse(fs.readFileSync(f, "utf8"));
+    const buf = fs.readFileSync(f);
+    const env = { db: new Int8Array(buf.buffer, buf.byteOffset, buf.length) };
+    envs.set(f, env);
+    return env;
   } catch {
     return null;
   }
-};
-// the level used: the one set, or automatic: about 14 dB under the video's average loudness
-const levelOf = (c, look) => look.silenceDb || Math.round(Math.max(-55, Math.min(-25, (c?.mean ?? -30) - 14)));
-// the silences already found (null when the video wasn't scanned at this level yet)
-export function cachedSilence(p, look) {
-  const c = readJson(silenceFile(p.videoPath));
-  if (!c || c.mean === undefined) return null;
-  return c.lists?.[levelOf(c, look)] || null;
 }
 const scanning = new Map();
 export function silenceMap(p, look, update = () => {}) {
+  const have = cachedSilence(p);
+  if (have) return Promise.resolve(have);
   const f = silenceFile(p.videoPath);
-  const key = `${f}|${look.silenceDb}`;
-  if (!scanning.has(key)) {
-    scanning.set(key, (async () => {
-      const c = readJson(f) || { lists: {} };
-      if (c.mean === undefined) {
-        update({ step: "Measuring how loud the video is" });
-        const out = await ffmpegLog(["-i", p.videoPath, "-vn", "-af", "volumedetect", "-f", "null", "-"]);
-        c.mean = Number(/mean_volume: (-?[\d.]+) dB/.exec(out)?.[1]);
-        if (!Number.isFinite(c.mean)) c.mean = -30;
-      }
-      const db = levelOf(c, look);
-      if (!c.lists[db]) {
-        update({ step: `Finding the pauses (below ${db} dB)` });
-        const out = await ffmpegLog(["-i", p.videoPath, "-vn", "-af", `silencedetect=noise=${db}dB:d=0.05`, "-f", "null", "-"]);
-        const list = [];
-        let open = null;
-        for (const m of out.matchAll(/silence_(start|end): (-?[\d.]+)/g)) {
-          const v = Math.max(0, Number(m[2]));
-          if (m[1] === "start") open = v;
-          else if (open !== null) list.push([Math.round(open * 1000) / 1000, Math.round(v * 1000) / 1000]), (open = null);
+  if (!scanning.has(f)) {
+    update({ step: "Measuring the sound, to find the pauses" });
+    scanning.set(f, new Promise((resolve, reject) => {
+      const per = 80; // 8000 samples a second: 80 per 10 ms
+      const pr = spawn("ffmpeg", ["-v", "error", "-i", p.videoPath, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], { stdio: ["ignore", "pipe", "pipe"] });
+      const out = [];
+      let sum = 0;
+      let n = 0;
+      let carry = Buffer.alloc(0);
+      pr.stdout.on("data", (d) => {
+        const b = carry.length ? Buffer.concat([carry, d]) : d;
+        const whole = b.length - (b.length % 2);
+        for (let i = 0; i < whole; i += 2) {
+          const v = b.readInt16LE(i) / 32768;
+          sum += v * v;
+          if (++n === per) {
+            out.push(Math.max(-100, Math.min(0, Math.round(10 * Math.log10(sum / per + 1e-12)))));
+            sum = 0;
+            n = 0;
+          }
         }
-        if (open !== null) list.push([open, p.duration || open + 1]);
-        c.lists[db] = list;
+        carry = b.subarray(whole);
+      });
+      pr.on("error", reject);
+      pr.on("close", async (code) => {
+        if (code !== 0) return reject(new Error(`ffmpeg exited ${code}`));
+        const db = Int8Array.from(out);
         await fsp.mkdir(SILENCE_DIR, { recursive: true });
-        await fsp.writeFile(f, JSON.stringify(c));
-      }
-      return { db, mean: c.mean, list: c.lists[db] };
-    })().finally(() => scanning.delete(key)));
+        await fsp.writeFile(f, Buffer.from(db.buffer));
+        const env = { db };
+        envs.set(f, env);
+        resolve(env);
+      });
+    }).finally(() => scanning.delete(f)));
   }
-  return scanning.get(key);
+  return scanning.get(f);
+}
+// the level below which [a, b] counts as silent: the one set, or automatic: 45% of the way from
+// the stretch's background level (its quietest 10%) up to its speech level (its loudest 30%)
+export function silenceLevel(env, a, b, look) {
+  if (look.silenceDb) return look.silenceDb;
+  const i0 = Math.max(0, Math.floor((a - 5) / STEP));
+  const i1 = Math.min(env.db.length, Math.ceil((b + 5) / STEP));
+  const v = Array.from(env.db.subarray(i0, i1)).sort((x, y) => x - y);
+  if (v.length < 50) return -40;
+  const floor = v[Math.floor(v.length * 0.1)];
+  const speech = v[Math.floor(v.length * 0.7)];
+  return Math.round(Math.max(-60, Math.min(-20, floor + 0.45 * (speech - floor))));
+}
+// the silent runs in [a, b]: [start, end] in seconds (a blip under 30 ms inside a pause, a
+// click or breath, doesn't break it)
+function silencesIn(env, a, b, look) {
+  const thr = silenceLevel(env, a, b, look);
+  const i0 = Math.max(0, Math.floor(a / STEP));
+  const i1 = Math.min(env.db.length, Math.ceil(b / STEP));
+  const runs = [];
+  let open = -1;
+  for (let i = i0; i <= i1; i++) {
+    const quiet = i < i1 && env.db[i] < thr;
+    if (quiet && open < 0) open = i;
+    if (!quiet && open >= 0) {
+      const prev = runs[runs.length - 1];
+      if (prev && open - prev[1] <= 3) prev[1] = i;
+      else runs.push([open, i]);
+      open = -1;
+    }
+  }
+  return runs.map(([x, y]) => [x * STEP, y * STEP]);
 }
 // What plays of [a, b] with the pauses taken out: the spoken pieces, each with silencePad kept
 // before and after its words. A pause shorter than silenceMin stays (it is part of the speech).
-export function keepPieces(a, b, silences, look) {
-  if (!silences?.length || b - a < 0.2) return [{ start: a, end: b }];
+export function keepPieces(a, b, env, look) {
+  if (!env || b - a < 0.2) return [{ start: a, end: b }];
   const pad = look.silencePad ?? 0.04;
   const min = look.silenceMin ?? 0.15;
   let keep = [{ start: a, end: b }];
-  for (const [s0, s1] of silences) {
-    if (s1 <= a || s0 >= b) continue;
+  for (const [s0, s1] of silencesIn(env, a, b, look)) {
     const gs = Math.max(a, s0);
     const ge = Math.min(b, s1);
     if (ge - gs < min) continue;
@@ -436,8 +467,8 @@ export function placeQuotes(quotes, cues, max, look = {}, silences = null) {
     if (m && !hand && look.wholeSentences !== false) {
       const e = sentenceEndAt(words, m.end - 0.25);
       const was = m.end;
-      if (e.end > m.end + 0.05) m.end = e.end;
-      finish = { added: Math.round((m.end - was) * 10) / 10, unsure: e.unsure, last: e.last };
+      m.end = e.end; // (also when the line already ends a sentence: never into the next one)
+      finish = { added: Math.max(0, Math.round((m.end - was) * 10) / 10), unsure: e.unsure, last: e.last };
     }
     const at = m ? { start: m.start, end: m.end } : { start: null, end: null };
     return { ...q, ...at, finish, edited: !!q.refined || hand, score: m?.score || 0, said: at.start === null ? "" : said(at.start, at.end) };
@@ -579,10 +610,66 @@ export function tidyShort(short = {}, total = Infinity) {
 
 // ---------- projects on disk ----------
 
+// v4: your defaults. The last settings you used (Look and sound, logos and motion, opener,
+// closer, pauses, captions, name strap) are kept in workspace/shorts4-defaults/, with a copy of
+// every logo / music file they use, and each new project starts with them (and its own copy).
+const NOT_DEFAULT = ["openerTitle", "dateline", "event", "tickerText"]; // this video's own text
+const DEFAULT_FILES = ["eventLogo", "endLogo", "linesLogo", "musicFile"];
+
 export function createShortsStore(root) {
   fs.mkdirSync(root, { recursive: true });
   const dirOf = (id) => path.join(root, path.basename(String(id)));
   const fileOf = (id) => path.join(dirOf(id), "project.json");
+  const defDir = path.join(path.dirname(root), "shorts4-defaults");
+  const defFile = path.join(defDir, "defaults.json");
+  function readDefaults() {
+    try {
+      return JSON.parse(fs.readFileSync(defFile, "utf8"));
+    } catch {
+      return null;
+    }
+  }
+  // keep this project's settings as the defaults, copying its logos into the defaults folder
+  function saveDefaults(id, look) {
+    try {
+      const keep = Object.fromEntries(Object.entries(look || {}).filter(([k]) => !NOT_DEFAULT.includes(k)));
+      fs.mkdirSync(path.join(defDir, "assets"), { recursive: true });
+      for (const k of DEFAULT_FILES) {
+        const rel = keep[k];
+        if (!rel) continue;
+        const src = path.join(dirOf(id), rel);
+        const dst = path.join(defDir, "assets", path.basename(rel));
+        if (!fs.existsSync(src)) {
+          if (!fs.existsSync(dst)) keep[k] = "";
+          continue;
+        }
+        if (!fs.existsSync(dst)) fs.copyFileSync(src, dst);
+        keep[k] = `assets/${path.basename(rel)}`;
+      }
+      const tmp = `${defFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ from: id, savedAt: new Date().toISOString(), look: keep }, null, 2));
+      fs.renameSync(tmp, defFile);
+    } catch (e) {
+      console.error("Saving the v4 defaults failed:", e.message);
+    }
+  }
+  // a new project: the default settings, and its own copy of the default logos
+  function defaultLook(id) {
+    const look = { ...(readDefaults()?.look || {}) };
+    for (const k of DEFAULT_FILES) {
+      const rel = look[k];
+      if (!rel) continue;
+      const src = path.join(defDir, "assets", path.basename(rel));
+      if (!fs.existsSync(src)) {
+        look[k] = "";
+        continue;
+      }
+      fs.mkdirSync(path.join(dirOf(id), "assets"), { recursive: true });
+      fs.copyFileSync(src, path.join(dirOf(id), "assets", path.basename(rel)));
+      look[k] = `assets/${path.basename(rel)}`;
+    }
+    return look;
+  }
 
   function load(id) {
     try {
@@ -640,7 +727,7 @@ export function createShortsStore(root) {
       return view(
         save({
           id, title, videoPath, duration: info.duration, width: info.width, height: info.height,
-          srtText: null, subtitlesName: null, short: tidyShort({}, info.duration), renders: [], createdAt: new Date().toISOString(),
+          srtText: null, subtitlesName: null, short: tidyShort({ look: defaultLook(id) }, info.duration), renders: [], createdAt: new Date().toISOString(),
         })
       );
     },
@@ -656,13 +743,16 @@ export function createShortsStore(root) {
       p.title = String(title || "").trim().slice(0, 120) || p.title;
       return view(save(p));
     },
-    setShort(id, short) {
+    setShort(id, short, { asDefault = false } = {}) {
       const p = load(id);
       const { topics, ...rest } = short || {};
       if (Array.isArray(topics)) p.topics = topics;
       p.short = tidyShort(rest, p.duration);
+      if (asDefault) saveDefaults(id, p.short.look);
       return view(save(p));
     },
+    saveDefaults: (id) => saveDefaults(id, load(id).short?.look),
+    defaults: () => readDefaults(),
     // v4: the session from the event data (null clears it)
     setAgenda(id, agenda) {
       const p = load(id);
@@ -915,7 +1005,7 @@ export async function draftShort(p, { engine, ollamaModel, seconds = 45, focus =
   // v3: the lines play first and count toward the length: the scenes fill the rest, and never
   // reuse a moment a line already plays
   const sh0 = tidyShort(p.short, p.duration);
-  const sil0 = sh0.look.tighten ? cachedSilence(p, sh0.look) : null;
+  const sil0 = sh0.look.tighten ? cachedSilence(p) : null;
   const linesUsed = placeQuotes(sh0.quotes, all, sh0.look.quoteMax, sh0.look, sil0).quotes.filter((q) => q.use);
   const linesSec = linesUsed.reduce((a, q) => a + q.len, 0);
   const lineRanges = usedRanges(linesUsed);
@@ -1003,7 +1093,7 @@ Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:
     }
     const earlier = lastSentenceEndIn(whole, a, a + sceneMax + 0.5);
     if (earlier) return [a, earlier];
-    unsureNotes.push(`${hms(a)}: one sentence runs past ${sceneMax} s; kept whole`);
+    unsureNotes.push(`${hms(a)}: the sentence is longer than ${sceneMax} s`);
     return [a, fin.end];
   };
   const segments = (d.segments || [])
@@ -1047,7 +1137,7 @@ Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:
     }, [])
     .slice(0, MAX_SCENES);
   // v4: sentence ends that couldn't be decided for sure, for checking by hand
-  for (const n of unsureNotes) update({ log: `Check the sentence end at ${n}.` });
+  for (const n of unsureNotes) update({ log: `⚠ Check the ending at ${n}.` });
   // v3: whatever still touches a line (or an earlier scene) is cut out
   {
     const taken = [...lineRanges];
@@ -1329,7 +1419,7 @@ export function fullNameOnScreen(sp, screen) {
 export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   const cues = p.srtText ? parseSrt(p.srtText) : [];
   const short = tidyShort(p.short, p.duration);
-  const placed = placeQuotes(short.quotes, cues, short.look.quoteMax);
+  const placed = placeQuotes(short.quotes, cues, short.look.quoteMax, short.look, short.look.tighten ? cachedSilence(p) : null);
   const items = [
     ...placed.quotes.filter((q) => q.start !== null && q.text).map((q) => ({ id: q.id, kind: "line", start: q.start, end: q.end, speaker: q.speaker })),
     ...short.segments.map((s) => ({ id: s.id, kind: "scene", start: s.start, end: s.end, speaker: s.speaker })),
@@ -1610,6 +1700,19 @@ async function renderClipPiece({ video, info, it, W, H, look, track, out, framin
   }
   args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
   await run("ffmpeg", args);
+}
+
+// v4: the stretch [a, b] (seconds into the clip) of a clip's speaker track, starting at 0
+function sliceTrack(tr, a, b) {
+  if (!tr || tr.wide || !Array.isArray(tr.t) || !tr.t.length) return tr;
+  let j = 0;
+  while (j + 1 < tr.t.length && tr.t[j + 1] <= a) j += 1;
+  const t = [0];
+  const x = [tr.x[j]];
+  tr.t.forEach((tt, k) => {
+    if (tt > a && tt < b) t.push(Math.round((tt - a) * 1000) / 1000), x.push(tr.x[k]);
+  });
+  return { ...tr, t, x };
 }
 
 // Draw a card's layers into a transparent PNG (scripts/layers.py).
@@ -2098,23 +2201,52 @@ export async function renderShort(p, dir, update, opts = {}) {
   // v3: the user's Bold / Fresh / Insightful lines first (found in the subtitles, up to
   // quoteMax seconds, by priority), each with its flag; then the key-point scenes, minus any
   // that repeat those lines.
-  const placed = placeQuotes(short.quotes, cues, look.quoteMax);
+  // v4: the pauses in the video (found once, kept), to take out of every clip
+  let silences = null;
+  if (look.tighten && info.hasAudio) {
+    try {
+      silences = await silenceMap(p, look, update);
+      update({ log: `Removing pauses over ${Math.round(look.silenceMin * 1000)} ms.` });
+    } catch (e) {
+      update({ log: `Couldn't remove pauses (${e.message}).` });
+    }
+  }
+  const placed = placeQuotes(short.quotes, cues, look.quoteMax, look, silences);
+  for (const q of placed.quotes.filter((x) => x.use && x.finish)) {
+    const what = `${q.kind[0].toUpperCase()}${q.kind.slice(1)} line`;
+    if (q.finish.added >= 0.3) update({ log: `${what}: extended ${q.finish.added} s to finish the sentence.` });
+    if (q.finish.unsure) update({ log: `⚠ Check the ending of the ${what}: ${q.finish.unsure}.` });
+  }
   const quoteClips = placed.quotes.filter((q) => q.use).sort((x, y) => TAGS.indexOf(x.kind) - TAGS.indexOf(y.kind)).map((q) => ({ ...segment({ id: q.id, start: q.start, end: q.end, parts: q.parts, speaker: q.speaker }, p.duration), flag: q.kind }));
   const missed = placed.quotes.filter((q) => q.start === null);
   if (short.quotes.some((q) => q.text)) update({ log: `Lines: ${quoteClips.length} of ${short.quotes.filter((q) => q.text).length} play (${placed.seconds} s)${missed.length ? `; ${missed.length} not found in the subtitles` : ""}.` });
   // v3: no moment plays twice: the times the lines use, and each earlier scene's, are cut out of
   // the scenes (a scene with too little left is left out)
   const taken = usedRanges(quoteClips);
+  // v4: every scene ends after the last word of a complete sentence
+  const allWords = look.wholeSentences ? wordsOf(cues) : null;
+  let finished = 0;
+  const segs0 = short.segments.map((sg, i) => {
+    if (!allWords || sg.audio === "voice") return sg;
+    const last = sg.parts?.length >= 2 ? sg.parts[sg.parts.length - 1] : sg;
+    const e = sentenceEndAt(allWords, last.end - 0.2);
+    if (e.unsure) update({ log: `⚠ Check the ending of scene ${i + 1}: ${e.unsure}.` });
+    if (e.end <= last.end + 0.1) return sg;
+    finished += 1;
+    const end = Math.min(p.duration || e.end, e.end);
+    return sg.parts?.length >= 2 ? { ...sg, end, parts: sg.parts.map((x, k) => (k === sg.parts.length - 1 ? { ...x, end } : x)) } : { ...sg, end };
+  });
+  if (finished) update({ log: `Extended ${finished} scene(s) to finish the sentence.` });
   const scenes = [];
   let trimmed = 0;
-  for (const s of short.segments) {
+  for (const s of segs0) {
     const c = clearOf(s, taken);
     if (!c) continue;
     if (c !== s) trimmed += 1;
     scenes.push(c);
     taken.push(...usedRanges([c]));
   }
-  if (scenes.length < short.segments.length) update({ log: `Left out ${short.segments.length - scenes.length} scene(s) that repeat a line or another scene.` });
+  if (scenes.length < segs0.length) update({ log: `Left out ${short.segments.length - scenes.length} scene(s) that repeat a line or another scene.` });
   if (trimmed) update({ log: `Cut the repeated part out of ${trimmed} scene(s).` });
   if (!quoteClips.length && !scenes.length) throw new Error("Nothing to show: add lines or scenes.");
 
@@ -2126,7 +2258,7 @@ export async function renderShort(p, dir, update, opts = {}) {
   const withMontage = (k) => look[k] !== "reveal" && montage.length > 0 && st[k === "openerShow" ? "opener" : "closer"] !== "none";
   const montageLen = 0.5 + montage.length * 1.1;
   if ((look.openerShow !== "reveal" || look.closerShow !== "reveal") && !montage.length) update({ log: "No speakers for the montage yet: run Check speakers (or fill the Speakers card)." });
-  const plan = [
+  let plan = [
     ...(reveal("openerShow") && st.opener !== "none" && (look.eventLogo || meta.title) ? [{ kind: "opener", len: st.openerSeconds }] : []),
     ...(withMontage("openerShow") ? [{ kind: "montage", len: montageLen }] : []),
     ...(look.introCards ? short.intro : []).map((c) => ({ kind: "card", card: c, text: c.voiceText })),
@@ -2138,6 +2270,25 @@ export async function renderShort(p, dir, update, opts = {}) {
     ...(withMontage("closerShow") ? [{ kind: "montage", len: montageLen }] : []),
     ...(reveal("closerShow") && st.closer !== "none" && (look.endLogo || meta.endText) ? [{ kind: "closer", len: st.closerSeconds }] : []),
   ];
+  // v4: the pauses out: each clip (or part) becomes its spoken pieces, played back to back with
+  // hard cuts. Every piece is cut from the video with its own sound and trimmed to whole frames,
+  // so picture and sound stay together however many cuts there are.
+  if (silences) {
+    const before = plan.filter((it) => it.kind === "clip").reduce((a, it) => a + it.seg.end - it.seg.start, 0);
+    let cuts = 0;
+    plan = plan.flatMap((it) => {
+      if (it.kind !== "clip" || it.text?.trim() || it.seg.audio === "voice") return [it];
+      const keep = keepPieces(it.seg.start, it.seg.end, silences, look);
+      if (keep.length === 1 && keep[0].start === it.seg.start && keep[0].end === it.seg.end) return [it];
+      cuts += keep.length - 1;
+      const group = keep.map((r, k) => ({ kind: "clip", text: "", piece: true, seg: { ...it.seg, start: r.start, end: r.end, parts: [], captionText: "", cont: !!it.seg.cont || k > 0, more: !!it.seg.more || k < keep.length - 1 } }));
+      group[0].tight = { seg: it.seg, items: group };
+      for (const g of group.slice(1)) g.tightOf = group[0];
+      return group;
+    });
+    const after = plan.filter((it) => it.kind === "clip").reduce((a, it) => a + it.seg.end - it.seg.start, 0);
+    update({ log: `Removed pauses: ${(before - after).toFixed(1)} s shorter.` });
+  }
   const voiced = plan.filter((it) => it.text?.trim());
   for (let k = 0; k < voiced.length; k++) {
     const it = voiced[k];
@@ -2153,7 +2304,8 @@ export async function renderShort(p, dir, update, opts = {}) {
   for (const it of plan) {
     const base = it.len || (it.kind === "card" ? it.card.seconds : it.seg.end - it.seg.start);
     // whole frames (30 fps), so every part's picture and sound are exactly the same length
-    const len = Math.max(1, Math.round(Math.max(base, it.voiceWav ? it.voiceDur + (it.kind === "card" ? 0.6 : 0.4) : 0) * 30)) / 30;
+    // (v4: a piece between pauses can be short: at least 2 frames)
+    const len = it.piece ? Math.max(2, Math.round(base * 30)) / 30 : Math.max(1, Math.round(Math.max(base, it.voiceWav ? it.voiceDur + (it.kind === "card" ? 0.6 : 0.4) : 0) * 30)) / 30;
     it.t0 = t;
     it.t1 = t + len;
     t += len;
@@ -2162,12 +2314,17 @@ export async function renderShort(p, dir, update, opts = {}) {
 
   // 2. Where the speaker is in each clip.
   const clipsInPlan = plan.filter((it) => it.kind === "clip");
+  // v4: the speaker is found per whole clip (a piece between pauses is too short to tell);
+  // each piece then takes its stretch of the clip's track
+  const units = clipsInPlan.filter((it) => !it.tightOf);
+  const unitSeg = (it) => (it.tight ? it.tight.seg : it.seg);
+  const unitLen = (it) => (it.tight ? it.tight.seg.end - it.tight.seg.start : it.t1 - it.t0);
   let tracks = [];
   const follow = framing === "speaker" || framing === "split";
   const unnamed = clipsInPlan.some((it) => !it.seg.speaker);
   let spans = [];
   if (follow || (unnamed && look.strap)) {
-    spans = clipsInPlan.map((it) => ({ start: it.seg.start, len: it.t1 - it.t0, speaker: it.seg.speaker || "" }));
+    spans = units.map((it) => ({ start: unitSeg(it).start, len: unitLen(it), speaker: it.seg.speaker || "" }));
     // listen first: who is heard when (the clips only), so the frame follows the voice
     update({ step: "Listening for who speaks in each clip", progress: 0.3 });
     const t0 = Date.now();
@@ -2187,7 +2344,7 @@ export async function renderShort(p, dir, update, opts = {}) {
       let n = 0;
       main.forEach((v, k) => {
         if (v !== null && !spans[k].speaker && nameOf[v]) {
-          clipsInPlan[k].seg = { ...clipsInPlan[k].seg, speaker: nameOf[v] };
+          for (const g of units[k].tight ? units[k].tight.items : [units[k]]) g.seg = { ...g.seg, speaker: nameOf[v] };
           spans[k].speaker = nameOf[v];
           n += 1;
         }
@@ -2218,7 +2375,12 @@ export async function renderShort(p, dir, update, opts = {}) {
     } else if (it.kind === "montage") await renderMontagePiece({ p, dir, W, H, info, look, people: montage, bgAt: clipsInPlan[0]?.seg.start || 0, len: it.t1 - it.t0, work, out: file, tag: it.t0 < 1 ? "open" : "close" });
     else if (it.kind === "speakers") await renderSpeakersPiece({ p, dir, W, H, info, look, sc: short.speakersCard, bgAt: clipsInPlan[0]?.seg.start || 0, len: it.t1 - it.t0, work, out: file });
     else if (it.kind === "card") await renderCardPiece({ video: p.videoPath, dir, it, W, H, out: file, accent: look.cardAccent, hasAudio: info.hasAudio });
-    else await renderClipPiece({ video: p.videoPath, info, it, W, H, look, track: tracks[clipsInPlan.indexOf(it)], out: file, framing, grade: gradeFilter(st) });
+    else {
+      const head = it.tightOf || it;
+      const tr = tracks[units.indexOf(head)];
+      const track = head.tight ? sliceTrack(tr, it.seg.start - head.tight.seg.start, it.seg.end - head.tight.seg.start) : tr;
+      await renderClipPiece({ video: p.videoPath, info, it, W, H, look, track, out: file, framing, grade: gradeFilter(st) });
+    }
     pieces.push(file);
   }
   // The parts are joined in the final pass below, each trimmed to its exact length. (Joining

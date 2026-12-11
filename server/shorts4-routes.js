@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
-import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent } from "./shorts4.js";
+import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./shorts4.js";
 import { createEventStore } from "./events4.js";
 import { parseSrt } from "./srt.js";
 import { transcribeMovie } from "./transcribe.js";
@@ -67,7 +67,8 @@ export function mountShorts4(app, { root, jobs, startJob, chapterRoute, cardTemp
   app.patch(`${B}/:id`, chapterRoute((req) => store.rename(req.params.id, req.body.title)));
   app.delete(`${B}/:id`, chapterRoute((req) => (store.remove(req.params.id), { ok: true })));
   app.put(`${B}/:id/transcript`, chapterRoute((req) => store.setTranscript(req.params.id, req.body.name, String(req.body.text || ""))));
-  app.put(`${B}/:id/short`, chapterRoute((req) => store.setShort(req.params.id, req.body.short)));
+  // v4: what you change by hand also becomes the default for new projects
+  app.put(`${B}/:id/short`, chapterRoute((req) => store.setShort(req.params.id, req.body.short, { asDefault: true })));
   app.post(`${B}/:id/asset`, chapterRoute((req) => store.addAsset(req.params.id, req.body.name, req.body.data)));
   // saving a card design from a v3 project (the list of designs is shared with v2)
   app.post("/api/shorts4-templates", chapterRoute((req) => cardTemplates.save(store.dirOf(store.load(req.body.projectId).id), req.body)));
@@ -134,7 +135,15 @@ export function mountShorts4(app, { root, jobs, startJob, chapterRoute, cardTemp
   app.post(`${B}/:id/match-quotes`, chapterRoute((req) => {
     const p = store.load(req.params.id);
     const short = tidyShort({ ...(p.short || {}), quotes: req.body.quotes || [], look: { ...(p.short?.look || {}), quoteMax: req.body.max } }, p.duration);
-    return placeQuotes(short.quotes, p.srtText ? parseSrt(p.srtText) : [], short.look.quoteMax);
+    // v4: lengths with the pauses out, once the video's pauses are known (found in the background
+    // the first time: the answer says so, and the page asks again)
+    let sil = null;
+    let scanning = false;
+    if (short.look.tighten && fs.existsSync(p.videoPath)) {
+      sil = cachedSilence(p);
+      if (!sil) (scanning = true), silenceMap(p, short.look).catch(() => {});
+    }
+    return { ...placeQuotes(short.quotes, p.srtText ? parseSrt(p.srtText) : [], short.look.quoteMax, short.look, sil), scanning };
   }));
   // the music library (workspace/music-library)
   app.get("/api/shorts4-music", chapterRoute(() => musicLibrary()));

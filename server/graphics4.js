@@ -316,14 +316,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       // orange line draws across, logo wipes in above it, headline rises below, dateline last
       const ly = Math.round(H * 0.47);
       rect(3, a + 0.15, b, x, ly, W - x * 2, px(6), C.primary, { grow: 520, fade: [0, 200] });
-      if (title) titleBlock(px(78), ly + px(40), "#FFFFFF", { delay: 0.95 });
+      if (title) titleBlock(px(78), ly + px(40), "#FFFFFF", { delay: 0.95, align: "center" });
       // event and dateline stacked above the line, each kept to one line
       [meta.dateline, meta.event].filter(Boolean).forEach((ln, k) => {
         const size = px(30);
         let t = ln.toUpperCase();
         while (t.length > 4 && estW(t, size, 0.72) > W - x * 2) t = t.slice(0, -2);
         if (t !== ln.toUpperCase()) t = `${t.trim()}…`;
-        text(4, a + 1.35 + k * 0.12, b, "BodyB", x, ly - px(62) - k * px(46), t, `\\fs${size}\\fsp${px(4)}\\1c${col(k ? "#FFFFFF" : readable(C.primary))}\\fad(250,200)`);
+        add(4, a + 1.35 + k * 0.12, b, "BodyB", `{\\an8\\pos(${W / 2},${ly - px(62) - k * px(46)})\\fs${size}\\fsp${px(4)}\\1c${col(k ? "#FFFFFF" : readable(C.primary))}\\fad(250,200)}${assText(t)}`);
       });
     } else if (st.opener === "news" || st.opener === "breaking") {
       // coloured bars sweep across, then a headline panel
@@ -336,16 +336,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         add(4, a + 0.45, b, "Head", `{\\an5\\pos(${W / 2},${py - px(90)})\\fs${px(86)}\\1c&HFFFFFF&\\fscx140\\fscy140\\t(0,180,\\fscx100\\fscy100)\\t(400,520,\\alpha&H80&)\\t(520,640,\\alpha&H00&)}${assText((st.label || "BREAKING NEWS").toUpperCase().includes("BREAKING") ? "BREAKING NEWS" : st.label)}`);
         add(5, a + 0.45, a + 0.6, "Box", `{\\an7\\pos(0,0)\\1c&HFFFFFF&\\1a&H40&\\bord0\\shad0\\p1}m 0 0 l ${W} 0 l ${W} ${H} l 0 ${H}{\\p0}`);
       } else if (st.label) {
-        add(4, a + 0.6, b, "Panel", `{\\an7\\pos(${x},${py - px(95)})\\fs${px(36)}\\3c${col(C.primary)}\\1c&HFFFFFF&\\fad(150,200)}${assText(st.label)}`);
+        add(4, a + 0.6, b, "Panel", `{\\an8\\pos(${W / 2},${py - px(95)})\\fs${px(36)}\\3c${col(C.primary)}\\1c&HFFFFFF&\\fad(150,200)}${assText(st.label)}`);
       }
       if (title) {
         const lines = wrap(title, px(70), W - x * 2 - px(40));
         lines.forEach((ln, k) =>
-          add(4, a + 0.75 + k * 0.08, b, "Panel", `{\\an7\\move(${x - px(40)},${py + k * px(100)},${x},${py + k * px(100)},0,260)\\fs${px(64)}\\1c${col(dark)}\\3c&HFFFFFF&\\fad(120,200)}${assText(ln)}`)
+          add(4, a + 0.75 + k * 0.08, b, "Panel", `{\\an8\\move(${W / 2 - px(40)},${py + k * px(100)},${W / 2},${py + k * px(100)},0,260)\\fs${px(64)}\\1c${col(dark)}\\3c&HFFFFFF&\\fad(120,200)}${assText(ln)}`)
         );
       }
       const sy = py + Math.max(1, wrap(title, px(70), W - x * 2 - px(40)).length) * px(100) + px(30);
-      subLines(px(34), 0, W - x * 2, { upper: false, k: 0.56 }).forEach((ln, k) => text(4, a + 1.2 + k * 0.1, b, "Shadowed", x, sy + k * px(46), ln, `\\fs${px(34)}\\q2\\fad(200,200)`));
+      subLines(px(34), 0, W - x * 2, { upper: false, k: 0.56 }).forEach((ln, k) => add(4, a + 1.2 + k * 0.1, b, "Shadowed", `{\\an8\\pos(${W / 2},${sy + k * px(46)})\\fs${px(34)}\\q2\\fad(200,200)}${assText(ln)}`));
     } else if (st.opener === "corporate" || st.opener === "data") {
       // two lines draw out from the middle; data adds a grid; logo pops; title fades up
       if (st.opener === "data") {
@@ -394,6 +394,31 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   // ---------- lower thirds ----------
   // v3: the flag in the top-right corner on the user's Bold / Fresh / Insightful lines: the
   // kind's own text and colours (look.flags), sliding in from the right.
+  // v4: a clip with its pauses taken out plays as pieces: its words are timed over the whole clip
+  // (the subtitle times), then each moved to where it plays; a word in a removed pause goes to
+  // the start of the next piece
+  function tightWords(head) {
+    const ps = head.tight.seg;
+    const group = head.tight.items;
+    const seen = new Set();
+    const pc = group.flatMap((g) => g.cues || []).filter((c) => !seen.has(c) && seen.add(c)).sort((x, y) => x.start - y.start);
+    const lines = ps.captionText ? ps.captionText.split("\n").map((l) => l.trim()) : null;
+    let src;
+    if (lines && lines.length === pc.length) src = pc.flatMap((c, k) => timeWords(lines[k], Math.max(ps.start, c.start), Math.min(ps.end, c.end)));
+    else if (lines && pc.length) src = timeWords(lines.join(" "), Math.max(ps.start, pc[0].start), Math.min(ps.end, pc[pc.length - 1].end));
+    else src = pc.flatMap((c) => timeWords(c.text, c.start, c.end)).filter((w) => (w.start + w.end) / 2 >= ps.start + 0.15 && (w.start + w.end) / 2 <= ps.end - 0.15);
+    const map = (t) => {
+      for (const g of group) {
+        if (t < g.seg.start) return g.t0;
+        if (t <= g.seg.end) return g.t0 + Math.min(t - g.seg.start, g.t1 - g.t0);
+      }
+      return group[group.length - 1].t1;
+    };
+    return src.map((w) => {
+      const a = map(w.start);
+      return { ...w, start: a, end: Math.max(a + 0.06, map(w.end)) };
+    });
+  }
   function cornerCard(it) {
     const f = it.seg.flag && (look.flags || {})[it.seg.flag];
     if (!f || it.seg.cont) return;
@@ -602,6 +627,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     const s = it.seg;
     let words;
     if (s.audio === "voice" && s.voiceText) words = timeWords(s.voiceText, it.t0 + 0.1, it.t0 + 0.1 + it.voiceDur);
+    else if (it.tightOf) words = []; // v4: a later piece of a clip with its pauses out: the first piece has the words
+    else if (it.tight) words = tightWords(it);
     else {
       // captions edited in the clip editor: one line per transcript line keeps that line's
       // timing; a different number of lines is spread over the clip's speech
@@ -613,8 +640,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       // clip (a clip that starts or ends mid-line doesn't squeeze in the words cut off)
       else words = it.cues.flatMap((c) => timeWords(c.text, it.t0 + c.start - s.start, it.t0 + c.end - s.start)).filter((w) => (w.start + w.end) / 2 >= it.t0 + 0.15 && (w.start + w.end) / 2 <= it.t1 - 0.15);
     }
-    if (look.captions) captionsFor(words, it.t1);
-    if (st.statPop) statPop(words, it.t1);
+    const wordsEnd = it.tight ? it.tight.items[it.tight.items.length - 1].t1 : it.t1;
+    if (look.captions && words.length) captionsFor(words, wordsEnd);
+    if (st.statPop && words.length) statPop(words, wordsEnd);
     // v3: a name on every line and scene (or only when the speaker changes)
     if (look.strap && s.speaker && !s.cont && (look.strapWhen !== "change" || s.speaker !== lastSpeaker)) {
       const a = it.t0 + 0.4;
