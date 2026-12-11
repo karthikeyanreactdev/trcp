@@ -233,6 +233,10 @@ def clip_track(cap, det, start, length, step, fps):
     pick["people"] = [{"x": round(float(np.median(list(tr["xs"].values()))), 4), "follow": follow(tr)} for tr in present]
     pick["why"], pick["sure"] = why, round(float(sure), 2)
     pick["picked"] = round(float(np.median(list(best["xs"].values()))), 4) if best is not None else None
+    # v3: everyone's mouth movement at each moment, for the voice-to-seat pass across all clips
+    pick["samples"] = {"times": [round(t, 3) for t in times], "people": [
+        {"x": round(float(np.median(list(tr["xs"].values()))), 4), "fw": float(np.median(list(tr["w"].values()))), "talk": {str(i): float(v) for i, v in tr["talk"].items()}}
+        for tr in present]}
     return pick
 
 
@@ -242,7 +246,66 @@ def name_key(name):
     return first.split()[0] if first else ""
 
 
-def by_seat(results, clips):
+def seats_by_voice(results, clips, NEAR, MIN_TURN):
+    """v3: which seat each voice belongs to, from ALL the clips together. In a wide panel shot the
+    faces are tiny and one clip's mouth movement is unreliable: a moderator who nods and gestures
+    can look busier than the person talking. So, seat by seat: how much more does that mouth move
+    while voice V is heard than while other voices are heard? Someone who always moves scores the
+    same either way; the speaker's mouth moves more exactly when their voice is on. Each voice gets
+    the seat where that difference is clearly biggest; one voice per seat."""
+    SMALL = 0.035  # faces narrower than this (share of the width): a wide shot of the stage
+    obs = []  # (seat x, voice heard, relative mouth movement)
+    xs_all = []
+    for r, c in zip(results, clips):
+        smp = r.get("samples") or {}
+        ppl = [p for p in smp.get("people", []) if p["fw"] < SMALL]
+        turns = [t for t in (c.get("turns") or []) if t[1] - t[0] >= MIN_TURN]
+        if len(ppl) < 2 or not turns:
+            continue
+        for i, t in enumerate(smp.get("times", [])):
+            v = next((tv for a, b, tv in turns if a <= t < b), None)
+            vals = [(p["x"], p["talk"].get(str(i))) for p in ppl]
+            vals = [(x, m) for x, m in vals if m is not None]
+            if v is None or len(vals) < 2:
+                continue
+            mean = sum(m for _, m in vals) / len(vals)
+            for x, m in vals:
+                obs.append((x, v, m / max(0.05, mean)))
+                xs_all.append(x)
+    if not obs:
+        return {}
+    # seats: the x positions, grouped
+    cents = []
+    for x in sorted(xs_all):
+        if cents and abs(cents[-1][-1] - x) < NEAR:
+            cents[-1].append(x)
+        else:
+            cents.append([x])
+    seats = [float(np.median(c)) for c in cents if len(c) >= 6]
+    seat_of = lambda x: min(range(len(seats)), key=lambda j: abs(seats[j] - x)) if seats else None
+    voices = sorted({v for _, v, _ in obs})
+    score = {}
+    for j in range(len(seats)):
+        for v in voices:
+            on = [m for x, vv, m in obs if seat_of(x) == j and abs(seats[j] - x) < NEAR and vv == v]
+            off = [m for x, vv, m in obs if seat_of(x) == j and abs(seats[j] - x) < NEAR and vv != v]
+            if len(on) >= 4 and len(off) >= 4:
+                score[(j, v)] = float(np.median(on)) - float(np.median(off))
+    out, used_seat, used_v = {}, set(), set()
+    for (j, v), d in sorted(score.items(), key=lambda kv: -kv[1]):
+        if d < 0.25 or j in used_seat or v in used_v:
+            continue
+        # clearly ahead of this voice's next-best seat
+        rest = [dd for (jj, vv), dd in score.items() if vv == v and jj != j]
+        if rest and d < max(rest) + 0.2:
+            continue
+        out[f"v{v}"] = seats[j]
+        used_seat.add(j)
+        used_v.add(v)
+    return out
+
+
+def by_seat(results, clips, lone=False):
     """In a panel (several people sitting in the shot) everyone keeps their seat. The clips where
     the speaker is plain to see tell which seat belongs to whom. Who that is comes from the voice
     heard (when the sound was split by voice) or else the clip's speaker name. That then decides
@@ -268,22 +331,35 @@ def by_seat(results, clips):
     for r, k in zip(results, who):
         # any clear pick counts (talk: 6x anyone else, face movement: 1.8x); a seat claimed by two
         # people goes to the one with more and surer picks
-        if k and len(r.get("people", [])) >= 2 and r.get("why") in ("talk", "anim", "both") and r.get("picked") is not None:
+        # lone (v3): a shot where only the talking person's face was found also teaches their seat,
+        # when the talking was clear (in wide panel shots the others are often too small to find)
+        many = len(r.get("people", [])) >= 2 or (lone and r.get("why") == "talk" and r.get("sure", 0) >= 10)
+        if k and many and r.get("why") in ("talk", "anim", "both") and r.get("picked") is not None:
             votes.setdefault(k, []).append((r["picked"], r["sure"]))
     # a voice and a name are the same person when they share clips: their seats join up
     for c, k in zip(clips, who):
         n = name_key(c.get("speaker"))
         if k.startswith("v") and n and f"n:{n}" in votes and k not in votes:
             votes[k] = votes[f"n:{n}"]
+    voice_seat = seats_by_voice(results, clips, NEAR, MIN_TURN) if lone else {}
+    if voice_seat:
+        # v3: a pick that lands on a seat known to be another voice's was a listener, not this
+        # speaker: it doesn't count as a vote (the speaker's other, clearer clips then decide)
+        votes = {k: [(x, w) for x, w in v if not any(kk != k and abs(x - xx) < NEAR for kk, xx in voice_seat.items())] for k, v in votes.items()}
+        votes = {k: v for k, v in votes.items() if v}
     seat = {k: float(np.median([x for x, _ in v])) for k, v in votes.items() if max(x for x, _ in v) - min(x for x, _ in v) < 2 * NEAR}
     # two people on one seat: one of them was a listener mistaken for the speaker. The one seen
     # there in more clips (then: more surely) keeps it.
     weight = {k: (len(votes[k]), sum(w for _, w in votes[k])) for k in seat}
     lose = {k for k in seat if any(kk != k and abs(seat[kk] - seat[k]) < NEAR and weight[kk] > weight[k] and kk[:1] == k[:1] for kk in seat)}
     seat = {k: x for k, x in seat.items() if k not in lose}
+    if lone:
+        # v3: seats learned from the voices across all clips win over single-clip guesses
+        seat.update(voice_seat)
 
     out = []
     for r, c, k in zip(results, clips, who):
+        r.pop("samples", None)
         people = r.pop("people", [])
         picked = r.pop("picked", None)
         if len(people) < 2 or not seat:
@@ -324,7 +400,9 @@ def by_seat(results, clips):
 
 def main():
     req = json.load(sys.stdin)
-    det = cv2.FaceDetectorYN.create(req["model"], "", (320, 320), 0.6, 0.3, 50)
+    # topK: how many candidate boxes the detector keeps. 50 (the old value) lets a slide full of
+    # big photo faces crowd out the small real faces in a wide stage shot; v3 asks for 5000.
+    det = cv2.FaceDetectorYN.create(req["model"], "", (320, 320), 0.6, 0.3, int(req.get("topK", 50)))
     cap = cv2.VideoCapture(req["video"])
     if not cap.isOpened():
         print(json.dumps({"error": "Could not open the video."}))
@@ -332,7 +410,7 @@ def main():
     fps = cap.get(cv2.CAP_PROP_FPS) or 25
     step = float(req.get("step", 0.5))
     result = [clip_track(cap, det, float(c["start"]), float(c["len"]), step, fps) for c in req["clips"]]
-    print(json.dumps(by_seat(result, req["clips"])))
+    print(json.dumps(by_seat(result, req["clips"], lone=bool(req.get("loneSeat")))))
 
 
 if __name__ == "__main__":

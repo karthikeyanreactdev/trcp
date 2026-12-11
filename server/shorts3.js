@@ -1125,7 +1125,7 @@ export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   update({ step: "Finding where each speaker sits", progress: 0.6 });
   let tracks = [];
   try {
-    tracks = await findFaces(p.videoPath, spans);
+    tracks = await findFaces(p.videoPath, spans, FACE_OPTS);
   } catch (e) {
     update({ log: `Couldn't find faces (${e.message}).` });
   }
@@ -1403,6 +1403,10 @@ async function imageInput(file, dur) {
   if (/\b(gif|apng)\b/.test(fmt)) return ["-ignore_loop", "0", ...t, "-i", file];
   return ["-loop", "1", ...t, "-i", file];
 }
+
+// v3: the face finder keeps more candidates (small faces in wide stage shots) and learns a
+// speaker's seat from a shot where only they were found talking
+const FACE_OPTS = { topK: 5000, loneSeat: true };
 
 // v3: who goes in the montage: the Speakers card's included people, else everyone Check
 // speakers named (one each, preferring a shot where the face was found)
@@ -1919,7 +1923,7 @@ export async function renderShort(p, dir, update, opts = {}) {
   if (follow) {
     update({ step: "Finding the speaker in each clip", progress: 0.34 });
     try {
-      tracks = await findFaces(p.videoPath, spans);
+      tracks = await findFaces(p.videoPath, spans, FACE_OPTS);
       const n = tracks.filter((x) => !x.wide).length;
       update({ log: `Following the speaker in ${n} of ${tracks.length} clips${n < tracks.length ? "; the others show the whole frame" : ""}.` });
     } catch (e) {

@@ -165,7 +165,8 @@ export function findVoices(moviePath, clips) {
   });
 }
 
-export function findFaces(moviePath, clips) {
+// opts (v3 only; v2 calls without them and keeps the old behaviour): { topK, loneSeat }
+export function findFaces(moviePath, clips, opts = {}) {
   return new Promise((resolve, reject) => {
     const p = spawn(PY, [path.join(ROOT, "scripts", "faces.py")], { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -182,7 +183,7 @@ export function findFaces(moviePath, clips) {
         reject(new Error(`Finding faces failed (${code}): ${err.split("\n").filter((l) => !/WARN/.test(l)).slice(-3).join(" ")}`));
       }
     });
-    p.stdin.end(JSON.stringify({ video: moviePath, model: FACE_MODEL, clips: clips.map((c) => ({ start: c.start, len: c.len, speaker: c.speaker || "", turns: c.turns || [] })), step: 0.5 }));
+    p.stdin.end(JSON.stringify({ video: moviePath, model: FACE_MODEL, clips: clips.map((c) => ({ start: c.start, len: c.len, speaker: c.speaker || "", turns: c.turns || [] })), step: 0.5, ...opts }));
   });
 }
 

@@ -7,6 +7,7 @@ import { toSrt } from "./subs.js";
 import { ChapterStudio } from "./ChapterStudio.jsx";
 import { ShortsStudio } from "./ShortsStudio.jsx";
 import { ShortsStudio3 } from "./ShortsStudio3.jsx";
+import { ShortsStudio4 } from "./ShortsStudio4.jsx";
 import { LanguagePicker } from "./LanguagePicker.jsx";
 
 export const WPS = 1.6; // Tamil words spoken per second at normal speed (estimate)
@@ -115,7 +116,7 @@ export default function App() {
   const [dialog, setDialog] = useState(null);
   const [modelsOpen, setModelsOpen] = useState(false);
   // Which tool is open: the recap steps, or YouTube chapters for a full video.
-  const [mode, setMode] = useState(() => (location.hash.startsWith("#shorts3") ? "shorts3" : location.hash.startsWith("#shorts") ? "shorts" : load("app.mode", "recap")));
+  const [mode, setMode] = useState(() => (location.hash.startsWith("#shorts4") ? "shorts4" : location.hash.startsWith("#shorts3") ? "shorts3" : location.hash.startsWith("#shorts") ? "shorts" : load("app.mode", "recap")));
   useEffect(() => save("app.mode", mode), [mode]);
   const ask = (opts) => new Promise((resolve) => setDialog({ danger: true, ...opts, resolve }));
   const closeDialog = (answer) => {
@@ -425,6 +426,9 @@ export default function App() {
         <button className={`ghost modelsbtn chaptersbtn${mode === "shorts3" ? " on" : ""}`} onClick={() => setMode(mode === "shorts3" ? "recap" : "shorts3")} title="Shorts v2 plus: your Bold / Fresh / Insightful lines first (found in the subtitles, up to 20 s, with a flag top right), then the key-point scenes; every speaker named">
           <Icon name="phone" /> Shorts v3
         </button>
+        <button className={`ghost modelsbtn chaptersbtn${mode === "shorts4" ? " on" : ""}`} onClick={() => setMode(mode === "shorts4" ? "recap" : "shorts4")} title="Shorts v4: starts as a copy of v3, with its own projects">
+          <Icon name="phone" /> Shorts v4
+        </button>
         <button className="ghost modelsbtn" onClick={() => setModelsOpen(true)}>
           <Icon name="download" /> Models
         </button>
@@ -506,6 +510,12 @@ export default function App() {
         {mode === "shorts3" && (
           <Panel title="Shorts v3" sub="Like Shorts v2, plus: your Bold, Fresh and Insightful lines play first (found in the subtitles, up to 20 s, each with its flag top right), then the key-point scenes. Every speaker named and kept in frame. Saved on this Mac.">
             <ShortsStudio3 cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} whisper={whisper} setError={setError} setNotice={setNotice} />
+          </Panel>
+        )}
+
+        {mode === "shorts4" && (
+          <Panel title="Shorts v4" sub="A copy of Shorts v3 (lines first, key-point scenes, every speaker named and kept in frame) with its own projects, for the new requirements. Saved on this Mac.">
+            <ShortsStudio4 cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} whisper={whisper} setError={setError} setNotice={setNotice} />
           </Panel>
         )}
 
