@@ -119,7 +119,7 @@ export function mountShorts4(app, { root, jobs, startJob, chapterRoute, cardTemp
   }
   app.post(`${B}/:id/render`, chapterRoute((req) => {
     const p = store.load(req.params.id);
-    return start(p.id, "shorts-render", async (update) => store.addRender(p.id, await renderShort(store.load(p.id), store.dirOf(p.id), update)));
+    return start(p.id, "shorts-render", async (update) => store.addRender(p.id, await renderShort(store.load(p.id), store.dirOf(p.id), update, { ai: req.body?.engine ? { engine: req.body.engine, ollamaModel: req.body.ollamaModel } : null })));
   }));
   app.get(`${B}/:id/video`, (req, res) => {
     try {
@@ -139,7 +139,7 @@ export function mountShorts4(app, { root, jobs, startJob, chapterRoute, cardTemp
     // the first time: the answer says so, and the page asks again)
     let sil = null;
     let scanning = false;
-    if (short.look.tighten && fs.existsSync(p.videoPath)) {
+    if ((short.look.tighten || short.look.wholeSentences) && fs.existsSync(p.videoPath)) {
       sil = cachedSilence(p);
       if (!sil) (scanning = true), silenceMap(p, short.look).catch(() => {});
     }

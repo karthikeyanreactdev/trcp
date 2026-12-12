@@ -404,9 +404,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     const pc = group.flatMap((g) => g.cues || []).filter((c) => !seen.has(c) && seen.add(c)).sort((x, y) => x.start - y.start);
     const lines = ps.captionText ? ps.captionText.split("\n").map((l) => l.trim()) : null;
     let src;
-    if (lines && lines.length === pc.length) src = pc.flatMap((c, k) => timeWords(lines[k], Math.max(ps.start, c.start), Math.min(ps.end, c.end)));
+    if (ps.sayTimed) src = ps.sayTimed.filter((w) => (w.start + w.end) / 2 >= ps.start && (w.start + w.end) / 2 <= ps.end); // v4: the clip's words, timed by the voice (this part's)
+    else if (lines && lines.length === pc.length) src = pc.flatMap((c, k) => timeWords(lines[k], Math.max(ps.start, c.start), Math.min(ps.end, c.end)));
     else if (lines && pc.length) src = timeWords(lines.join(" "), Math.max(ps.start, pc[0].start), Math.min(ps.end, pc[pc.length - 1].end));
-    else src = pc.flatMap((c) => timeWords(c.text, c.start, c.end)).filter((w) => (w.start + w.end) / 2 >= ps.start + 0.15 && (w.start + w.end) / 2 <= ps.end - 0.15);
+    else src = pc.flatMap((c) => timeWords(c.text, c.start, c.end)).filter((w) => (w.start + w.end) / 2 >= ps.start + 0.03 && (w.start + w.end) / 2 <= ps.end - 0.03); // v4: clips start and end on whole sentences: keep the first and last word
     const map = (t) => {
       for (const g of group) {
         if (t < g.seg.start) return g.t0;
@@ -629,6 +630,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if (s.audio === "voice" && s.voiceText) words = timeWords(s.voiceText, it.t0 + 0.1, it.t0 + 0.1 + it.voiceDur);
     else if (it.tightOf) words = []; // v4: a later piece of a clip with its pauses out: the first piece has the words
     else if (it.tight) words = tightWords(it);
+    else if (s.sayTimed) words = s.sayTimed.map((w) => ({ ...w, start: it.t0 + w.start - s.start, end: it.t0 + w.end - s.start })).filter((w) => w.start < it.t1 - 0.05 && w.end > it.t0); // v4: timed by the voice
     else {
       // captions edited in the clip editor: one line per transcript line keeps that line's
       // timing; a different number of lines is spread over the clip's speech
@@ -638,7 +640,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       else if (lines && it.cues.length) words = timeWords(lines.join(" "), span(it.cues[0])[0], span(it.cues[it.cues.length - 1])[1]);
       // each subtitle's words timed over its whole line, keeping only those said inside the
       // clip (a clip that starts or ends mid-line doesn't squeeze in the words cut off)
-      else words = it.cues.flatMap((c) => timeWords(c.text, it.t0 + c.start - s.start, it.t0 + c.end - s.start)).filter((w) => (w.start + w.end) / 2 >= it.t0 + 0.15 && (w.start + w.end) / 2 <= it.t1 - 0.15);
+      else words = it.cues.flatMap((c) => timeWords(c.text, it.t0 + c.start - s.start, it.t0 + c.end - s.start)).filter((w) => (w.start + w.end) / 2 >= it.t0 + 0.03 && (w.start + w.end) / 2 <= it.t1 - 0.03);
     }
     const wordsEnd = it.tight ? it.tight.items[it.tight.items.length - 1].t1 : it.t1;
     if (look.captions && words.length) captionsFor(words, wordsEnd);

@@ -15,12 +15,13 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import crypto from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { run, probe, duration, concatCopy, concatAudio } from "./ffmpeg.js";
 import { compactSrt, parseSrt, secondsToTs, tsToSeconds } from "./srt.js";
 import { synthesize, ownPaceVoice } from "./tts.js";
 import { findFaces, findVoices } from "./render.js";
 import { runOllama } from "./ollama.js";
+import { whisperStatus } from "./transcribe.js";
 import { runCli } from "./cli.js";
 import { streamFinal, textOf } from "./script.js";
 import { tidyLayer, CANVAS_CARDS } from "./card-templates.js";
@@ -246,7 +247,10 @@ const norm = (w) => w.toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}]/gu,
 const TERMINAL = /[.?!…]["'”’)\]]*$/;
 const ABBR = /^(mr|mrs|ms|dr|prof|st|vs|etc|e\.g|i\.e|u\.s|u\.k|u\.n|inc|ltd|co|corp|no|jr|sr|approx|dept|est|fig|govt|mt)\.$/i;
 const CONTINUES = new Set("and or but so because that which who whom whose where of to in on at for with from by as than if when while about into over under between through like the a an my our your their his her its this these those is are was were be been being have has had will would can could should not very more most".split(" "));
-const endsSentence = (w) => TERMINAL.test(w) && !ABBR.test(w.replace(/["'”’)\]]+$/, ""));
+// a sentence never ends on these (a full stop after them is a subtitle mistake: "and I'll." /
+// "Add to it as we go")
+const DANGLING = new Set("and or but so because of to in on at for with from by as than if when while the a an my our your their his her its ill im ive id weve youll youre theyll theyre hell shell itll its would could should will can is are was were".split(" "));
+const endsSentence = (w) => TERMINAL.test(w) && !ABBR.test(w.replace(/["'”’)\]]+$/, "")) && !(/\.["'”’)\]]*$/.test(w) && DANGLING.has(norm(w)));
 export function wordsOf(cues) {
   return cues.flatMap((c) => timeWords(c.text, c.start, c.end));
 }
@@ -279,6 +283,423 @@ export function sentenceEndAt(words, t, maxExtra = 15) {
   const next = words[k + 1];
   const end = Math.max(t, Math.min(words[k].end + 0.25, next ? next.start + 0.03 : Infinity));
   return { end, added: Math.max(0, end - t), unsure, last: words[k].text };
+}
+// The start of the sentence that the first word at or after time t belongs to: back to the
+// word after the previous sentence's end (at most maxBack seconds): { start, added, unsure }
+export function sentenceStartAt(words, t, maxBack = 6) {
+  let i = words.findIndex((w) => (w.start + w.end) / 2 >= t);
+  if (i < 0) return { start: t, added: 0, unsure: "" };
+  const at = i;
+  let unsure = "";
+  if (!words.some((w) => /[.?!]/.test(w.text))) return { start: t, added: 0, unsure: "no full stops in the subtitles" };
+  while (i > 0 && !endsSentence(words[i - 1].text)) {
+    if (words[at].start - words[i - 1].start > maxBack) {
+      unsure = "it starts mid-sentence (the sentence began long before)";
+      i = at;
+      break;
+    }
+    i -= 1;
+  }
+  const prev = words[i - 1];
+  const start = Math.min(t, Math.max(words[i].start - 0.15, prev ? prev.end : 0));
+  return { start, added: Math.max(0, t - start), unsure, first: words[i].text };
+}
+// v4: subtitle times are often 0.1-0.5 s off the voice, so a clip's edges are moved to where the
+// voice really starts and stops (from the measured sound): the start goes back to the beginning
+// of the word under way (after a short silence), the end on to the end of the word under way.
+// Only a word's own onset / tail (up to 0.35 s of voice) is taken in: a longer stretch of voice
+// is another word, from the sentence before or after. Never later / earlier than given.
+export function voiceEdges(env, a, b, look = {}) {
+  if (!env || !(b > a)) return { start: a, end: b };
+  const pad = look.silencePad ?? 0.04;
+  const thr = silenceLevel(env, a, b, look);
+  const db = env.db;
+  const quiet = (i) => i < 0 || i >= db.length || db[i] < thr;
+  const run = 6; // 60 ms of quiet marks the gap before / after a word
+  let start = a;
+  let i = Math.round(a / STEP) + 3;
+  if (![1, 2, 3, 4, 5, 6].every((k) => quiet(Math.round(a / STEP) - k))) {
+    const lim = Math.round((a - 0.6) / STEP);
+    for (let n = 0; i > lim; i--) {
+      n = quiet(i) ? n + 1 : 0;
+      if (n >= run) {
+        if (a - (i + run) * STEP <= 0.35) start = Math.min(a, Math.max(0, (i + run) * STEP - pad));
+        break;
+      }
+    }
+  }
+  let end = b;
+  const j0 = Math.round(b / STEP) - 3;
+  if (![0, 1, 2, 3, 4, 5].every((k) => quiet(Math.round(b / STEP) + k))) {
+    const lim = Math.round((b + 0.6) / STEP);
+    for (let j = j0, n = 0; j < lim; j++) {
+      n = quiet(j) ? n + 1 : 0;
+      if (n >= run) {
+        if ((j - run + 1) * STEP - b <= 0.35) end = Math.max(b, (j - run + 1) * STEP + 0.25);
+        break;
+      }
+    }
+  }
+  return { start, end };
+}
+// v4: where a clip's first and last words are really said. Subtitle times can be a second or
+// two off inside a long stretch of talk (and Whisper's own word times are no better), so the
+// cut is checked by ear instead: the real pauses near each edge are tried, nearest first, and
+// Whisper listens to the 2.5 s after (or before) each one. The pause after which it hears the
+// clip's first words (or before which it hears its last words) is the cut. What it heard is
+// kept per video. When no pause passes, the subtitle times are used.
+let whisperCli;
+async function heardIn(videoPath, t0, len) {
+  t0 = Math.max(0, Math.round(t0 * 100) / 100);
+  const file = silenceFile(videoPath).replace(/\.env$/, `-h${t0.toFixed(2)}-${len}.json`);
+  try {
+    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {}
+  if (whisperCli === undefined) {
+    try {
+      whisperCli = execFileSync("/bin/sh", ["-lc", "command -v whisper-cli"], { encoding: "utf8" }).trim() || null;
+    } catch {
+      whisperCli = null;
+    }
+  }
+  const st = whisperStatus();
+  if (!whisperCli || !st.model) return null;
+  const tmp = path.join(SILENCE_DIR, `tmp-${uid()}`);
+  await fsp.mkdir(tmp, { recursive: true });
+  try {
+    const wav = path.join(tmp, "w.wav");
+    await run("ffmpeg", ["-y", "-v", "error", "-ss", t0.toFixed(2), "-t", String(len), "-i", videoPath, "-ar", "16000", "-ac", "1", wav]);
+    await run(whisperCli, ["-m", st.modelPath, "-f", wav, "-l", "auto", "-oj", "-of", path.join(tmp, "w"), "-np"]);
+    const j = JSON.parse(await fsp.readFile(path.join(tmp, "w.json"), "utf8"));
+    const words = (j.transcription || []).map((x) => String(x.text || "")).join(" ").split(/\s+/).map(norm).filter(Boolean);
+    await fsp.writeFile(file, JSON.stringify(words));
+    return words;
+  } catch {
+    return null;
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+}
+// the pauses (50 ms or more) between two times: [start, end]
+function pausesNear(env, from, to, look) {
+  const thr = silenceLevel(env, from - 2, to + 2, look);
+  const out = [];
+  let open = -1;
+  const last = Math.round(to / STEP);
+  for (let i = Math.max(0, Math.round(from / STEP)); i <= last; i++) {
+    const quiet = env.db[i] < thr;
+    if (quiet && open < 0) open = i;
+    if ((!quiet || i === last) && open >= 0) {
+      if (i - open >= 5) out.push([open * STEP, i * STEP]);
+      open = -1;
+    }
+  }
+  return out;
+}
+// the same word, allowing Whisper's spelling slips ("dennis" / "tennis", "rackett" / "racket",
+// "tokenised" / "tokenized"), but never half of one ("rack" is not "racket")
+const sameWord = (a, b) => {
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 3) return false;
+  const d = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = d[0];
+    d[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const cur = d[j];
+      d[j] = Math.min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = cur;
+    }
+  }
+  return 1 - d[b.length] / Math.max(a.length, b.length) >= 0.75;
+};
+async function cutByEar(videoPath, env, look, t, want, side, other = []) {
+  const ws = want.map(norm).filter(Boolean);
+  const os = other.map(norm).filter(Boolean);
+  if (!env || ws.length < 2) return null;
+  const ps = pausesNear(env, t - 2.5, t + 2.5, look);
+  // the longest pauses first: a sentence ends in a pause, the words inside it in short ones
+  const tries = ps.sort((x, y) => y[1] - y[0] - (x[1] - x[0])).slice(0, 8);
+  // the words heard first / last (allowing, on the clip's own side, up to 2 words before / after
+  // them that the subtitle file left out)
+  const headAt = (h, w, off) => h && h.length >= off + 2 && sameWord(h[off], w[0]) && sameWord(h[off + 1], w[1]);
+  const tailAt = (h, w, off) => h && h.length >= off + 2 && sameWord(h[h.length - 1 - off], w[w.length - 1]) && sameWord(h[h.length - 2 - off], w[w.length - 2]);
+  const heads = (h, w, loose) => [0, ...(loose ? [1, 2] : [])].some((o) => headAt(h, w, o));
+  const tails = (h, w, loose) => [0, ...(loose ? [1, 2] : [])].some((o) => tailAt(h, w, o));
+  // what is heard just before and just after a pause
+  const sides = async (g) => [await heardIn(videoPath, g[0] - 2.5, 2.55), await heardIn(videoPath, g[1] - 0.05, 2.5)];
+  let best = null;
+  for (const g of tries) {
+    if (best) break;
+    const [pre, post] = await sides(g);
+    // the clip's words on its side, and (when known) the other sentence's on the other: Whisper
+    // can add expected words or drop a short bit at the edge of what it hears, one side can't
+    // (the loose match only with the other side checked too)
+    const ok = side === "start" ? heads(post, ws, os.length >= 2) && (os.length < 2 || tails(pre, os)) : tails(pre, ws, os.length >= 2) && (os.length < 2 || heads(post, os));
+    // Whisper also fills in a word cut in a short gap inside it: of the pauses that pass, the
+    // longest is the one between the sentences
+    if (ok && (!best || g[1] - g[0] > best[1] - best[0] + 0.02)) best = g;
+  }
+  if (!best) return null;
+  return side === "start" ? best[1] - Math.min(EDGE_LEAD, Math.max(0.02, best[1] - best[0] - 0.02)) : best[0] + Math.min(EDGE_TAIL, Math.max(0.02, best[1] - best[0] - 0.02));
+}
+// v4: caption timing from the real sound. The clip's own words (its whole sentences) are laid
+// over the time the speaker is actually talking: each sentence break on a real pause near where
+// it falls, and the words of a sentence spread over its talking time by their length. Subtitle
+// times can be a second or two off; this follows the voice.
+export async function timeBySound(texts, a, b, env, look = {}, startsAt = null) {
+  if (!env || !texts.length || !(b > a)) return null;
+  const thr = silenceLevel(env, a, b, look);
+  const runs = [];
+  let open = -1;
+  const i1 = Math.round(b / STEP);
+  for (let i = Math.round(a / STEP); i <= i1; i++) {
+    const loud = i < i1 && env.db[i] >= thr;
+    if (loud && open < 0) open = i;
+    if (!loud && open >= 0) {
+      const r = [open * STEP, i * STEP];
+      const prev = runs[runs.length - 1];
+      if (prev && r[0] - prev[1] < 0.08) prev[1] = r[1];
+      else runs.push(r);
+      open = -1;
+    }
+  }
+  const voiced = runs.filter((r) => r[1] - r[0] >= 0.04);
+  const total = voiced.reduce((t, r) => t + r[1] - r[0], 0);
+  if (total < 0.3) return null;
+  // voiced time <-> clip time; the pauses as places in voiced time
+  const gaps = [];
+  let acc = 0;
+  for (let k = 0; k < voiced.length; k++) {
+    acc += voiced[k][1] - voiced[k][0];
+    if (k < voiced.length - 1) gaps.push({ v: acc, len: voiced[k + 1][0] - voiced[k][1] });
+  }
+  const toT = (v, side) => {
+    let left = v;
+    for (const r of voiced) {
+      const d = r[1] - r[0];
+      if (left < d || (side === "end" && left <= d + 1e-6)) return r[0] + left;
+      left -= d;
+    }
+    return voiced[voiced.length - 1][1];
+  };
+  const weight = (w) => Math.max(2, norm(w).length + 1);
+  const W = texts.map(weight);
+  const sum = W.reduce((x, y) => x + y, 0);
+  // sentence breaks (. ? !) and clause breaks (, ; :) on a real pause near where each would fall
+  // by length, measured from the break before (so an error doesn't carry on). Speakers also pause
+  // inside a clause, so a pause is used only when Whisper hears the next word start right after
+  // it (startsAt); otherwise the words are spread by length.
+  const cuts = [{ at: 0, v: 0 }];
+  for (let k = 0; k < texts.length - 1; k++) {
+    const full = endsSentence(texts[k]);
+    if (!full && !/[,;:—–]["'”’)\]]*$/.test(texts[k])) continue;
+    const prev = cuts[cuts.length - 1];
+    const doneW = W.slice(prev.at, k + 1).reduce((x, y) => x + y, 0);
+    const restW = W.slice(prev.at).reduce((x, y) => x + y, 0);
+    const want = prev.v + (doneW / restW) * (total - prev.v);
+    const reach = Math.max(0.6, (want - prev.v) * 0.5);
+    const near = gaps
+      .filter((g) => g.len >= 0.12 && g.v > prev.v + 0.15 && g.v < total - 0.15 && Math.abs(g.v - want) <= reach)
+      .sort((x, y) => Math.abs(x.v - want) - x.len - (Math.abs(y.v - want) - y.len))
+      .slice(0, 3);
+    let hit = null;
+    for (const g of near) {
+      if (!startsAt) break;
+      const t = toT(g.v, "start");
+      if (await startsAt(t, texts[k + 1], texts[k + 2])) {
+        hit = g;
+        break;
+      }
+    }
+    if (hit) cuts.push({ at: k + 1, v: hit.v });
+  }
+  const bounds = [...cuts, { at: texts.length, v: total }];
+  const out = [];
+  for (let s0 = 0; s0 < bounds.length - 1; s0++) {
+    const { at: w0, v: v0 } = bounds[s0];
+    const { at: w1, v: v1 } = bounds[s0 + 1];
+    const ws = W.slice(w0, w1);
+    const tot = ws.reduce((x, y) => x + y, 0) || 1;
+    let v = v0;
+    for (let k = w0; k < w1; k++) {
+      const len = ((v1 - v0) * W[k]) / tot;
+      out.push({ text: texts[k], start: toT(v, "start"), end: Math.max(toT(v, "start") + 0.05, toT(v + len, "end")) });
+      v += len;
+    }
+  }
+  return out;
+}
+// v4: word times by ear, for captions and the word highlight: Whisper listens to the whole clip
+// once with its token timing (DTW; needs flash attention off) and the caption words are matched
+// to what it hears. Words it didn't catch are placed between their neighbours. Kept per video.
+async function heardTimed(videoPath, a, b) {
+  a = Math.max(0, Math.round(a * 100) / 100);
+  b = Math.round(b * 100) / 100;
+  const file = silenceFile(videoPath).replace(/\.env$/, `-t2-${a.toFixed(2)}-${b.toFixed(2)}.json`);
+  try {
+    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {}
+  if (whisperCli === undefined) await heardIn(videoPath, a, 0.5); // finds whisper-cli
+  const st = whisperStatus();
+  if (!whisperCli || !st.model) return null;
+  const tmp = path.join(SILENCE_DIR, `tmp-${uid()}`);
+  await fsp.mkdir(tmp, { recursive: true });
+  try {
+    const wav = path.join(tmp, "c.wav");
+    await run("ffmpeg", ["-y", "-v", "error", "-ss", a.toFixed(2), "-t", (b - a + 0.3).toFixed(2), "-i", videoPath, "-ar", "16000", "-ac", "1", wav]);
+    await run(whisperCli, ["-m", st.modelPath, "-f", wav, "-l", "auto", "-ojf", "-of", path.join(tmp, "c"), "-np", "-nfa", "-dtw", "large.v3.turbo"]);
+    const j = JSON.parse(await fsp.readFile(path.join(tmp, "c.json"), "utf8"));
+    const words = [];
+    for (const seg of j.transcription || []) {
+      for (const t of seg.tokens || []) {
+        const tx = String(t.text || "");
+        if (/^\[_/.test(tx) || !tx.trim()) continue;
+        const at = Number.isFinite(t.t_dtw) && t.t_dtw >= 0 ? a + t.t_dtw / 100 : null;
+        if (/^\s/.test(tx) || !words.length) words.push({ w: tx.trim(), t: at });
+        else words[words.length - 1].w += tx.trim();
+      }
+    }
+    const out = words.map((x) => ({ n: norm(x.w), t: x.t, w: x.w })).filter((x) => x.n && x.t !== null);
+    await fsp.writeFile(file, JSON.stringify(out));
+    return out;
+  } catch {
+    return null;
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+}
+export async function timeByEar(videoPath, texts, a, b, padded = {}) {
+  const heard = await heardTimed(videoPath, a, b);
+  if (!heard || heard.length < 2) return null;
+  const cw = texts.map(norm);
+  // the caption words matched to the heard words, in order (longest common run of same words)
+  const n = cw.length;
+  const m = heard.length;
+  const L = Array.from({ length: n + 1 }, () => new Int16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = cw[i] && sameWord(cw[i], heard[j].n) ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const at = new Array(n).fill(null);
+  for (let i = 0, j = 0; i < n && j < m; ) {
+    if (cw[i] && sameWord(cw[i], heard[j].n) && L[i][j] === L[i + 1][j + 1] + 1) {
+      at[i] = heard[j].t - 0.05; // the token time is a moment into the word
+      i++;
+      j++;
+    } else if (L[i + 1][j] >= L[i][j + 1]) i++;
+    else j++;
+  }
+  const hits = at.filter((x) => x !== null).length;
+  if (hits < Math.max(2, n * 0.5)) return null;
+  // words heard at the clip's start / end that the subtitle file left out ("And I'll" before
+  // "add to it"): put in, as Whisper spells them (up to 3 each side)
+  const firstHit = at.findIndex((x) => x !== null);
+  const j0 = heard.findIndex((h) => Math.abs(h.t - 0.05 - at[firstHit]) < 0.005);
+  if (!padded.pre && firstHit === 0 && j0 > 0) {
+    const pre = heard.slice(Math.max(0, j0 - 3), j0).filter((h) => h.t >= a - 0.05 && h.w);
+    if (pre.length) {
+      const words = pre.map((h, k) => (k === 0 ? h.w.charAt(0).toUpperCase() + h.w.slice(1) : h.w));
+      const low = texts[0].charAt(0).toLowerCase() + texts[0].slice(1);
+      return timeByEar(videoPath, [...words, low, ...texts.slice(1)], a, b, { ...padded, pre: true });
+    }
+  }
+  // and at its end: words still said in the clip after the last caption word (the clip runs on
+  // into another sentence when its end couldn't be checked): captioned too, up to 14 words
+  const lastHit = at.findLastIndex((x) => x !== null);
+  const j1 = heard.findIndex((h) => Math.abs(h.t - 0.05 - at[lastHit]) < 0.005);
+  if (!padded.post && lastHit === n - 1 && j1 >= 0 && j1 < m - 1) {
+    const post = heard.slice(j1 + 1).filter((h) => h.t <= b - 0.05 && h.w).slice(0, 14);
+    const cap = (w, k) => (k === 0 && endsSentence(texts[n - 1]) ? w.charAt(0).toUpperCase() + w.slice(1) : w);
+    if (post.length) return timeByEar(videoPath, [...texts, ...post.map((h, k) => cap(h.w, k))], a, b, { ...padded, post: true });
+  }
+  // the rest between their neighbours (by length), in order, inside the clip
+  const W = texts.map((w) => Math.max(2, norm(w).length + 1));
+  let i = 0;
+  while (i < n) {
+    if (at[i] !== null) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < n && at[j] === null) j++;
+    const t0 = i > 0 ? at[i - 1] + 0.1 : a;
+    const t1 = j < n ? at[j] : b - 0.2;
+    const tot = W.slice(i, j).reduce((x, y) => x + y, 0) + (i > 0 ? W[i - 1] : 0);
+    let acc = i > 0 ? W[i - 1] : 0;
+    for (let k = i; k < j; k++) {
+      at[k] = t0 + ((t1 - t0) * acc) / tot;
+      acc += W[k];
+    }
+    i = j;
+  }
+  for (let k = 0; k < n; k++) at[k] = Math.max(a, Math.min(b - 0.05, at[k], ...(k ? [] : [Infinity])));
+  for (let k = 1; k < n; k++) if (at[k] < at[k - 1] + 0.05) at[k] = at[k - 1] + 0.05;
+  return texts.map((text, k) => ({ text, start: at[k], end: k + 1 < n ? Math.max(at[k] + 0.05, at[k + 1]) : Math.min(b, at[k] + Math.max(0.3, W[k] * 0.07)) }));
+}
+// a clip's start and end moved to where its first and last words are really said
+export async function alignClip(p, sg, words, env, look) {
+  const multi = sg.parts?.length >= 2;
+  const a = multi ? sg.parts[0].start : sg.start;
+  const b = multi ? sg.parts[sg.parts.length - 1].end : sg.end;
+  const mid = (w) => (w.start + w.end) / 2;
+  let i0 = words.findIndex((w) => mid(w) >= a);
+  let i1 = words.length - 1;
+  while (i1 >= 0 && mid(words[i1]) > b) i1--;
+  if (i0 < 0 || i1 - i0 < 1) return { sg, moved: 0 };
+  // a stray word of the sentence before / after (the edges were padded) is left out
+  for (let k = i0; k < i0 + 2 && k < i1 - 2; k++) if (endsSentence(words[k].text)) i0 = k + 1;
+  if (!endsSentence(words[i1].text)) for (let k = i1 - 1; k >= i1 - 2 && k > i0 + 2; k--) if (endsSentence(words[k].text)) (i1 = k);
+  const inside = words.slice(i0, i1 + 1).map((w) => w.text);
+  if (inside.length < 2) return { sg, moved: 0 };
+  const before = words.slice(Math.max(0, i0 - 3), i0).map((w) => w.text); // the end of what is said before
+  const after = words.slice(i1 + 1, i1 + 4).map((w) => w.text); // the start of what is said after
+  let start = a;
+  let end = b;
+  const c1 = await cutByEar(p.videoPath, env, look, a, inside.slice(0, 3), "start", before);
+  if (c1 !== null) start = Math.max(0, c1);
+  const c2 = await cutByEar(p.videoPath, env, look, b, inside.slice(-3), "end", after);
+  if (c2 !== null) end = Math.min(p.duration || c2, c2);
+  // an edge the check above couldn't settle: where Whisper's word timing puts the clip's first /
+  // last word, and the cut in the pause next to it (only ever making the clip shorter here: a clip
+  // that runs on into the next sentence, or starts with the end of the one before)
+  if ((c1 === null || c2 === null) && env) {
+    const h = await heardTimed(p.videoPath, start, end);
+    const fw = inside.slice(0, 2).map(norm);
+    const lw = inside.slice(-2).map(norm);
+    if (h && h.length >= 4) {
+      if (c1 === null) {
+        const j = h.findIndex((x, k) => sameWord(x.n, fw[0]) && h[k + 1] && sameWord(h[k + 1].n, fw[1]));
+        if (j > 0 && h[j].t - 0.05 > start + 0.3) {
+          const g = pausesNear(env, h[j].t - 0.7, h[j].t, look).filter((x) => x[1] - x[0] >= 0.08).pop();
+          if (g) start = g[1] - Math.min(EDGE_LEAD, Math.max(0.02, g[1] - g[0] - 0.02));
+        }
+      }
+      if (c2 === null) {
+        let j = -1;
+        for (let k = h.length - 1; k > 0; k--) if (sameWord(h[k].n, lw[1]) && sameWord(h[k - 1].n, lw[0])) { j = k; break; }
+        if (j >= 0 && j < h.length - 1 && h[j].t < end - 0.4) {
+          const g = pausesNear(env, h[j].t, h[j].t + 0.8, look).find((x) => x[1] - x[0] >= 0.08);
+          if (g) end = g[0] + Math.min(EDGE_TAIL, Math.max(0.02, g[1] - g[0] - 0.02));
+        }
+      }
+    }
+  }
+  const moved = Math.abs(start - a) + Math.abs(end - b);
+  const w1 = c1 !== null || start !== a;
+  const w2 = c2 !== null || end !== b;
+  if (!(end > start + 0.5)) return { sg, moved: 0 };
+  // v4: the captions: these words, timed by the voice (one-piece clips; the caption text
+  // edited in the clip editor replaces the words when it is set)
+  const capWords = sg.captionText ? sg.captionText.split(/\s+/).filter(Boolean) : inside;
+  const startsAt = async (t, w1, w2) => {
+    const h = await heardIn(p.videoPath, t - 0.03, 1.6);
+    if (!h || !h.length) return false;
+    const a1 = norm(w1 || "");
+    const a2 = norm(w2 || "");
+    return sameWord(h[0], a1) && (!a2 || h.length < 2 || sameWord(h[1], a2));
+  };
+  const sayTimed = multi ? null : (await timeByEar(p.videoPath, capWords, start, end)) || (await timeBySound(capWords, start, end, env, look, startsAt));
+  if (sayTimed) sg = { ...sg, sayTimed };
+  const out = multi ? { ...sg, start, end, parts: sg.parts.map((x, k) => ({ ...x, ...(k === 0 ? { start } : {}), ...(k === sg.parts.length - 1 ? { end } : {}) })) } : { ...sg, start, end };
+  return { sg: out, moved, heard: !!(w1 || w2), both: !!(w1 && w2) };
 }
 // The last sentence end inside [a, b] (at least 2 s after a), for trimming a long scene without
 // cutting a sentence; null when there is none.
@@ -396,6 +817,8 @@ function silencesIn(env, a, b, look) {
 }
 // What plays of [a, b] with the pauses taken out: the spoken pieces, each with silencePad kept
 // before and after its words. A pause shorter than silenceMin stays (it is part of the speech).
+const EDGE_TAIL = 0.25; // kept after the clip's last word
+const EDGE_LEAD = 0.1; // kept before its first word
 export function keepPieces(a, b, env, look) {
   if (!env || b - a < 0.2) return [{ start: a, end: b }];
   const pad = look.silencePad ?? 0.04;
@@ -405,8 +828,11 @@ export function keepPieces(a, b, env, look) {
     const gs = Math.max(a, s0);
     const ge = Math.min(b, s1);
     if (ge - gs < min) continue;
-    const cutA = gs <= a + 0.001 ? a : gs + pad;
-    const cutB = ge >= b - 0.001 ? b : ge - pad;
+    // at the clip's own start and end a little more is kept (a breath before the first word,
+    // the last word's fading tail after it): the clip's sound fades in / out there, and a scene
+    // change must never clip the last word
+    const cutA = gs <= a + 0.001 ? a : gs + (ge >= b - 0.001 ? EDGE_TAIL : pad);
+    const cutB = ge >= b - 0.001 ? b : ge - (gs <= a + 0.001 ? EDGE_LEAD : pad);
     if (cutB - cutA < 0.02) continue;
     keep = keep.flatMap((r) => (cutB <= r.start || cutA >= r.end ? [r] : [{ start: r.start, end: Math.min(r.end, cutA) }, { start: Math.max(r.start, cutB), end: r.end }])).filter((r) => r.end - r.start >= 0.06);
   }
@@ -468,8 +894,11 @@ export function placeQuotes(quotes, cues, max, look = {}, silences = null) {
       const e = sentenceEndAt(words, m.end - 0.25);
       const was = m.end;
       m.end = e.end; // (also when the line already ends a sentence: never into the next one)
-      finish = { added: Math.max(0, Math.round((m.end - was) * 10) / 10), unsure: e.unsure, last: e.last };
+      const b0 = sentenceStartAt(words, m.start + 0.12);
+      m.start = b0.start;
+      finish = { added: Math.max(0, Math.round((m.end - was) * 10) / 10), before: Math.round(b0.added * 10) / 10, unsure: e.unsure || b0.unsure, last: e.last };
     }
+    if (m && !hand && silences) Object.assign(m, voiceEdges(silences, m.start, m.end, look));
     const at = m ? { start: m.start, end: m.end } : { start: null, end: null };
     return { ...q, ...at, finish, edited: !!q.refined || hand, score: m?.score || 0, said: at.start === null ? "" : said(at.start, at.end) };
   });
@@ -747,7 +1176,7 @@ export function createShortsStore(root) {
       const p = load(id);
       const { topics, ...rest } = short || {};
       if (Array.isArray(topics)) p.topics = topics;
-      p.short = tidyShort(rest, p.duration);
+      p.short = withRosterNames(tidyShort(rest, p.duration), p);
       if (asDefault) saveDefaults(id, p.short.look);
       return view(save(p));
     },
@@ -815,6 +1244,19 @@ export function createShortsStore(root) {
       fs.rmSync(dirOf(id), { recursive: true, force: true });
     },
   };
+}
+
+// v4: every speaker as the event data names them ("Bank of England" or "Sasha" → "Sasha Mills,
+// Executive Director of Financial Market Infrastructure, Bank of England"), when exactly one
+// person of the session fits; others stay as they are
+export function withRosterNames(short, p) {
+  const people = p.agenda?.session?.people || [];
+  if (!people.length || !short) return short;
+  const fix = (o) => {
+    const line = o.speaker && toRoster(o.speaker, people);
+    return line && line !== o.speaker ? { ...o, speaker: line } : o;
+  };
+  return { ...short, quotes: (short.quotes || []).map(fix), segments: (short.segments || []).map(fix) };
 }
 
 // ---------- v4: use the event data on a project ----------
@@ -992,6 +1434,37 @@ async function askAI({ engine, ollamaModel }, prompt, schema, log) {
   return runCli(engine, prompt, { web: false, log, schema });
 }
 
+// v4: the AI reads what each clip says (as heard) and only REPORTS a clip that doesn't start
+// or end on a full sentence. It changes nothing: the captions stay as they are.
+const sentenceCheckSchema = {
+  type: "object",
+  properties: { clips: { type: "array", items: { type: "object", properties: { n: { type: "integer" }, startOk: { type: "boolean" }, endOk: { type: "boolean" }, note: { type: "string" } }, required: ["n", "startOk", "endOk", "note"], additionalProperties: false } } },
+  required: ["clips"],
+  additionalProperties: false,
+};
+async function checkSentences(clips, ai, update) {
+  if (!ai?.engine || !clips.length) return;
+  update({ step: "The AI is checking each clip starts and ends on a full sentence…" });
+  const prompt = `These are the spoken words of the clips in a short video cut from a talk (the subtitle text may have small spelling or punctuation mistakes; ignore those).
+For each clip, say whether it STARTS at the beginning of a sentence or thought (not mid-sentence, not with the leftover end of the sentence before) and whether it ENDS on a finished sentence or thought (not cut off mid-sentence, not running into the start of the next sentence). Judge by meaning, not punctuation. Do NOT rewrite anything.
+"note": when something is wrong, a few plain words saying what (for example "starts with the end of the previous sentence: 'energetic payments.'"); otherwise "".
+
+${clips.map((c) => `Clip ${c.n} (${c.label}): ${c.text}`).join("\n")}
+
+Reply with ONLY JSON: {"clips": [{"n": 1, "startOk": true, "endOk": true, "note": ""}]}`;
+  try {
+    const d = parseJson(await askAI(ai, prompt, sentenceCheckSchema, () => {}));
+    const bad = (d.clips || []).filter((x) => !x.startOk || !x.endOk);
+    for (const x of bad) {
+      const c = clips.find((y) => y.n === x.n);
+      if (c) update({ log: `⚠ AI check, ${c.label}: ${!x.startOk && !x.endOk ? "start and end" : !x.startOk ? "start" : "end"} may not be a full sentence${x.note ? ` (${x.note})` : ""}.` });
+    }
+    update({ log: bad.length ? `AI sentence check: ${bad.length} of ${clips.length} clip(s) to look at (nothing was changed).` : `AI sentence check: all ${clips.length} clips start and end on full sentences.` });
+  } catch (e) {
+    update({ log: `AI sentence check skipped (${e.message}).` });
+  }
+}
+
 // The AI reads the timed transcript and picks the moments that make the strongest Short,
 // names who is talking, and writes the intro and outro card text.
 export { GFX_FIELDS };
@@ -1005,7 +1478,7 @@ export async function draftShort(p, { engine, ollamaModel, seconds = 45, focus =
   // v3: the lines play first and count toward the length: the scenes fill the rest, and never
   // reuse a moment a line already plays
   const sh0 = tidyShort(p.short, p.duration);
-  const sil0 = sh0.look.tighten ? cachedSilence(p) : null;
+  const sil0 = sh0.look.tighten || sh0.look.wholeSentences ? cachedSilence(p) : null;
   const linesUsed = placeQuotes(sh0.quotes, all, sh0.look.quoteMax, sh0.look, sil0).quotes.filter((q) => q.use);
   const linesSec = linesUsed.reduce((a, q) => a + q.len, 0);
   const lineRanges = usedRanges(linesUsed);
@@ -1419,7 +1892,7 @@ export function fullNameOnScreen(sp, screen) {
 export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   const cues = p.srtText ? parseSrt(p.srtText) : [];
   const short = tidyShort(p.short, p.duration);
-  const placed = placeQuotes(short.quotes, cues, short.look.quoteMax, short.look, short.look.tighten ? cachedSilence(p) : null);
+  const placed = placeQuotes(short.quotes, cues, short.look.quoteMax, short.look, short.look.tighten || short.look.wholeSentences ? cachedSilence(p) : null);
   const items = [
     ...placed.quotes.filter((q) => q.start !== null && q.text).map((q) => ({ id: q.id, kind: "line", start: q.start, end: q.end, speaker: q.speaker })),
     ...short.segments.map((s) => ({ id: s.id, kind: "scene", start: s.start, end: s.end, speaker: s.speaker })),
@@ -2183,7 +2656,7 @@ function metaFor(short, p) {
 }
 
 export async function renderShort(p, dir, update, opts = {}) {
-  const short = tidyShort(p.short, p.duration);
+  const short = withRosterNames(tidyShort(p.short, p.duration), p);
   if (!short.segments.length && !short.quotes.some((q) => q.text)) throw new Error("Add at least one line or clip (or let the AI pick them).");
   if (!fs.existsSync(p.videoPath)) throw new Error("The video file is missing.");
   const [W, H] = frameSize(short.look);
@@ -2202,44 +2675,103 @@ export async function renderShort(p, dir, update, opts = {}) {
   // quoteMax seconds, by priority), each with its flag; then the key-point scenes, minus any
   // that repeat those lines.
   // v4: the pauses in the video (found once, kept), to take out of every clip
-  let silences = null;
-  if (look.tighten && info.hasAudio) {
+  let sound = null; // v4: the measured sound, for the pauses and the clip edges
+  if ((look.tighten || look.wholeSentences) && info.hasAudio) {
     try {
-      silences = await silenceMap(p, look, update);
-      update({ log: `Removing pauses over ${Math.round(look.silenceMin * 1000)} ms.` });
+      sound = await silenceMap(p, look, update);
+      if (look.tighten) update({ log: `Removing pauses over ${Math.round(look.silenceMin * 1000)} ms.` });
     } catch (e) {
-      update({ log: `Couldn't remove pauses (${e.message}).` });
+      update({ log: `Couldn't measure the sound (${e.message}).` });
     }
   }
-  const placed = placeQuotes(short.quotes, cues, look.quoteMax, look, silences);
+  const silences = look.tighten ? sound : null;
+  const placed = placeQuotes(short.quotes, cues, look.quoteMax, look, sound);
   for (const q of placed.quotes.filter((x) => x.use && x.finish)) {
     const what = `${q.kind[0].toUpperCase()}${q.kind.slice(1)} line`;
     if (q.finish.added >= 0.3) update({ log: `${what}: extended ${q.finish.added} s to finish the sentence.` });
+    if (q.finish.before >= 0.3) update({ log: `${what}: starts ${q.finish.before} s earlier, at the start of the sentence.` });
     if (q.finish.unsure) update({ log: `⚠ Check the ending of the ${what}: ${q.finish.unsure}.` });
   }
-  const quoteClips = placed.quotes.filter((q) => q.use).sort((x, y) => TAGS.indexOf(x.kind) - TAGS.indexOf(y.kind)).map((q) => ({ ...segment({ id: q.id, start: q.start, end: q.end, parts: q.parts, speaker: q.speaker }, p.duration), flag: q.kind }));
+  let quoteClips = placed.quotes.filter((q) => q.use).sort((x, y) => TAGS.indexOf(x.kind) - TAGS.indexOf(y.kind)).map((q) => ({ ...segment({ id: q.id, start: q.start, end: q.end, parts: q.parts, speaker: q.speaker }, p.duration), flag: q.kind }));
   const missed = placed.quotes.filter((q) => q.start === null);
   if (short.quotes.some((q) => q.text)) update({ log: `Lines: ${quoteClips.length} of ${short.quotes.filter((q) => q.text).length} play (${placed.seconds} s)${missed.length ? `; ${missed.length} not found in the subtitles` : ""}.` });
+  // v4: each line's first and last words found where they are really said (Whisper, by ear)
+  const subWords = look.wholeSentences ? wordsOf(cues) : null;
+  let fixedEdges = 0;
+  let heardNone = 0;
+  const alignAll = async (list, what) => {
+    const out = [];
+    for (const [k, sg] of list.entries()) {
+      if (!subWords || sg.audio === "voice") {
+        out.push(sg);
+        continue;
+      }
+      update({ step: `Finding where ${what} ${k + 1} starts and ends` });
+      const r = await alignClip(p, sg, subWords, sound, look);
+      if (r.moved >= 0.3) fixedEdges += 1;
+      if (!r.heard) heardNone += 1;
+      out.push(r.sg);
+    }
+    return out;
+  };
+  quoteClips = await alignAll(quoteClips, "line");
   // v3: no moment plays twice: the times the lines use, and each earlier scene's, are cut out of
   // the scenes (a scene with too little left is left out)
   const taken = usedRanges(quoteClips);
   // v4: every scene ends after the last word of a complete sentence
   const allWords = look.wholeSentences ? wordsOf(cues) : null;
   let finished = 0;
+  let started = 0;
   const segs0 = short.segments.map((sg, i) => {
     if (!allWords || sg.audio === "voice") return sg;
-    const last = sg.parts?.length >= 2 ? sg.parts[sg.parts.length - 1] : sg;
+    const multi = sg.parts?.length >= 2;
+    const first = multi ? sg.parts[0] : sg;
+    const last = multi ? sg.parts[sg.parts.length - 1] : sg;
     const e = sentenceEndAt(allWords, last.end - 0.2);
+    const s0 = sentenceStartAt(allWords, first.start + 0.05);
     if (e.unsure) update({ log: `⚠ Check the ending of scene ${i + 1}: ${e.unsure}.` });
-    if (e.end <= last.end + 0.1) return sg;
-    finished += 1;
-    const end = Math.min(p.duration || e.end, e.end);
-    return sg.parts?.length >= 2 ? { ...sg, end, parts: sg.parts.map((x, k) => (k === sg.parts.length - 1 ? { ...x, end } : x)) } : { ...sg, end };
+    let start = s0.start;
+    if (s0.unsure && s0.unsure.startsWith("it starts mid-sentence")) {
+      // the sentence began too long ago to take in: start at the next one instead, leaving out the
+      // leftover words of the one before (when it is close and enough of the scene is left)
+      const mid = (w) => (w.start + w.end) / 2;
+      const i0 = allWords.findIndex((w) => mid(w) >= first.start);
+      let k = i0;
+      while (k >= 0 && k < allWords.length && allWords[k].start < first.start + 5 && !(k > i0 && endsSentence(allWords[k - 1].text))) k++;
+      const nk = allWords[k];
+      if (i0 >= 0 && nk && k > i0 && endsSentence(allWords[k - 1].text) && nk.start < first.start + 5 && last.end - nk.start >= 3) {
+        start = Math.max(nk.start - 0.15, allWords[k - 1].end);
+        update({ log: `Scene ${i + 1} starts at the next sentence (“${nk.text} …”), leaving out the end of the one before.` });
+      } else update({ log: `⚠ Check the start of scene ${i + 1}: ${s0.unsure}.` });
+    } else if (s0.unsure) update({ log: `⚠ Check the start of scene ${i + 1}: ${s0.unsure}.` });
+    let end = Math.min(p.duration || e.end, Math.max(last.end, e.end));
+    if (e.end > last.end + 0.1) finished += 1;
+    if (s0.added >= 0.3) started += 1;
+    // then to where the voice really starts and stops
+    const v = voiceEdges(sound, start, end, look);
+    start = v.start;
+    end = Math.min(p.duration || v.end, v.end);
+    if (multi) return { ...sg, start, end, parts: sg.parts.map((x, k) => ({ ...x, ...(k === 0 ? { start } : {}), ...(k === sg.parts.length - 1 ? { end } : {}) })) };
+    return { ...sg, start, end };
   });
   if (finished) update({ log: `Extended ${finished} scene(s) to finish the sentence.` });
+  if (started) update({ log: `Started ${started} scene(s) earlier, at the start of the sentence.` });
+  const segsHeard = await alignAll(segs0, "scene");
+  if (fixedEdges) update({ log: `Listened to the clip edges: moved ${fixedEdges} clip(s) to where the words are really said.` });
+  if (heardNone) update({ log: `⚠ ${heardNone} clip(s) couldn't be checked by ear; the subtitle times are used.` });
+  {
+    // v4: what each clip says (as heard, else its subtitle words), for the AI's sentence check
+    const ws = allWords || wordsOf(cues);
+    const sayOf = (sg) => (sg.sayTimed?.length ? sg.sayTimed.map((w) => w.text) : ws.filter((w) => (w.start + w.end) / 2 >= sg.start && (w.start + w.end) / 2 <= sg.end).map((w) => w.text)).join(" ");
+    const clips = [
+      ...quoteClips.map((q, k) => ({ label: `line ${k + 1}`, text: sayOf(q) })),
+      ...segsHeard.map((sg, k) => ({ label: `scene ${k + 1}`, text: sayOf(sg) })),
+    ].filter((c) => c.text).map((c, k) => ({ ...c, n: k + 1 }));
+    await checkSentences(clips, opts.ai, update);
+  }
   const scenes = [];
   let trimmed = 0;
-  for (const s of segs0) {
+  for (const s of segsHeard) {
     const c = clearOf(s, taken);
     if (!c) continue;
     if (c !== s) trimmed += 1;

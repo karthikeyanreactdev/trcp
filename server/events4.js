@@ -142,7 +142,13 @@ export function toRoster(sp, people) {
     const n = x.name.toLowerCase().split(/\s+/);
     return parts.every((w) => n.includes(w));
   });
-  return fit.length === 1 ? rosterLine(fit[0]) : "";
+  if (fit.length === 1) return rosterLine(fit[0]);
+  // only a company was written ("Bank of England"): the one person from that company
+  const org = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const whole = org(sp);
+  if (!whole) return "";
+  const byOrg = people.filter((x) => x.org && (org(x.org) === whole || org(x.org) === org(String(sp).split(",").pop())));
+  return byOrg.length === 1 ? rosterLine(byOrg[0]) : "";
 }
 
 // The person behind a speaker line, for their photo

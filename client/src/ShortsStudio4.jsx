@@ -25,7 +25,7 @@ const LANGS = [
   ["ml", "Malayalam"],
   ["kn", "Kannada"],
 ];
-const LENGTHS = [20, 30, 45, 60, 90];
+const LENGTHS = [20, 30, 45, 50, 60, 90];
 const mmss = (t) => {
   const s = Math.max(0, t || 0);
   const m = Math.floor(s / 60);
@@ -227,7 +227,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     if (ok) setNotice("The AI picked the moments. Check each clip, then make the Short.");
   }
   async function render() {
-    const ok = await runJob("render", `/api/shorts4/${id}/render`, {});
+    const ok = await runJob("render", `/api/shorts4/${id}/render`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel });
     if (ok) setNotice("Your Short is ready below.");
   }
   async function rename() {
