@@ -595,6 +595,15 @@ export async function timeByEar(videoPath, texts, a, b, padded = {}) {
   }
   const hits = at.filter((x) => x !== null).length;
   if (hits < Math.max(2, n * 0.5)) return null;
+  // v4: a whole sentence of the subtitles at the clip's start / end that isn't heard in it (the
+  // subtitle times put it inside, the voice says it outside): left out of the captions
+  {
+    const fh = at.findIndex((x) => x !== null);
+    const lh = at.findLastIndex((x) => x !== null);
+    const cutTail = lh < n - 2 && endsSentence(texts[lh]);
+    const cutHead = fh >= 2 && endsSentence(texts[fh - 1]);
+    if (cutTail || cutHead) return timeByEar(videoPath, texts.slice(cutHead ? fh : 0, cutTail ? lh + 1 : n), a, b, padded);
+  }
   // words heard at the clip's start / end that the subtitle file left out ("And I'll" before
   // "add to it"): put in, as Whisper spells them (up to 3 each side)
   const firstHit = at.findIndex((x) => x !== null);
@@ -612,7 +621,7 @@ export async function timeByEar(videoPath, texts, a, b, padded = {}) {
   const lastHit = at.findLastIndex((x) => x !== null);
   const j1 = heard.findIndex((h) => Math.abs(h.t - 0.05 - at[lastHit]) < 0.005);
   if (!padded.post && lastHit === n - 1 && j1 >= 0 && j1 < m - 1) {
-    const post = heard.slice(j1 + 1).filter((h) => h.t <= b - 0.05 && h.w).slice(0, 14);
+    const post = heard.slice(j1 + 1).filter((h) => h.t <= b - 0.15 && h.w).slice(0, 14);
     const cap = (w, k) => (k === 0 && endsSentence(texts[n - 1]) ? w.charAt(0).toUpperCase() + w.slice(1) : w);
     if (post.length) return timeByEar(videoPath, [...texts, ...post.map((h, k) => cap(h.w, k))], a, b, { ...padded, post: true });
   }
@@ -651,8 +660,15 @@ export async function alignClip(p, sg, words, env, look) {
   while (i1 >= 0 && mid(words[i1]) > b) i1--;
   if (i0 < 0 || i1 - i0 < 1) return { sg, moved: 0 };
   // a stray word of the sentence before / after (the edges were padded) is left out
-  for (let k = i0; k < i0 + 2 && k < i1 - 2; k++) if (endsSentence(words[k].text)) i0 = k + 1;
-  if (!endsSentence(words[i1].text)) for (let k = i1 - 1; k >= i1 - 2 && k > i0 + 2; k--) if (endsSentence(words[k].text)) (i1 = k);
+  // (v4: also the start of the next sentence when it falls in the last 1.2 s: with no pause
+  // between the sentences, the voice edge runs on into it; likewise the first 1.2 s)
+  for (let k = i0; k < i1 - 2 && (k < i0 + 2 || words[k].end <= a + 1.2); k++) if (endsSentence(words[k].text)) i0 = k + 1;
+  if (!endsSentence(words[i1].text))
+    for (let k = i1 - 1; k > i0 + 2 && (k >= i1 - 2 || words[k + 1].start >= b - 1.2); k--)
+      if (endsSentence(words[k].text)) {
+        i1 = k;
+        break;
+      }
   const inside = words.slice(i0, i1 + 1).map((w) => w.text);
   if (inside.length < 2) return { sg, moved: 0 };
   const before = words.slice(Math.max(0, i0 - 3), i0).map((w) => w.text); // the end of what is said before
@@ -663,34 +679,21 @@ export async function alignClip(p, sg, words, env, look) {
   if (c1 !== null) start = Math.max(0, c1);
   const c2 = await cutByEar(p.videoPath, env, look, b, inside.slice(-3), "end", after);
   if (c2 !== null) end = Math.min(p.duration || c2, c2);
-  // an edge the check above couldn't settle: where Whisper's word timing puts the clip's first /
-  // last word, and the cut in the pause next to it (only ever making the clip shorter here: a clip
-  // that runs on into the next sentence, or starts with the end of the one before)
-  if ((c1 === null || c2 === null) && env) {
-    const h = await heardTimed(p.videoPath, start, end);
-    const fw = inside.slice(0, 2).map(norm);
-    const lw = inside.slice(-2).map(norm);
-    if (h && h.length >= 4) {
-      if (c1 === null) {
-        const j = h.findIndex((x, k) => sameWord(x.n, fw[0]) && h[k + 1] && sameWord(h[k + 1].n, fw[1]));
-        if (j > 0 && h[j].t - 0.05 > start + 0.3) {
-          const g = pausesNear(env, h[j].t - 0.7, h[j].t, look).filter((x) => x[1] - x[0] >= 0.08).pop();
-          if (g) start = g[1] - Math.min(EDGE_LEAD, Math.max(0.02, g[1] - g[0] - 0.02));
-        }
-      }
-      if (c2 === null) {
-        let j = -1;
-        for (let k = h.length - 1; k > 0; k--) if (sameWord(h[k].n, lw[1]) && sameWord(h[k - 1].n, lw[0])) { j = k; break; }
-        if (j >= 0 && j < h.length - 1 && h[j].t < end - 0.4) {
-          const g = pausesNear(env, h[j].t, h[j].t + 0.8, look).find((x) => x[1] - x[0] >= 0.08);
-          if (g) end = g[0] + Math.min(EDGE_TAIL, Math.max(0.02, g[1] - g[0] - 0.02));
-        }
-      }
-    }
-  }
+  // an edge the check above couldn't settle (no pause between the sentences, or Whisper spells a
+  // word differently: "1" / "one", "other" / "another"): Whisper listens a little past the edge,
+  // the clip's first / last word is found among what it hears (loosely), and the cut goes between
+  // that word and the one next to it, in the pause there or else just before the next word. This
+  // moves the edge either way: later when the subtitle cut off the last word, earlier when the
+  // clip ran on into the next sentence.
+  let e1 = null;
+  let e2 = null;
+  if (c1 === null && env) e1 = await edgeByWords(p.videoPath, env, look, start, end, inside, "start");
+  if (e1 !== null) start = Math.max(0, e1);
+  if (c2 === null && env) e2 = await edgeByWords(p.videoPath, env, look, start, end, inside, "end");
+  if (e2 !== null) end = Math.min(p.duration || e2, e2);
   const moved = Math.abs(start - a) + Math.abs(end - b);
-  const w1 = c1 !== null || start !== a;
-  const w2 = c2 !== null || end !== b;
+  const w1 = c1 !== null || e1 !== null;
+  const w2 = c2 !== null || e2 !== null;
   if (!(end > start + 0.5)) return { sg, moved: 0 };
   // v4: the captions: these words, timed by the voice (one-piece clips; the caption text
   // edited in the clip editor replaces the words when it is set)
@@ -705,7 +708,76 @@ export async function alignClip(p, sg, words, env, look) {
   const sayTimed = multi ? null : (await timeByEar(p.videoPath, capWords, start, end)) || (await timeBySound(capWords, start, end, env, look, startsAt));
   if (sayTimed) sg = { ...sg, sayTimed };
   const out = multi ? { ...sg, start, end, parts: sg.parts.map((x, k) => ({ ...x, ...(k === 0 ? { start } : {}), ...(k === sg.parts.length - 1 ? { end } : {}) })) } : { ...sg, start, end };
-  return { sg: out, moved, heard: !!(w1 || w2), both: !!(w1 && w2) };
+  return { sg: out, moved, heard: !!(w1 || w2), both: !!(w1 && w2), unsure: [...(w1 ? [] : ["start"]), ...(w2 ? [] : ["end"])] };
+}
+// v4: words that count as the same when finding a clip's edge word: Whisper's spelling slips,
+// numbers as figures or words ("1" / "one"), and a word with a short extra front ("other" /
+// "another", "cause" / "because")
+const NUMS = "zero one two three four five six seven eight nine ten eleven twelve".split(" ");
+const numWord = (w) => (/^\d+$/.test(w) && NUMS[+w] ? NUMS[+w] : w);
+const likeWord = (a, b) => {
+  a = numWord(a);
+  b = numWord(b);
+  if (!a || !b) return false;
+  if (sameWord(a, b)) return true;
+  const [s, l] = a.length <= b.length ? [a, b] : [b, a];
+  return s.length >= 4 && l.length - s.length <= 3 && (l.endsWith(s) || l.startsWith(s));
+};
+// v4: a clip edge by Whisper's word times: null when the edge word isn't found clearly
+async function edgeByWords(videoPath, env, look, start, end, inside, side) {
+  const K = Math.min(5, inside.length);
+  const want = (side === "start" ? inside.slice(0, K) : inside.slice(-K)).map(norm).filter(Boolean);
+  if (want.length < 2) return null;
+  const h = side === "start" ? await heardTimed(videoPath, Math.max(0, start - 1.5), Math.min(end, start + 7)) : await heardTimed(videoPath, Math.max(start, end - 7), end + 1.5);
+  if (!h || h.length < 3) return null;
+  // the edge words matched to what is heard, in order (longest common run), from the clip's edge
+  // inwards: the start's words from the front, the end's from the back (so a word said again
+  // earlier isn't taken)
+  const n = want.length;
+  const m = h.length;
+  const W = side === "start" ? want : [...want].reverse();
+  const H = side === "start" ? h.map((x) => x.n) : h.map((x) => x.n).reverse();
+  const L = Array.from({ length: n + 1 }, () => new Int16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = likeWord(W[i], H[j]) ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  let first = null;
+  let hits = 0;
+  for (let i = 0, j = 0; i < n && j < m; ) {
+    if (likeWord(W[i], H[j]) && L[i][j] === L[i + 1][j + 1] + 1) {
+      if (!first) first = [i, j];
+      hits++;
+      i++;
+      j++;
+    } else if (L[i + 1][j] >= L[i][j + 1]) i++;
+    else j++;
+  }
+  if (hits < 2 || first[0] > 1) return null;
+  // the clip's own edge word among the heard ones (at most 1 edge word missed)
+  // (when that missed word would be across a sentence end heard by Whisper, it isn't said here)
+  const at = (r) => (side === "start" ? r : m - 1 - r);
+  let jr = first[1] - first[0];
+  if (jr < 0) return null;
+  if (first[0] === 1 && /[.?!]["'”’)\]]*$/.test(h[side === "start" ? at(jr) : at(first[1])].w)) jr = first[1];
+  const j = at(jr);
+  const thr = (g) => g[1] - g[0] >= 0.05;
+  let out;
+  if (side === "start") {
+    const t = h[j].t - 0.05; // the token time is a moment into the word
+    const prev = h[j - 1];
+    const g = pausesNear(env, prev ? prev.t + 0.05 : t - 0.8, t, look).filter(thr).sort((x, y) => y[1] - y[0] - (x[1] - x[0]))[0];
+    if (g) out = g[1] - Math.min(EDGE_LEAD, Math.max(0.02, g[1] - g[0] - 0.02));
+    else out = prev ? Math.max(prev.t + 0.1, t - 0.15) : t - 0.15;
+  } else {
+    const t = h[j].t;
+    const next = h[j + 1];
+    // (a dip inside the word itself, "licen-sing", isn't its end: the token time is partway in)
+    const g = pausesNear(env, t, next ? next.t - 0.05 : t + 1.0, look).filter((x) => thr(x) && x[0] >= t + 0.1).sort((x, y) => y[1] - y[0] - (x[1] - x[0]))[0];
+    if (g) out = g[0] + Math.min(EDGE_TAIL, Math.max(0.02, g[1] - g[0] - 0.02));
+    else if (next) out = Math.max(t + 0.15, next.t - 0.15);
+    else return null;
+  }
+  // only a nearby correction: a bigger jump is a mismatch
+  const was = side === "start" ? start : end;
+  return Math.abs(out - was) <= 1.6 ? out : null;
 }
 // The last sentence end inside [a, b] (at least 2 s after a), for trimming a long scene without
 // cutting a sentence; null when there is none.
@@ -2734,6 +2806,7 @@ export async function renderShort(p, dir, update, opts = {}) {
   const subWords = look.wholeSentences ? wordsOf(cues) : null;
   let fixedEdges = 0;
   let heardNone = 0;
+  const unsureEdges = [];
   const alignAll = async (list, what) => {
     const out = [];
     for (const [k, sg] of list.entries()) {
@@ -2745,6 +2818,7 @@ export async function renderShort(p, dir, update, opts = {}) {
       const r = await alignClip(p, sg, subWords, sound, look);
       if (r.moved >= 0.3) fixedEdges += 1;
       if (!r.heard) heardNone += 1;
+      else if (r.unsure?.length) unsureEdges.push(`the ${r.unsure.join(" and ")} of ${what} ${k + 1}`);
       out.push(r.sg);
     }
     return out;
@@ -2794,6 +2868,8 @@ export async function renderShort(p, dir, update, opts = {}) {
   const segsHeard = await alignAll(segs0, "scene");
   if (fixedEdges) update({ log: `Listened to the clip edges: moved ${fixedEdges} clip(s) to where the words are really said.` });
   if (heardNone) update({ log: `⚠ ${heardNone} clip(s) couldn't be checked by ear; the subtitle times are used.` });
+  // v4: an edge still not found by ear may cut a word or run into the next sentence
+  for (const u of unsureEdges) update({ log: `⚠ Check ${u}: couldn't hear where the sentence starts or ends there; the subtitle time is used.` });
   {
     // v4: what each clip says (as heard, else its subtitle words), for the AI's sentence check
     const ws = allWords || wordsOf(cues);
