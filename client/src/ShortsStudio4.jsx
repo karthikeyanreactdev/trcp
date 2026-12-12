@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
 import { EnginePicker, JobStatus, MovieSource } from "./App.jsx";
@@ -532,6 +533,8 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
                       <option value="1.25">1.25×</option>
                       <option value="1.5">1.5×</option>
                       <option value="2">2×</option>
+                      <option value="2.5">2.5×</option>
+                      <option value="3">3×</option>
                     </select>
                   </span>
                 )}
@@ -1021,7 +1024,7 @@ function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projec
             aiBusy={aiBusy}
             askAI={(kind, instr) => askAI(s, kind, instr)}
             proposal={proposal?.id === s.id ? proposal : null}
-            preview={<FramePreview c={short.speakerCheck?.items?.[s.id]} at={s} frameUrl={frameUrl} aspect={short.look?.aspect} />}
+            preview={<FramePreview c={short.speakerCheck?.items?.[s.id]} at={s} frameUrl={frameUrl} aspect={short.look?.aspect} focus={s.focus} onFocus={(f) => upd(s.id, { focus: f || undefined }, true)} />}
             accept={accept}
             discard={() => setProposal(null)}
           />
@@ -1730,8 +1733,34 @@ function SpeakersCard({ short, setShort, frameUrl, upload, assetUrl }) {
 // v3: a small picture of how the camera will frame a line or scene (from the last Check
 // speakers): the frame at its middle, cropped to the Short's shape around the speaker.
 const SHAPES = { "9:16": 9 / 16, "4:5": 4 / 5, "1:1": 1, "16:9": 16 / 9 };
-function FramePreview({ c, at, frameUrl, aspect = "9:16" }) {
-  if (!c) return <div className="qframe empty" title="Not checked yet: click Check speakers">?</div>;
+// v4: click a preview to show where the speaker is: the camera then stays on that spot
+function FramePreview({ c, at, frameUrl, aspect = "9:16", focus, onFocus }) {
+  const [picking, setPicking] = useState(false);
+  const mid = at && Number.isFinite(at.start) && Number.isFinite(at.end) ? (at.start + at.end) / 2 : c?.t ?? 0;
+  const picker = picking && onFocus && <FocusPicker t={c?.t ?? mid} frameUrl={frameUrl} focus={focus} onPick={(f) => { onFocus(f); setPicking(false); }} onClose={() => setPicking(false)} />;
+  if (focus) {
+    const a = SHAPES[aspect] || 9 / 16;
+    const h = 128;
+    const w = Math.round(h * a);
+    const imgW = (h * 16) / 9;
+    const pos = imgW > w ? Math.max(0, Math.min(100, ((focus.x * imgW - w / 2) / (imgW - w)) * 100)) : 50;
+    return (
+      <>
+        <button type="button" className="qframe hand" style={{ width: w, height: h }} onClick={() => setPicking(true)} title="You set where the speaker is. Click to change it">
+          <img src={frameUrl(c?.t ?? mid)} alt="" style={{ objectPosition: `${pos}% 50%` }} />
+          <span>your pick</span>
+        </button>
+        {picker}
+      </>
+    );
+  }
+  if (!c)
+    return (
+      <>
+        <button type="button" className="qframe empty" onClick={() => onFocus && setPicking(true)} title={onFocus ? "Click to show where the speaker is (or click Check speakers)" : "Not checked yet: click Check speakers"}>?</button>
+        {picker}
+      </>
+    );
   const stale = at && (Math.abs((at.start ?? c.start) - c.start) > 0.3 || Math.abs((at.end ?? c.end) - c.end) > 0.3);
   const a = SHAPES[aspect] || 9 / 16;
   const h = 128;
@@ -1739,10 +1768,44 @@ function FramePreview({ c, at, frameUrl, aspect = "9:16" }) {
   const imgW = (h * 16) / 9;
   const pos = imgW > w ? Math.max(0, Math.min(100, ((c.x * imgW - w / 2) / (imgW - w)) * 100)) : 50;
   return (
-    <div className={`qframe${c.wide ? " wide" : ""}${stale ? " stale" : ""}`} style={{ width: w, height: h }} title={stale ? "The times changed since the check: check speakers again" : c.wide ? "Can't tell who speaks here: the whole frame is shown" : "The camera follows this speaker"}>
-      <img src={frameUrl(c.t)} alt="" style={c.wide ? { objectFit: "contain" } : { objectPosition: `${pos}% 50%` }} />
-      <span>{stale ? "changed" : c.wide ? "whole frame" : c.voice !== null ? `voice ${Number(c.voice) + 1}` : "follows"}</span>
-    </div>
+    <>
+      <button type="button" className={`qframe${c.wide ? " wide" : ""}${stale ? " stale" : ""}`} style={{ width: w, height: h }} onClick={() => onFocus && setPicking(true)} title={(stale ? "The times changed since the check: check speakers again" : c.wide ? "Can't tell who speaks here: the whole frame is shown" : "The camera follows this speaker") + (onFocus ? ". Wrong person? Click to show where the speaker is" : "")}>
+        <img src={frameUrl(c.t)} alt="" style={c.wide ? { objectFit: "contain" } : { objectPosition: `${pos}% 50%` }} />
+        <span>{stale ? "changed" : c.wide ? "whole frame" : c.voice !== null ? `voice ${Number(c.voice) + 1}` : "follows"}</span>
+      </button>
+      {picker}
+    </>
+  );
+}
+
+// The whole frame of the clip: click the person who speaks
+function FocusPicker({ t, frameUrl, focus, onPick, onClose }) {
+  const [at, setAt] = useState(t);
+  const [mark, setMark] = useState(focus || null);
+  const click = (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    setMark({ x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) });
+  };
+  return createPortal(
+    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="dialog focuspick">
+        <h2>Where is the speaker?</h2>
+        <p>Click on the face of the person who speaks in this clip. The camera stays there, zoomed in.</p>
+        <div className="fpimg" onClick={click}>
+          <img src={frameUrl(at)} alt="A frame from the clip" />
+          {mark && <i style={{ left: `${mark.x * 100}%`, top: `${mark.y * 100}%` }} />}
+        </div>
+        <div className="row fpbar">
+          <button className="ghost sm" onClick={() => setAt(Math.max(0, at - 2))}>← 2 s earlier</button>
+          <button className="ghost sm" onClick={() => setAt(at + 2)}>2 s later →</button>
+          <span className="grow" />
+          {focus && <button className="ghost sm" onClick={() => onPick(null)}>Back to automatic</button>}
+          <button className="ghost sm" onClick={onClose}>Cancel</button>
+          <button className="sm" disabled={!mark} onClick={() => onPick(mark)}>Use this spot</button>
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -1879,7 +1942,7 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
                   {m?.finish?.unsure && <p className="qfinish warn">⚠ Check the ending: {m.finish.unsure}</p>}
                   {m && m.start !== null && (
                     <div className="qwho">
-                      <FramePreview c={short.speakerCheck?.items?.[q.id]} at={m} frameUrl={frameUrl} aspect={look.aspect} />
+                      <FramePreview c={short.speakerCheck?.items?.[q.id]} at={m} frameUrl={frameUrl} aspect={look.aspect} focus={q.focus} onFocus={(f) => change(q.id, { focus: f || undefined })} />
                       <input className="qspeaker" value={q.speaker || ""} onChange={(e) => change(q.id, { speaker: e.target.value })} placeholder="Who speaks: Name, role, company (Check speakers fills it)" />
                     </div>
                   )}

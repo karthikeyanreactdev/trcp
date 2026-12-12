@@ -14,6 +14,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import os from "node:os";
 import crypto from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import { run, probe, duration, concatCopy, concatAudio } from "./ffmpeg.js";
@@ -234,6 +235,11 @@ function quote(q = {}) {
     // older projects: times set by hand, used only when there is no refined text
     start: Number.isFinite(Number(q.start)) && q.start !== null && q.start !== "" ? Math.max(0, Number(q.start)) : null,
     end: Number.isFinite(Number(q.end)) && q.end !== null && q.end !== "" ? Math.max(0, Number(q.end)) : null,
+    focus: (() => {
+  const f = q.focus;
+  if (!f || typeof f !== "object" || !Number.isFinite(Number(f.x))) return undefined;
+  return { x: Math.max(0, Math.min(1, Number(f.x))), y: Math.max(0, Math.min(1, Number(f.y) || 0.5)) };
+})(), // v4: where the speaker is, clicked by hand
   };
 }
 const norm = (w) => w.toLowerCase().normalize("NFKD").replace(/[^\p{L}\p{N}]/gu, "");
@@ -972,6 +978,12 @@ function segment(s = {}, total = Infinity) {
     note: String(s.note || "").slice(0, 300),
     // captions corrected in the clip editor, one line per transcript line ("" = the transcript)
     captionText: String(s.captionText || "").replace(/\r/g, "").slice(0, 6000),
+    // v4: where the speaker is, clicked by hand (0-1 across / down the frame); the camera stays there
+    focus: (() => {
+  const f = s.focus;
+  if (!f || typeof f !== "object" || !Number.isFinite(Number(f.x))) return undefined;
+  return { x: Math.max(0, Math.min(1, Number(f.x))), y: Math.max(0, Math.min(1, Number(f.y) || 0.5)) };
+})(),
   };
 }
 
@@ -1023,7 +1035,7 @@ export function tidyShort(short = {}, total = Infinity) {
   for (const [k, n] of [["openerTitle", 120], ["dateline", 60], ["event", 80], ["label", 30], ["tickerText", 400], ["endText", 80], ["endSub", 80]]) look[k] = String(look[k] ?? "").slice(0, n);
   if (!["auto", "wipe", "pop", "slide", "rise", "fade"].includes(look.logoAnim)) look.logoAnim = "auto";
   if (!["auto", "cut", "line", "lines", "slide", "flash", "dip"].includes(look.transition)) look.transition = "auto";
-  if (look.zoom !== "auto") look.zoom = Math.max(1, Math.min(2.5, Number(look.zoom) || 1));
+  if (look.zoom !== "auto") look.zoom = Math.max(1, Math.min(3, Number(look.zoom) || 1));
   return {
     title: String(short.title || "").slice(0, 120),
     intro: (short.intro || []).slice(0, 6).map(card),
@@ -1963,7 +1975,7 @@ export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   update({ step: "Finding where each speaker sits", progress: 0.6 });
   let tracks = [];
   try {
-    tracks = await findFaces(p.videoPath, spans, FACE_OPTS);
+    tracks = await findFaces4(p.videoPath, spans, FACE_OPTS);
   } catch (e) {
     update({ log: `Couldn't find faces (${e.message}).` });
   }
@@ -2074,7 +2086,8 @@ export function speakerZoom(zoom, track, info, W, H) {
   if (zoom !== "auto") return Number(zoom) || 1;
   if (!track?.fw || !info?.width || !info?.height) return 1.4;
   const facePx = track.fw * info.width * (H / info.height); // face width with no zoom
-  return Math.max(1, Math.min(2, (Math.min(W, H) / 6) / facePx));
+  // v4: up to 3x, for wide stage shots where faces are tiny (still sharp enough from 1080p)
+  return Math.max(1, Math.min(3, (Math.min(W, H) / 6) / facePx));
 }
 
 function clipVideo(inLabel, outLabel, framing, W, H, track, z = 1) {
@@ -2258,6 +2271,28 @@ async function imageInput(file, dur) {
 // v3: the face finder keeps more candidates (small faces in wide stage shots) and learns a
 // speaker's seat from a shot where only they were found talking
 const FACE_OPTS = { topK: 5000, loneSeat: true };
+// v4: the speaker finder on full-size frames (scripts/faces4.py); v2/v3 keep scripts/faces.py
+const FACE_MODEL4 = path.join(os.homedir(), ".cache", "recap-faces", "face_detection_yunet_2023mar.onnx");
+function findFaces4(moviePath, clips, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const pr = spawn(path.join(ROOT, "tts-env", "bin", "python"), [path.join(ROOT, "scripts", "faces4.py")], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    pr.stdout.on("data", (d) => (out += d));
+    pr.stderr.on("data", (d) => (err += d));
+    pr.on("error", reject);
+    pr.on("close", (code) => {
+      try {
+        const r = JSON.parse(out);
+        if (r.error) return reject(new Error(r.error));
+        resolve(r);
+      } catch {
+        reject(new Error(`Finding faces failed (${code}): ${err.split("\n").filter((l) => !/WARN/.test(l)).slice(-3).join(" ")}`));
+      }
+    });
+    pr.stdin.end(JSON.stringify({ video: moviePath, model: FACE_MODEL4, clips: clips.map((c) => ({ start: c.start, len: c.len, speaker: c.speaker || "", turns: c.turns || [] })), step: 0.5, ...opts }));
+  });
+}
 
 // v3: who goes in the montage: the Speakers card's included people, else everyone Check
 // speakers named (one each, preferring a shot where the face was found)
@@ -2692,7 +2727,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     if (q.finish.before >= 0.3) update({ log: `${what}: starts ${q.finish.before} s earlier, at the start of the sentence.` });
     if (q.finish.unsure) update({ log: `⚠ Check the ending of the ${what}: ${q.finish.unsure}.` });
   }
-  let quoteClips = placed.quotes.filter((q) => q.use).sort((x, y) => TAGS.indexOf(x.kind) - TAGS.indexOf(y.kind)).map((q) => ({ ...segment({ id: q.id, start: q.start, end: q.end, parts: q.parts, speaker: q.speaker }, p.duration), flag: q.kind }));
+  let quoteClips = placed.quotes.filter((q) => q.use).sort((x, y) => TAGS.indexOf(x.kind) - TAGS.indexOf(y.kind)).map((q) => ({ ...segment({ id: q.id, start: q.start, end: q.end, parts: q.parts, speaker: q.speaker, focus: q.focus }, p.duration), flag: q.kind }));
   const missed = placed.quotes.filter((q) => q.start === null);
   if (short.quotes.some((q) => q.text)) update({ log: `Lines: ${quoteClips.length} of ${short.quotes.filter((q) => q.text).length} play (${placed.seconds} s)${missed.length ? `; ${missed.length} not found in the subtitles` : ""}.` });
   // v4: each line's first and last words found where they are really said (Whisper, by ear)
@@ -2887,7 +2922,68 @@ export async function renderShort(p, dir, update, opts = {}) {
   if (follow) {
     update({ step: "Finding the speaker in each clip", progress: 0.34 });
     try {
-      tracks = await findFaces(p.videoPath, spans, FACE_OPTS);
+      tracks = await findFaces4(p.videoPath, spans, FACE_OPTS);
+      // v4: a clip with no face found (a very wide shot: tiny faces are caught in some frames
+      // only): look again over a little more on each side, a few windows at once (the frames
+      // checked differ), and keep the first track found, cut to the clip
+      const miss = tracks.map((x, k) => (x?.wide ? k : -1)).filter((k) => k >= 0);
+      if (miss.length) {
+        const PADS = [2, 2.25, 1, 1.25, 3, 0.25];
+        const wider = miss.flatMap((k) =>
+          PADS.map((pad) => {
+            const a = Math.max(0, spans[k].start - pad);
+            const off = spans[k].start - a;
+            return { ...spans[k], start: a, len: spans[k].len + off + pad, turns: (spans[k].turns || []).map(([x, y, v]) => [x + off, y + off, v]), off, k };
+          }),
+        );
+        try {
+          const again = await findFaces4(p.videoPath, wider, FACE_OPTS);
+          // per clip, the place most windows agree on (a tie: seat / voice / still evidence
+          // before lip movement, which another person's gestures can fake)
+          const mean = (tr) => tr.x.reduce((t, y) => t + y, 0) / tr.x.length;
+          const pick = new Map();
+          for (const k of miss) {
+            const c = again.map((tr, i) => ({ tr, i })).filter(({ tr, i }) => wider[i].k === k && tr && !tr.wide && Array.isArray(tr.t) && tr.x?.length);
+            let best = null;
+            for (const o of c) {
+              const score = c.filter((q) => Math.abs(mean(q.tr) - mean(o.tr)) <= 0.06).length + (o.tr.why === "talk" ? 0 : 0.5);
+              if (!best || score > best.score) best = { ...o, score };
+            }
+            if (best) pick.set(best.i, k);
+          }
+          const done = new Set();
+          again.forEach((tr, i) => {
+            const k = wider[i].k;
+            if (!pick.has(i) || done.has(k)) return;
+            const off = wider[i].off;
+            const len = spans[k].len;
+            const t = [];
+            const x = [];
+            tr.t.forEach((tt, j) => {
+              const u = tt - off;
+              if (u >= -0.5 && u <= len + 0.5) {
+                t.push(Math.max(0, Math.min(len, Math.round(u * 1000) / 1000)));
+                x.push(tr.x[j]);
+              }
+            });
+            if (t.length >= 2) {
+              tracks[k] = { ...tr, t, x };
+              done.add(k);
+            }
+          });
+        } catch {}
+      }
+      // v4: a clip whose speaker was clicked by hand: the camera stays there (the face size from
+      // the finder when it found one, for the zoom)
+      let byHand = 0;
+      units.forEach((it, k) => {
+        const f = unitSeg(it).focus || it.seg.focus;
+        if (!f) return;
+        const found = tracks[k] && !tracks[k].wide && Number.isFinite(tracks[k].fw) ? tracks[k].fw : 0.03;
+        tracks[k] = { t: [0], x: [f.x], y: f.y, fw: found, wide: false, why: "hand" };
+        byHand += 1;
+      });
+      if (byHand) update({ log: `${byHand} clip(s) framed where you clicked the speaker.` });
       const n = tracks.filter((x) => !x.wide).length;
       update({ log: `Following the speaker in ${n} of ${tracks.length} clips${n < tracks.length ? "; the others show the whole frame" : ""}.` });
     } catch (e) {
