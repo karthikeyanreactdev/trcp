@@ -21,6 +21,8 @@ Scene types (times are seconds in the video):
   session    kicker (city · date), title (the session), sub (stage · event),
              items: [{text: name, sub: organisation, photo: "/abs/headshot.png"}]   (up to 6)
 Any scene can also have "speaker": {"name", "org", "photo"}: a name strap near the bottom.
+"logos": {"event": "/abs/logo.png", "end": "/abs/end.png"} (optional): the event logo on the
+intro and as a small corner logo; the end logo in the corner for the last seconds.
 Progress lines "progress <0..1>" go to stderr.
 """
 import json, math, os, re, subprocess, sys
@@ -395,17 +397,66 @@ def face(d, cx, cy, r, path, name, col, a):
         text_c(d, (cx, cy), initials(name), F(int(r * 0.8), "heavy"), fade(WHITE, a))
 
 
+_logos = {}
+def logo_img(path, maxw, maxh):
+    """A logo (RGBA, cached) scaled to fit maxw x maxh."""
+    key = (path, maxw, maxh)
+    if key not in _logos:
+        try:
+            im = Image.open(path).convert("RGBA"); im.thumbnail((maxw, maxh), Image.LANCZOS); _logos[key] = im
+        except Exception:
+            _logos[key] = None
+    return _logos[key]
+
+
+_dark = {}
+def is_dark(path, lg):
+    """Is the logo mostly dark (it would vanish on the navy background)?"""
+    if path not in _dark:
+        px = [p for p in lg.getdata() if p[3] > 128]
+        lum = sum(0.3 * r + 0.59 * g + 0.11 * b for r, g, b, _ in px) / max(1, len(px))
+        _dark[path] = lum < 90
+    return _dark[path]
+
+
+def paste_logo(img, path, cx, cy, maxw, maxh, a=1.0, anchor="c"):
+    lg = logo_img(path, maxw, maxh) if path else None
+    if not lg or a <= 0: return
+    x = int(cx - lg.width / 2) if anchor == "c" else int(cx)
+    y = int(cy - lg.height / 2)
+    if is_dark(path, lg):  # a white plate behind a dark logo
+        pad = 14; d = ImageDraw.Draw(img)
+        d.rounded_rectangle([x - pad, y - pad, x + lg.width + pad, y + lg.height + pad], radius=16, fill=mix(BG1, WHITE, a))
+    if a < 1:
+        lg = lg.copy(); lg.putalpha(lg.getchannel("A").point(lambda v: int(v * a)))
+    img.paste(lg, (x, y), lg)
+
+
+LOGOS = {}
+
+
 def sc_session(d, t, sc):
     s, e = sc["start"], sc["end"]; people = (sc.get("items") or [])[:6]
+    if LOGOS.get("event"):
+        paste_logo(d._image, LOGOS["event"], W // 2, 300, 460, 130, prog(t, s, 0.6))
+        kicker(d, t, s + 0.1, sc.get("kicker"), 420, GOLD)
+        f, sz = fit(sc.get("title") or "", 70, 940, 3, "heavy", 40); lines = wrap(sc.get("title") or "", f, 940)[:3]
+        p = prog(t, s + 0.3, 0.7)
+        for i, line in enumerate(lines):
+            text_c(d, (W // 2, 520 + i * (sz + 12) + (1 - p) * 40), line, f, fade(WHITE, p))
+        return session_people(d, t, sc, people, 960, 330)
     kicker(d, t, s + 0.1, sc.get("kicker"), 230, GOLD)
     f, sz = fit(sc.get("title") or "", 74, 940, 3, "heavy", 40); lines = wrap(sc.get("title") or "", f, 940)[:3]
     p = prog(t, s + 0.3, 0.7)
     for i, line in enumerate(lines):
         text_c(d, (W // 2, 340 + i * (sz + 12) + (1 - p) * 40), line, f, fade(WHITE, p))
-    n = len(people)
+    session_people(d, t, sc, people, 820 if len(people) <= 3 else 760, 380)
+
+
+def session_people(d, t, sc, people, top, gap):
+    s = sc["start"]; n = len(people)
     rows = [people] if n <= 3 else [people[: (n + 1) // 2], people[(n + 1) // 2:]]
-    r = 112 if n <= 3 else 96
-    top = 820 if n <= 3 else 760; gap = 380
+    r = (112 if n <= 3 else 96) if gap >= 380 else (100 if n <= 3 else 84)
     k = 0
     for ri, row in enumerate(rows):
         step = W / (len(row) + 1)
@@ -479,8 +530,22 @@ def draw_caption(d, txt, y, size=50):
     text_c(d, (W // 2, y), txt, f, WHITE)
 
 
+def corner_logo(img, t, job):
+    """The event logo small in the empty top-left band (not over the intro, which shows it big);
+    the end logo takes its place for the last 3 seconds."""
+    dur = job["duration"]; sc = scene_at(t, job["scenes"])
+    if sc and sc.get("type") == "session": return
+    end_at = dur - 3.0
+    if LOGOS.get("end") and t >= end_at - 0.4:
+        a = clamp((t - (end_at - 0.4)) / 0.4)
+        paste_logo(img, LOGOS.get("event"), 56, 92, 300, 96, 1 - a, "l")
+        paste_logo(img, LOGOS["end"], 56, 92, 300, 96, a, "l")
+    elif LOGOS.get("event"):
+        paste_logo(img, LOGOS["event"], 56, 92, 300, 96, 1.0, "l")
+
+
 def full_frame(t, job):
-    img = scene_frame(t, job["scenes"]); d = ImageDraw.Draw(img)
+    img = scene_frame(t, job["scenes"]); corner_logo(img, t, job); d = ImageDraw.Draw(img)
     draw_caption(d, caption_at(t, job.get("captions") or []), 1725)
     d.rectangle([0, FULL_H - 10, W * t / job["duration"], FULL_H], fill=CYAN)
     return img
@@ -491,7 +556,7 @@ def inset_frame(t, job, y0=170, y1=1650, top=300, bottom=1640):
     scaled into the space below it, so the picture never covers a title."""
     img = scene_frame(t, job["scenes"])
     hh = bottom - top; ww = round(W * hh / (y1 - y0))
-    out = BASE.copy()
+    out = BASE.copy(); corner_logo(out, t, job)
     out.paste(img.crop((0, y0, W, y1)).resize((ww, hh), Image.LANCZOS), ((W - ww) // 2, top))
     d = ImageDraw.Draw(out)
     draw_caption(d, caption_at(t, job.get("captions") or []), 1725)
@@ -518,6 +583,7 @@ def main():
     job = json.load(sys.stdin)
     fps = int(job.get("fps", 30)); dur = float(job["duration"]); mode = job.get("mode", "full"); half = mode == "half"
     job["scenes"] = sorted(job.get("scenes") or [], key=lambda s: s["start"])
+    LOGOS.update({k: v for k, v in (job.get("logos") or {}).items() if v and os.path.exists(v)})
     size = (W, 960) if half else (W, FULL_H)
     cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(job.get("crf", 18)), "-preset", job.get("preset", "medium"), job["out"]]

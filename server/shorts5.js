@@ -1199,6 +1199,31 @@ export function createShortsStore(root) {
   const fileOf = (id) => path.join(dirOf(id), "project.json");
   const defDir = path.join(path.dirname(root), "shorts5-defaults");
   const defFile = path.join(defDir, "defaults.json");
+  // v5 starts from your v4 defaults (settings, logos, music), once: the logos are copied over and
+  // any you hadn't set in v5 yet are filled in. After that v5 keeps its own defaults.
+  (function seedFromV4() {
+    try {
+      const v4Dir = path.join(path.dirname(root), "shorts4-defaults");
+      const v4 = JSON.parse(fs.readFileSync(path.join(v4Dir, "defaults.json"), "utf8"));
+      let v5 = null;
+      try { v5 = JSON.parse(fs.readFileSync(defFile, "utf8")); } catch {}
+      if (v5?.seededFromV4) return;
+      const look = { ...(v4.look || {}), ...Object.fromEntries(Object.entries(v5?.look || {}).filter(([k, v]) => !DEFAULT_FILES.includes(k) || v)) };
+      fs.mkdirSync(path.join(defDir, "assets"), { recursive: true });
+      for (const k of DEFAULT_FILES) {
+        if (v5?.look?.[k]) continue; // set in v5 already
+        const rel = v4.look?.[k];
+        const src = rel && path.join(v4Dir, "assets", path.basename(rel));
+        if (!src || !fs.existsSync(src)) { look[k] = ""; continue; }
+        const dst = path.join(defDir, "assets", path.basename(rel));
+        if (!fs.existsSync(dst)) fs.copyFileSync(src, dst);
+        look[k] = `assets/${path.basename(rel)}`;
+      }
+      fs.writeFileSync(defFile, JSON.stringify({ from: "shorts4-defaults", savedAt: new Date().toISOString(), seededFromV4: true, look }, null, 2));
+    } catch {
+      // no v4 defaults: nothing to bring over
+    }
+  })();
   function readDefaults() {
     try {
       return JSON.parse(fs.readFileSync(defFile, "utf8"));
@@ -1224,7 +1249,7 @@ export function createShortsStore(root) {
         keep[k] = `assets/${path.basename(rel)}`;
       }
       const tmp = `${defFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ from: id, savedAt: new Date().toISOString(), look: keep }, null, 2));
+      fs.writeFileSync(tmp, JSON.stringify({ from: id, savedAt: new Date().toISOString(), seededFromV4: true, look: keep }, null, 2));
       fs.renameSync(tmp, defFile);
     } catch (e) {
       console.error("Saving the v4 defaults failed:", e.message);

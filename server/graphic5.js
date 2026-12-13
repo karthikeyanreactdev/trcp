@@ -241,6 +241,13 @@ function withIntroRoom(scenes) {
   return list;
 }
 
+// The project's logos (Look and sound in the Shorts steps): the event logo and the end logo.
+function logosOf(p, dir) {
+  const look = p.short?.look || {};
+  const abs = (rel) => (rel && fs.existsSync(path.join(dir, rel)) ? path.join(dir, rel) : "");
+  return { event: abs(look.eventLogo), end: abs(look.endLogo) };
+}
+
 // rosterLine → headshot file, for the name straps (fetched once into the project's assets/)
 async function speakerPhotos(p, dir, scenes) {
   const people = p.agenda?.session?.people || [];
@@ -385,7 +392,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   await runPython(
     {
       out: tmp, duration: total, fps, mode: layout === "split" ? "half" : layout === "inset" ? "inset" : "full",
-      captions: captionChunks(p.srtText), scenes: g.scenes.map((s) => forRenderer(s, dir, photos)),
+      captions: captionChunks(p.srtText), logos: logosOf(p, dir), scenes: g.scenes.map((s) => forRenderer(s, dir, photos)),
       crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
     },
     update, 0.02, 0.85
@@ -479,7 +486,7 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
   const half = layout === "split";
   const photos = await speakerPhotos(p, dir, g.scenes);
   update({ step: `Drawing ${g.scenes.length} scenes for Concat…`, progress: from });
-  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], scenes: g.scenes.map((s) => forRenderer(s, dir, photos)), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
+  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], logos: logosOf(p, dir), scenes: g.scenes.map((s) => forRenderer(s, dir, photos)), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
 
   // 2. the Concat project
   update({ step: "Building the Concat project…", progress: to - (to - from) * 0.1 });
