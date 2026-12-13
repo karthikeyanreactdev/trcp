@@ -21,7 +21,24 @@ const PY = path.join(ROOT, "tts-env", "bin", "python");
 // people with their headshots) is added from the event data, not by the AI
 const AI_TYPES = ["hero", "cards", "merge", "orbit", "checklist", "counter", "speed", "features"];
 export const SCENE_TYPES = ["session", ...AI_TYPES];
-export const LAYOUTS = { graphics: "Graphics only", inset: "Corner inset", split: "Split screen" };
+export const LAYOUTS = { graphics: "Graphics only", inset: "Corner inset", split: "Split screen", custom: "Your own" };
+
+// "Your own" layout: the speaker's video placed inside the graphics where you want it.
+// x, y: where in the free space (0 = left/top, 1 = right/bottom); size: share of the width;
+// shape: rounded | circle | square | wide (16:9) | tall (3:4); zoom 1-3 into the video, aimed at
+// focusX / focusY (0-1); border: a white edge.
+export const PIP_SHAPES = { rounded: 1, circle: 1, square: 1, wide: 16 / 9, tall: 3 / 4 };
+export const PIP_DEFAULT = { x: 0.92, y: 0.04, size: 0.32, shape: "rounded", zoom: 1, focusX: 0.5, focusY: 0.15, border: true };
+export function tidyPip(raw = {}) {
+  const c = (v, a, b, d) => (Number.isFinite(Number(v)) ? Math.max(a, Math.min(b, Number(v))) : d);
+  const d = PIP_DEFAULT;
+  return {
+    x: c(raw.x, 0, 1, d.x), y: c(raw.y, 0, 1, d.y), size: c(raw.size, 0.15, 1, d.size),
+    shape: PIP_SHAPES[raw.shape] ? raw.shape : d.shape,
+    zoom: c(raw.zoom, 1, 3, d.zoom), focusX: c(raw.focusX, 0, 1, d.focusX), focusY: c(raw.focusY, 0, 1, d.focusY),
+    border: raw.border !== undefined ? !!raw.border : d.border,
+  };
+}
 
 // ---------- saved state (graphic/graphic.json) ----------
 const gdir = (dir) => path.join(dir, "graphic");
@@ -45,10 +62,11 @@ export function graphicView(p, dir) {
   const event = ag?.session
     ? { title: ag.event?.title || "", session: ag.session.title, dateline: dateline(ag), stage: [ag.session.stage, ag.session.hall].filter(Boolean).join(", "), people: (ag.session.people || []).map(rosterLine) }
     : null;
-  return { ...g, event, renders: (g.renders || []).filter((r) => fs.existsSync(path.join(gdir(dir), r.file))), base: `/shorts5-files/${p.id}/graphic/` };
+  return { ...g, pip: tidyPip(g.pip), event, renders: (g.renders || []).filter((r) => fs.existsSync(path.join(gdir(dir), r.file))), base: `/shorts5-files/${p.id}/graphic/` };
 }
-export function setGraphic(p, dir, { scenes, layout }) {
+export function setGraphic(p, dir, { scenes, layout, pip }) {
   const g = loadGraphic(dir);
+  if (pip && typeof pip === "object") g.pip = tidyPip(pip);
   if (Array.isArray(scenes)) g.scenes = tidyScenes(scenes, p.duration);
   if (layout && LAYOUTS[layout]) g.layout = layout;
   saveGraphic(dir, g);
@@ -310,6 +328,32 @@ function speakerCrop(w, h, aspect, topShare) {
   return { w: even(w), h: ch, x: 0, y: even(Math.min(h * topShare, h - ch)) };
 }
 
+// The speaker crop for "Your own": the biggest box of that shape, zoomed in, aimed at the focus.
+function pipCrop(w, h, aspect, zoom, fx, fy) {
+  let bw = w, bh = w / aspect;
+  if (bh > h) { bh = h; bw = h * aspect; }
+  const cw = even(bw / zoom), ch = even(bh / zoom);
+  return { w: cw, h: ch, x: even((w - cw) * fx), y: even((h - ch) * fy) };
+}
+
+// The shape's mask (white = shown) and its border, drawn as PNGs with the app's Python.
+function pipMasks(shape, pw, ph, b, maskFile, edgeFile) {
+  const code = `
+import sys
+from PIL import Image, ImageDraw
+shape, pw, ph, b, mf, ef = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]
+def draw(w, h, fill, mode):
+    k = 4; im = Image.new(mode, (w * k, h * k), 0); d = ImageDraw.Draw(im)
+    if shape == "circle": d.ellipse([0, 0, w * k - 1, h * k - 1], fill=fill)
+    elif shape == "square": d.rectangle([0, 0, w * k - 1, h * k - 1], fill=fill)
+    else: d.rounded_rectangle([0, 0, w * k - 1, h * k - 1], radius=int(min(w, h) * 0.12 * k), fill=fill)
+    return im.resize((w, h), Image.LANCZOS)
+draw(pw, ph, 255, "L").save(mf)
+draw(pw + 2 * b, ph + 2 * b, (255, 255, 255, 255), "RGBA").save(ef)
+`;
+  return run(PY, ["-c", code, shape, String(pw), String(ph), String(b), maskFile, edgeFile]);
+}
+
 export async function renderGraphic(p, dir, { layout = "split", preview = false } = {}, update) {
   if (!LAYOUTS[layout]) throw new Error("Pick a layout.");
   if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
@@ -340,17 +384,33 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   const enc = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", preview ? "28" : "18", "-preset", preview ? "ultrafast" : "medium", "-r", String(fps)];
   const scale = preview ? ",scale=540:-2" : "";
   let filter;
+  const extra = [], cleanup = [];
   if (layout === "graphics") {
     filter = `[0:v]null${scale}[v]`;
   } else if (layout === "inset") {
     const c = speakerCrop(info.width, info.height, 1, 0.05);
     filter = `[1:v]crop=${c.w}:${c.h}:${c.x}:${c.y},scale=248:248,pad=256:256:4:4:white[s];[0:v][s]overlay=W-w-32:24:shortest=1${scale}[v]`;
+  } else if (layout === "custom") {
+    const pip = tidyPip(g.pip);
+    const pw = even(1080 * pip.size), ph = even(pw / PIP_SHAPES[pip.shape]);
+    const X = Math.round((1080 - pw) * pip.x), Y = Math.round((1920 - ph) * pip.y);
+    const c = pipCrop(info.width, info.height, pw / ph, pip.zoom, pip.focusX, pip.focusY);
+    const b = pip.border ? 6 : 0;
+    const mask = path.join(gdir(dir), `tmp-${id}-mask.png`), edge = path.join(gdir(dir), `tmp-${id}-edge.png`);
+    onStop(() => [mask, edge].forEach((f) => fs.rmSync(f, { force: true })));
+    await pipMasks(pip.shape, pw, ph, b, mask, edge);
+    extra.push("-loop", "1", "-i", mask, "-loop", "1", "-i", edge);
+    cleanup.push(mask, edge);
+    filter =
+      `[1:v]crop=${c.w}:${c.h}:${c.x}:${c.y},scale=${pw}:${ph},setsar=1,format=rgba[sp];[2:v]format=gray[m];[sp][m]alphamerge[s];` +
+      (b ? `[0:v][3:v]overlay=${X - b}:${Y - b}:shortest=1[b0];[b0][s]` : `[0:v][s]`) +
+      `overlay=${X}:${Y}:shortest=1,format=yuv420p${scale}[v]`;
   } else {
     const c = speakerCrop(info.width, info.height, 1080 / 960, 0.12);
     filter = `[1:v]crop=${c.w}:${c.h}:${c.x}:${c.y},scale=1080:960,setsar=1[s];[s][0:v]vstack=inputs=2:shortest=1${scale}[v]`;
   }
-  await run("ffmpeg", ["-y", "-v", "error", "-i", tmp, "-i", p.videoPath, "-filter_complex", filter, "-map", "[v]", ...audio, ...enc, "-shortest", "-movflags", "+faststart", out]);
-  fs.rmSync(tmp, { force: true });
+  await run("ffmpeg", ["-y", "-v", "error", "-i", tmp, "-i", p.videoPath, ...extra, "-filter_complex", filter, "-map", "[v]", ...audio, ...enc, "-shortest", "-movflags", "+faststart", out]);
+  [tmp, ...cleanup].forEach((f) => fs.rmSync(f, { force: true }));
 
   const fresh = loadGraphic(dir);
   const r = { id, layout, preview, file: path.basename(out), createdAt: new Date().toISOString() };

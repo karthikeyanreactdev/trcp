@@ -23,7 +23,43 @@ const LAYOUT_INFO = {
   graphics: { label: "Graphics only", hint: "Full-screen scenes, the speaker's voice" },
   inset: { label: "Corner inset", hint: "Scenes full screen, the speaker in a corner" },
   split: { label: "Split screen", hint: "Speaker on top, scenes below" },
+  custom: { label: "Your own", hint: "Put the video where you want, any size and shape" },
 };
+const PIP_SHAPES = { rounded: ["Rounded", 1], circle: ["Circle", 1], square: ["Square", 1], wide: ["Wide 16:9", 16 / 9], tall: ["Tall 3:4", 3 / 4] };
+const PIP_PRESETS = {
+  "Top right": { x: 0.92, y: 0.04 }, "Top left": { x: 0.08, y: 0.04 }, "Middle": { x: 0.5, y: 0.5 },
+  "Bottom right": { x: 0.92, y: 0.86 }, "Bottom left": { x: 0.08, y: 0.86 },
+};
+
+// A live picture of "Your own": the phone frame with the speaker's video placed and cropped as
+// it will be in the video (same maths as the server's pipCrop).
+function PipPreview({ id, pip }) {
+  const [nat, setNat] = useState(null);
+  const PW = 216, PH = 384;
+  const aspect = PIP_SHAPES[pip.shape]?.[1] || 1;
+  const bw = PW * pip.size, bh = bw / aspect;
+  const left = (PW - bw) * pip.x, top = (PH - bh) * pip.y;
+  let vid = null;
+  if (nat) {
+    let cw = nat.w, ch = nat.w / aspect;
+    if (ch > nat.h) { ch = nat.h; cw = nat.h * aspect; }
+    cw /= pip.zoom; ch /= pip.zoom;
+    const cx = (nat.w - cw) * pip.focusX, cy = (nat.h - ch) * pip.focusY;
+    const k = bw / cw;
+    vid = { width: nat.w * k, height: nat.h * k, left: -cx * k, top: -cy * k };
+  }
+  const radius = pip.shape === "circle" ? "50%" : pip.shape === "square" ? 0 : Math.min(bw, bh) * 0.12;
+  return (
+    <div className="g5pipphone" style={{ width: PW, height: PH }}>
+      <span className="g5gfx"><i /><i /><i /></span>
+      <div className="g5pipbox" style={{ left, top, width: bw, height: bh, borderRadius: radius, outline: pip.border ? "2px solid #fff" : "none" }}>
+        <video src={`/api/shorts5/${id}/video#t=20`} muted playsInline preload="metadata" style={vid || { width: "100%" }}
+          onLoadedMetadata={(e) => setNat({ w: e.target.videoWidth, h: e.target.videoHeight })}
+          onMouseEnter={(e) => e.target.play().catch(() => {})} onMouseLeave={(e) => e.target.pause()} />
+      </div>
+    </div>
+  );
+}
 const ITEM_TYPES = { cards: 4, orbit: 6, checklist: 4, features: 2 };
 const blankScene = (start) => ({ type: "cards", start, kicker: "", title: "New scene", sub: "", items: [{ text: "First point", sub: "", ok: true, at: null }], count: 5, result: "", center: "", value: 0, prefix: "", suffix: "", label: "", highlight: "", footer: "", at: null });
 
@@ -33,6 +69,7 @@ function LayoutThumb({ kind }) {
       {kind === "split" && <span className="g5face" />}
       <span className="g5gfx"><i /><i /><i /></span>
       {kind === "inset" && <span className="g5face g5corner" />}
+      {kind === "custom" && <span className="g5face g5free" />}
     </span>
   );
 }
@@ -45,6 +82,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
   const [saved, setSaved] = useState("saved");
   const timer = useRef(null);
   const pending = useRef(null);
+  const pipTimer = useRef(null);
 
   const load = () => api.get(`/api/shorts5/${id}/graphic`).then(setG).catch((e) => setError(e.message));
   useEffect(() => {
@@ -77,6 +115,14 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
     setSaved("saving");
     clearTimeout(timer.current);
     timer.current = setTimeout(flush, 700);
+  };
+  const setPip = (patch) => {
+    setG((cur) => {
+      const pip = { ...cur.pip, ...patch };
+      clearTimeout(pipTimer.current);
+      pipTimer.current = setTimeout(() => save({ pip }), 400);
+      return { ...cur, pip };
+    });
   };
   const setLayout = (layout) => {
     setG((cur) => ({ ...cur, layout }));
@@ -304,6 +350,41 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
             </button>
           ))}
         </div>
+        {g.layout === "custom" && g.pip && (
+          <div className="g5pip">
+            <PipPreview id={id} pip={g.pip} />
+            <div className="g5pipctl">
+              <div className="row wrap">
+                {Object.entries(PIP_PRESETS).map(([k, v]) => (
+                  <button key={k} className="ghost sm" onClick={() => setPip(v)} disabled={locked}>{k}</button>
+                ))}
+              </div>
+              <label className="field">
+                <span>Shape</span>
+                <select value={g.pip.shape} onChange={(e) => setPip({ shape: e.target.value })} disabled={locked}>
+                  {Object.entries(PIP_SHAPES).map(([v, [l]]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </label>
+              {[
+                ["size", "Size", 0.15, 1, (v) => `${Math.round(v * 100)}% of the width`],
+                ["x", "Left ↔ right", 0, 1, (v) => `${Math.round(v * 100)}%`],
+                ["y", "Top ↕ bottom", 0, 1, (v) => `${Math.round(v * 100)}%`],
+                ["zoom", "Zoom into the video", 1, 3, (v) => `${v.toFixed(1)}×`],
+                ["focusX", "Aim left ↔ right", 0, 1, (v) => `${Math.round(v * 100)}%`],
+                ["focusY", "Aim up ↕ down", 0, 1, (v) => `${Math.round(v * 100)}%`],
+              ].map(([k, label, min, max, show]) => (
+                <label key={k} className="field g5slider">
+                  <span>{label} <em>{show(g.pip[k])}</em></span>
+                  <input type="range" min={min} max={max} step="0.01" value={g.pip[k]} onChange={(e) => setPip({ [k]: Number(e.target.value) })} disabled={locked} />
+                </label>
+              ))}
+              <label className="row">
+                <input type="checkbox" checked={g.pip.border} onChange={(e) => setPip({ border: e.target.checked })} disabled={locked} /> White edge
+              </label>
+              <span className="hint">Hover the picture to play the video. Make a preview to see it with the scenes.</span>
+            </div>
+          </div>
+        )}
       </section>
 
       <section className="card chstep">
