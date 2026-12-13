@@ -1,0 +1,174 @@
+// ---------- Shorts v5: the same as Shorts v2, with up to 10 scenes, a top-right tag and key
+// point on each scene, and a name for every speaker. Its own projects (workspace/shorts5) and
+// its own code (shorts5.js, graphics5.js), so Shorts v2 is untouched.
+import fs from "node:fs";
+import path from "node:path";
+import express from "express";
+import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, proposeEdges, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./shorts5.js";
+import { createEventStore } from "./events5.js";
+import { parseSrt } from "./srt.js";
+import { transcribeMovie } from "./transcribe.js";
+
+export function mountShorts5(app, { root, jobs, startJob, chapterRoute, cardTemplates }) {
+  const store = createShortsStore(root);
+  const running = new Map();
+  const jobOf = (id) => {
+    const j = running.get(id);
+    return j && jobs.get(j)?.status === "running" ? j : null;
+  };
+  const start = (id, kind, fn) => {
+    if (jobOf(id)) return { jobId: jobOf(id) };
+    const jobId = startJob(kind, fn);
+    running.set(id, jobId);
+    return { jobId };
+  };
+  const B = "/api/shorts5";
+  // v4: event data (an agenda export), kept next to the projects
+  const events = createEventStore(path.join(path.dirname(root), "shorts5-events"));
+  const autoMatch = (p) => {
+    if (p.agenda !== undefined) return p; // matched, chosen or cleared before
+    const m = events.match(p.videoPath, p.title);
+    return m ? store.setAgenda(p.id, events.pick(m.eventId, m.sessionId, m.how)) : p;
+  };
+  app.get("/api/shorts5-events", chapterRoute(() => events.list()));
+  app.post("/api/shorts5-events", chapterRoute((req) => events.load(req.body.data)));
+  app.delete("/api/shorts5-events/:eid", chapterRoute((req) => (events.remove(req.params.eid), { ok: true })));
+  app.get("/api/shorts5-events/:eid/sessions", chapterRoute((req) => events.get(req.params.eid).sessions.map((s) => ({ id: s.id, title: s.title, date: s.date, start: s.start, stage: s.stage, people: s.people.length }))));
+  app.put(`${B}/:id/agenda`, chapterRoute((req) => {
+    const { eventId, sessionId } = req.body || {};
+    return store.setAgenda(req.params.id, eventId && sessionId ? events.pick(eventId, sessionId) : null);
+  }));
+  app.post(`${B}/:id/agenda/match`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    const m = events.match(p.videoPath, p.title);
+    if (!m) throw new Error("No session in the event data matches this video. Pick it from the list.");
+    return store.setAgenda(p.id, events.pick(m.eventId, m.sessionId, m.how));
+  }));
+  app.post(`${B}/:id/agenda/apply`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "shorts-event", async (update) => {
+      const r = await applyEvent(p, store.dirOf(p.id), { photos: req.body?.photos !== false, update });
+      update({ log: `Used the event data: ${r.renamed} name(s) corrected, ${r.got} photo(s).` });
+      return store.setApplied(p.id, r.short, r.photos);
+    });
+  }));
+  app.get(B, chapterRoute(() => store.list()));
+  app.post(B, chapterRoute(async (req) => {
+    const p = await store.create(req.body.path, req.body.name);
+    return autoMatch(p);
+  }));
+  app.get(`${B}/:id/cues`, chapterRoute((req) => store.cues(req.params.id)));
+  app.get(`${B}/:id`, chapterRoute((req) => {
+    const p = autoMatch(store.get(req.params.id));
+    const jobId = jobOf(p.id);
+    return { ...p, job: jobId ? { id: jobId, kind: jobs.get(jobId)?.kind } : null };
+  }));
+  app.get(`${B}/:id/transcript`, chapterRoute((req) => ({ text: store.load(req.params.id).srtText || "" })));
+  app.patch(`${B}/:id`, chapterRoute((req) => store.rename(req.params.id, req.body.title)));
+  app.delete(`${B}/:id`, chapterRoute((req) => (store.remove(req.params.id), { ok: true })));
+  app.put(`${B}/:id/transcript`, chapterRoute((req) => store.setTranscript(req.params.id, req.body.name, String(req.body.text || ""))));
+  // v4: what you change by hand also becomes the default for new projects
+  app.put(`${B}/:id/short`, chapterRoute((req) => store.setShort(req.params.id, req.body.short, { asDefault: true })));
+  app.post(`${B}/:id/asset`, chapterRoute((req) => store.addAsset(req.params.id, req.body.name, req.body.data)));
+  // saving a card design from a v3 project (the list of designs is shared with v2)
+  app.post("/api/shorts5-templates", chapterRoute((req) => cardTemplates.save(store.dirOf(store.load(req.body.projectId).id), req.body)));
+  app.post(`${B}/:id/apply-template`, chapterRoute((req) => cardTemplates.copyIntoProject(req.body.card || {}, store.dirOf(store.load(req.params.id).id))));
+  app.get(`${B}/:id/frame`, async (req, res) => {
+    try {
+      const p = store.load(req.params.id);
+      res.sendFile(await frameAt(p, store.dirOf(p.id), req.query.t));
+    } catch {
+      res.status(404).end();
+    }
+  });
+  app.post(`${B}/:id/style-preview`, chapterRoute(async (req) => {
+    const dir = store.dirOf(req.params.id);
+    const pv = path.join(dir, "previews");
+    for (const f of (fs.existsSync(pv) ? fs.readdirSync(pv, { withFileTypes: true }) : []).filter((d) => d.isDirectory() && d.name.startsWith("style-"))) fs.rmSync(path.join(pv, f.name), { recursive: true, force: true });
+    return previewStyle(store.load(req.params.id), dir, req.body.look || {});
+  }));
+  app.post(`${B}/:id/strap-preview`, chapterRoute((req) => previewStrap(store.load(req.params.id), store.dirOf(req.params.id), req.body.look || {})));
+  app.post(`${B}/:id/card-preview`, chapterRoute((req) => previewCard(store.load(req.params.id), store.dirOf(req.params.id), req.body.card || {}, req.body.look || {})));
+  app.delete(`${B}/:id/renders/:rid`, chapterRoute((req) => store.removeRender(req.params.id, req.params.rid)));
+  app.post(`${B}/:id/transcribe`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    if (!fs.existsSync(p.videoPath)) throw new Error("The video file is missing.");
+    return start(p.id, "shorts-transcribe", async (update) => {
+      const r = await transcribeMovie(p.videoPath, { language: req.body.language || "", update });
+      return store.setTranscript(p.id, `Whisper (${r.language})`, r.srtText);
+    });
+  }));
+  app.post(`${B}/:id/draft`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "shorts-draft", async (update) => store.setShort(p.id, await draftShort(p, req.body, update)));
+  }));
+  app.post(`${B}/:id/topics`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "shorts-topics", async (update) => store.setTopics(p.id, await findTopics(p, req.body, update)));
+  }));
+  app.post(`${B}/:id/fill-graphics`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "shorts-graphics", async (update) => store.setShort(p.id, await fillGraphics(p, req.body, update)));
+  }));
+  // v4: the AI's suggested scene starts and ends by meaning (nothing is saved: the clip editor
+  // shows them for the creator to apply or skip)
+  app.post(`${B}/:id/fix-edges`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "shorts-edges", (update) => proposeEdges(p, req.body, update));
+  }));
+  app.post(`${B}/:id/clip-ai`, chapterRoute((req) => rewriteClipText(store.load(req.params.id), req.body)));
+  for (const [route, kind, fn] of [["find-speakers", "shorts-speakers", findClipSpeakers], ["polish", "shorts-polish", polishClips], ["find-moment", "shorts-moment", findMoment], ["check-speakers", "shorts-check", checkSpeakers]]) {
+    app.post(`${B}/:id/${route}`, chapterRoute((req) => {
+      const p = store.load(req.params.id);
+      return start(p.id, kind, async (update) => store.setShort(p.id, await fn(p, req.body, update)));
+    }));
+  }
+  app.post(`${B}/:id/render`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    // v4: one video per shape picked in Make (9:16, 16:9…), one after another in the same job
+    return start(p.id, "shorts-render", async (update) => {
+      const ai = req.body?.engine ? { engine: req.body.engine, ollamaModel: req.body.ollamaModel } : null;
+      const cur = store.load(p.id);
+      const look = tidyShort(cur.short, cur.duration).look;
+      const shapes = look.makeAspects.length ? look.makeAspects : [look.aspect];
+      let last = null;
+      for (const [i, aspect] of shapes.entries()) {
+        const q = store.load(p.id);
+        const one = { ...q, short: { ...q.short, look: { ...q.short.look, aspect } } };
+        const tag = shapes.length > 1 ? `${aspect} (${i + 1} of ${shapes.length}): ` : "";
+        if (tag) update({ log: `Making the ${aspect} video (${i + 1} of ${shapes.length})` });
+        const up = (u) => update({ ...u, ...(u.step && tag ? { step: tag + u.step } : {}), ...(Number.isFinite(u.progress) ? { progress: (i + u.progress) / shapes.length } : {}) });
+        last = store.addRender(p.id, await renderShort(one, store.dirOf(p.id), up, { ai }));
+      }
+      return last;
+    });
+  }));
+  app.get(`${B}/:id/video`, (req, res) => {
+    try {
+      const p = store.load(req.params.id);
+      if (!fs.existsSync(p.videoPath)) return res.status(404).end();
+      res.sendFile(p.videoPath);
+    } catch {
+      res.status(404).end();
+    }
+  });
+  app.use("/shorts5-files", express.static(store.root));
+  // where each Bold / Fresh / Insightful line is said, and which ones fit (nothing is saved)
+  app.post(`${B}/:id/match-quotes`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    const short = tidyShort({ ...(p.short || {}), quotes: req.body.quotes || [], look: { ...(p.short?.look || {}), quoteMax: req.body.max } }, p.duration);
+    // v4: lengths with the pauses out, once the video's pauses are known (found in the background
+    // the first time: the answer says so, and the page asks again)
+    let sil = null;
+    let scanning = false;
+    if ((short.look.tighten || short.look.wholeSentences) && fs.existsSync(p.videoPath)) {
+      sil = cachedSilence(p);
+      if (!sil) (scanning = true), silenceMap(p, short.look).catch(() => {});
+    }
+    return { ...placeQuotes(short.quotes, p.srtText ? parseSrt(p.srtText) : [], short.look.quoteMax, short.look, sil), scanning };
+  }));
+  // the music library (workspace/music-library)
+  app.get("/api/shorts5-music", chapterRoute(() => musicLibrary()));
+  app.use("/music-library", express.static(MUSIC_LIB));
+  return store;
+}

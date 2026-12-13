@@ -8,6 +8,7 @@ import { ChapterStudio } from "./ChapterStudio.jsx";
 import { ShortsStudio } from "./ShortsStudio.jsx";
 import { ShortsStudio3 } from "./ShortsStudio3.jsx";
 import { ShortsStudio4 } from "./ShortsStudio4.jsx";
+import { ShortsStudio5 } from "./ShortsStudio5.jsx";
 import { LanguagePicker } from "./LanguagePicker.jsx";
 
 export const WPS = 1.6; // Tamil words spoken per second at normal speed (estimate)
@@ -429,6 +430,9 @@ export default function App() {
         <button className={`ghost modelsbtn chaptersbtn${mode === "shorts4" ? " on" : ""}`} onClick={() => setMode(mode === "shorts4" ? "recap" : "shorts4")} title="Shorts v4: starts as a copy of v3, with its own projects">
           <Icon name="phone" /> Shorts v4
         </button>
+        <button className={`ghost modelsbtn chaptersbtn${mode === "shorts5" ? " on" : ""}`} onClick={() => setMode(mode === "shorts5" ? "recap" : "shorts5")} title="Shorts v5: a copy of v4, plus Graphic video (a talk turned into animated scenes: graphics only, corner inset or split screen)">
+          <Icon name="phone" /> Shorts v5
+        </button>
         <button className="ghost modelsbtn" onClick={() => setModelsOpen(true)}>
           <Icon name="download" /> Models
         </button>
@@ -516,6 +520,12 @@ export default function App() {
         {mode === "shorts4" && (
           <Panel title="Shorts v4" sub="A copy of Shorts v3 (lines first, key-point scenes, every speaker named and kept in frame) with its own projects, for the new requirements. Saved on this Mac.">
             <ShortsStudio4 cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} whisper={whisper} setError={setError} setNotice={setNotice} />
+          </Panel>
+        )}
+
+        {mode === "shorts5" && (
+          <Panel title="Shorts v5" sub="Everything in Shorts v4, plus Graphic video: the talk turned into animated scenes (graphics only, corner inset or split screen). Its own projects. Saved on this Mac.">
+            <ShortsStudio5 cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} whisper={whisper} setError={setError} setNotice={setNotice} />
           </Panel>
         )}
 
