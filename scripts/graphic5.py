@@ -18,6 +18,9 @@ Scene types (times are seconds in the video):
   counter    kicker, title, value, prefix, suffix, label, highlight, at
   speed      kicker, title, sub
   features   kicker, items: [{title, sub, done, at}], footer, footerAt   (up to 2)
+  session    kicker (city · date), title (the session), sub (stage · event),
+             items: [{text: name, sub: organisation, photo: "/abs/headshot.png"}]   (up to 6)
+Any scene can also have "speaker": {"name", "org", "photo"}: a name strap near the bottom.
 Progress lines "progress <0..1>" go to stderr.
 """
 import json, math, os, re, subprocess, sys
@@ -358,16 +361,103 @@ def sc_features(d, t, sc):
             for xx in (300, 780): d.line([(xx, y3 - 210), (xx, y3 - 90)], fill=fade(GOLD, p3 * 0.6), width=8)
 
 
-TEMPLATES = {"hero": sc_hero, "cards": sc_cards, "merge": sc_merge, "orbit": sc_orbit, "checklist": sc_checklist,
+# ---------- event data: headshots, the session intro, name straps ----------
+_photos = {}
+def headshot(path, r):
+    """A round headshot of radius r (cached): the top-centred square of the picture."""
+    key = (path, r)
+    if key not in _photos:
+        try:
+            im = Image.open(path).convert("RGB"); w, h = im.size; sq = min(w, h)
+            im = im.crop(((w - sq) // 2, 0, (w - sq) // 2 + sq, sq)).resize((2 * r, 2 * r), Image.LANCZOS)
+            m = Image.new("L", (2 * r * 4, 2 * r * 4), 0); ImageDraw.Draw(m).ellipse([0, 0, 8 * r - 1, 8 * r - 1], fill=255)
+            _photos[key] = (im, m.resize((2 * r, 2 * r), Image.LANCZOS))
+        except Exception:
+            _photos[key] = None
+    return _photos[key]
+
+
+def initials(name):
+    return "".join(w[0] for w in str(name).split()[:2]).upper()
+
+
+def face(d, cx, cy, r, path, name, col, a):
+    """A headshot in a coloured ring (or the person's initials when there is no photo), faded in by a."""
+    if a <= 0: return
+    d.ellipse([cx - r - 7, cy - r - 7, cx + r + 7, cy + r + 7], fill=fade(col, a))
+    hs = headshot(path, r) if path else None
+    if hs:
+        im, m = hs
+        if a < 1: m = m.point(lambda v: int(v * a))
+        d._image.paste(im, (int(cx - r), int(cy - r)), m)
+    else:
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=fade(CARD, a))
+        text_c(d, (cx, cy), initials(name), F(int(r * 0.8), "heavy"), fade(WHITE, a))
+
+
+def sc_session(d, t, sc):
+    s, e = sc["start"], sc["end"]; people = (sc.get("items") or [])[:6]
+    kicker(d, t, s + 0.1, sc.get("kicker"), 230, GOLD)
+    f, sz = fit(sc.get("title") or "", 74, 940, 3, "heavy", 40); lines = wrap(sc.get("title") or "", f, 940)[:3]
+    p = prog(t, s + 0.3, 0.7)
+    for i, line in enumerate(lines):
+        text_c(d, (W // 2, 340 + i * (sz + 12) + (1 - p) * 40), line, f, fade(WHITE, p))
+    n = len(people)
+    rows = [people] if n <= 3 else [people[: (n + 1) // 2], people[(n + 1) // 2:]]
+    r = 112 if n <= 3 else 96
+    top = 820 if n <= 3 else 760; gap = 380
+    k = 0
+    for ri, row in enumerate(rows):
+        step = W / (len(row) + 1)
+        for ci, it in enumerate(row):
+            cx, cy = step * (ci + 1), top + ri * gap; col = PALETTE[k % len(PALETTE)]
+            a = prog(t, it.get("at") or (s + 0.8 + k * 0.25), 0.5); k += 1
+            sc2 = back(a); rr = max(1, int(r * (0.6 + 0.4 * sc2)))
+            face(d, cx, cy, rr, it.get("photo"), it.get("text"), col, a)
+            if a > 0:
+                maxw = int(step * 0.95)
+                fn, _ = fit(it.get("text", ""), 38, maxw, 1, "demi", 22); text_c(d, (cx, cy + r + 46), it.get("text", ""), fn, fade(WHITE, a))
+                if it.get("sub"):
+                    fo, _ = fit(it["sub"], 28, maxw, 1, "med", 18); text_c(d, (cx, cy + r + 86), it["sub"], fo, fade(col, a))
+    if sc.get("sub"):
+        p2 = prog(t, s + 1.6, 0.6); fs, _ = fit(sc["sub"], 36, 940, 1, "med", 20)
+        text_c(d, (W // 2, 1560), sc["sub"], fs, fade(MUTED, p2))
+
+
+def name_strap(d, t, sc, cy=1600, k=1.0):
+    """Who is talking: a headshot, their name and organisation (k scales it), centred on cy."""
+    sp = (sc or {}).get("speaker") or {}
+    if not sp.get("name"): return
+    a = prog(t, sc["start"] + 0.6, 0.5)
+    if a <= 0: return
+    fn = F(int(40 * k), "demi"); fo = F(int(30 * k), "med")
+    tw = max(fn.getlength(sp["name"]), fo.getlength(sp.get("org") or ""))
+    tw = min(tw, 760 * k); r = int(40 * k); h = int(96 * k); w = 2 * r + 34 * k + tw + 40 * k
+    x0 = (W - w) / 2 + (1 - a) * -40
+    d.rounded_rectangle([x0, cy - h / 2, x0 + w, cy + h / 2], radius=h // 2, fill=fade((0, 0, 0), a), outline=fade(CYAN, a), width=3)
+    face(d, x0 + 8 * k + r, cy, r, sp.get("photo"), sp["name"], CYAN, a)
+    tx = x0 + 2 * r + 34 * k
+    text_fit(d, (tx, cy - 18 * k), sp["name"], int(40 * k), int(760 * k), fade(WHITE, a), "demi")
+    if sp.get("org"): text_fit(d, (tx, cy + 22 * k), sp["org"], int(30 * k), int(760 * k), fade(CYAN, a), "med")
+
+
+def scene_at(t, scenes):
+    for sc in scenes:
+        if sc["start"] <= t < sc["end"]: return sc
+    return None
+
+
+TEMPLATES = {"session": sc_session, "hero": sc_hero, "cards": sc_cards, "merge": sc_merge, "orbit": sc_orbit, "checklist": sc_checklist,
              "counter": sc_counter, "speed": sc_speed, "features": sc_features}
 
 
 # ---------- frames ----------
-def scene_frame(t, scenes):
+def scene_frame(t, scenes, strap=True):
     img = BASE.copy(); d = ImageDraw.Draw(img)
     for i, sc in enumerate(scenes):
         if sc["start"] <= t < sc["end"]:
             TEMPLATES.get(sc.get("type"), sc_hero)(d, t, sc)
+            if strap: name_strap(d, t, sc)
             fo = clamp((t - (sc["end"] - 0.35)) / 0.35) if i < len(scenes) - 1 else 0
             fi = 1 - clamp((t - sc["start"]) / 0.25) if i > 0 else 0
             a = max(fo, fi)
@@ -409,14 +499,16 @@ def inset_frame(t, job, y0=170, y1=1650, top=300, bottom=1640):
     return out
 
 
-def half_frame(t, job, y0=170, y1=1700):
-    """The scene area scaled into 1080x960; the padding is the matching gradient, so it is seamless."""
-    img = scene_frame(t, job["scenes"])
-    hh = 960; ww = round(W * hh / (y1 - y0))
-    part = img.crop((0, y0, W, y1)).resize((ww, hh), Image.LANCZOS)
+def half_frame(t, job, y0=170, y1=1650):
+    """The scene area scaled into the top of 1080x960 (the padding is the matching gradient, so it
+    is seamless); below it the name strap, then the caption, each on its own line."""
+    img = scene_frame(t, job["scenes"], strap=False)
+    hh = 960; ah = 790; ww = round(W * ah / (y1 - y0))
+    part = img.crop((0, y0, W, y1)).resize((ww, ah), Image.LANCZOS)
     out = BASE.crop((0, y0, W, y1)).resize((W, hh), Image.BILINEAR)
     out.paste(part, ((W - ww) // 2, 0)); d = ImageDraw.Draw(out)
     d.line([(0, 0), (W, 0)], fill=CYAN, width=4)
+    name_strap(d, t, scene_at(t, job["scenes"]), 812, 0.8)
     draw_caption(d, caption_at(t, job.get("captions") or []), hh - 52, 40)
     d.rectangle([0, hh - 8, W * t / job["duration"], hh], fill=CYAN)
     return out

@@ -13,10 +13,14 @@ import { probe, run } from "./ffmpeg.js";
 import { track, onStop } from "./jobctx.js";
 import { parseSrt } from "./srt.js";
 import { askAI } from "./shorts5.js";
+import { rosterLine, dateline, toRoster, saveHeadshot } from "./events5.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PY = path.join(ROOT, "tts-env", "bin", "python");
-export const SCENE_TYPES = ["hero", "cards", "merge", "orbit", "checklist", "counter", "speed", "features"];
+// the templates the AI picks from; "session" (the event intro: the session's title, date, stage and
+// people with their headshots) is added from the event data, not by the AI
+const AI_TYPES = ["hero", "cards", "merge", "orbit", "checklist", "counter", "speed", "features"];
+export const SCENE_TYPES = ["session", ...AI_TYPES];
 export const LAYOUTS = { graphics: "Graphics only", inset: "Corner inset", split: "Split screen" };
 
 // ---------- saved state (graphic/graphic.json) ----------
@@ -37,7 +41,11 @@ function saveGraphic(dir, g) {
 }
 export function graphicView(p, dir) {
   const g = loadGraphic(dir);
-  return { ...g, renders: (g.renders || []).filter((r) => fs.existsSync(path.join(gdir(dir), r.file))), base: `/shorts5-files/${p.id}/graphic/` };
+  const ag = p.agenda;
+  const event = ag?.session
+    ? { title: ag.event?.title || "", session: ag.session.title, dateline: dateline(ag), stage: [ag.session.stage, ag.session.hall].filter(Boolean).join(", "), people: (ag.session.people || []).map(rosterLine) }
+    : null;
+  return { ...g, event, renders: (g.renders || []).filter((r) => fs.existsSync(path.join(gdir(dir), r.file))), base: `/shorts5-files/${p.id}/graphic/` };
 }
 export function setGraphic(p, dir, { scenes, layout }) {
   const g = loadGraphic(dir);
@@ -70,9 +78,10 @@ export function tidyScenes(raw, total) {
       type: s.type,
       start: Math.max(0, Math.min(T, num(s.start))),
       kicker: str(s.kicker, 40),
-      title: str(s.title, 70),
+      title: str(s.title, s.type === "session" ? 110 : 70),
       sub: str(s.sub, 70),
-      items: (Array.isArray(s.items) ? s.items : []).slice(0, 6).map((it) => (typeof it === "string" ? { text: str(it, 40) } : { text: str(it.text, 50), sub: str(it.sub, 50), ok: it.ok !== false, at: it.at == null || it.at === "" ? null : num(it.at) })).filter((it) => it.text),
+      items: (Array.isArray(s.items) ? s.items : []).slice(0, 6).map((it) => (typeof it === "string" ? { text: str(it, 40) } : { text: str(it.text, 50), sub: str(it.sub, 50), ok: it.ok !== false, at: it.at == null || it.at === "" ? null : num(it.at), ...(it.photo ? { photo: str(it.photo, 120) } : {}) })).filter((it) => it.text),
+      speaker: str(s.speaker, 160),
       count: Math.round(Math.max(2, Math.min(7, num(s.count, 5)))),
       result: str(s.result, 50),
       center: str(s.center, 14),
@@ -92,12 +101,17 @@ export function tidyScenes(raw, total) {
 }
 
 // What the renderer gets: only the fields a template uses, times inside the scene.
-function forRenderer(s) {
+function forRenderer(s, dir, photos) {
   const inside = (t) => (t == null ? undefined : Math.max(s.start + 0.3, Math.min(s.end - 0.8, t)));
   const items = s.items.map((it) => ({ text: it.text, title: it.text, sub: it.sub, note: it.sub, done: it.sub ? undefined : "Done", ok: it.ok, at: inside(it.at) }));
   const o = { type: s.type, start: s.start, end: s.end, kicker: s.kicker, title: s.title, sub: s.sub, items, count: s.count, result: s.result, center: s.center, value: s.value, prefix: s.prefix, suffix: s.suffix, label: s.label, highlight: s.highlight, footer: s.footer };
   if (s.type === "features") o.items = s.items.map((it) => ({ title: it.text, sub: it.sub, done: "Done", at: inside(it.at) }));
   if (s.type === "orbit") o.items = s.items.map((it) => it.text);
+  if (s.type === "session") o.items = s.items.map((it) => ({ text: it.text, sub: it.sub, photo: it.photo && fs.existsSync(path.join(dir, it.photo)) ? path.join(dir, it.photo) : "", at: inside(it.at) }));
+  if (s.speaker) {
+    const [name, ...rest] = s.speaker.split(",").map((x) => x.trim());
+    o.speaker = { name, org: rest.length ? rest[rest.length - 1] : "", photo: photos[s.speaker] || "" };
+  }
   if (inside(s.at) != null) o.at = inside(s.at);
   if (s.type === "features" && s.at != null) o.footerAt = inside(s.at);
   return o;
@@ -132,7 +146,7 @@ const itemSchema = {
 const sceneSchema = {
   type: "object",
   properties: {
-    type: { type: "string", enum: SCENE_TYPES },
+    type: { type: "string", enum: AI_TYPES },
     start: { type: "number" },
     kicker: { type: "string" },
     title: { type: "string" },
@@ -148,8 +162,9 @@ const sceneSchema = {
     highlight: { type: "string" },
     footer: { type: "string" },
     at: { type: "number" },
+    speaker: { type: "string" },
   },
-  required: ["type", "start", "kicker", "title", "sub", "items", "count", "result", "center", "value", "prefix", "suffix", "label", "highlight", "footer", "at"],
+  required: ["type", "start", "kicker", "title", "sub", "items", "count", "result", "center", "value", "prefix", "suffix", "label", "highlight", "footer", "at", "speaker"],
   additionalProperties: false,
 };
 const planSchema = { type: "object", properties: { scenes: { type: "array", items: sceneSchema } }, required: ["scenes"], additionalProperties: false };
@@ -163,6 +178,64 @@ function parseJson(text) {
   return JSON.parse(body.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1"));
 }
 
+// What the AI is told about the event, when the project has its session picked from the event data.
+function eventBrief(p) {
+  const ag = p.agenda;
+  const people = ag?.session?.people || [];
+  if (!people.length) return "";
+  return `This talk is from an event. Use it for names and context:
+- Event: ${ag.event?.title || ""}${dateline(ag) ? ` (${dateline(ag)})` : ""}
+- Session: ${ag.session.title}
+- Topics: ${(ag.session.topics || []).join(", ")}
+- People on this session (name, title, organisation):
+${people.map((x) => `  - ${rosterLine(x)} [${x.role}]`).join("\n")}
+"speaker": who is talking in that scene, written EXACTLY as one line above (name, title, organisation), only when the words make it clear (they name their own company, or say who they are); else "". Spell names and companies as above. Don't make a scene for the event itself: an intro is added for it.
+
+`;
+}
+
+// The event intro: the session's title, date and place, and its people with their headshots.
+export async function sessionScene(p, dir) {
+  const ag = p.agenda;
+  const people = (ag?.session?.people || []).slice(0, 6);
+  const items = [];
+  for (const x of people) {
+    const photo = await saveHeadshot(dir, x).catch(() => "");
+    items.push({ text: x.name, sub: x.org || x.title, photo });
+  }
+  return { type: "session", start: 0, kicker: dateline(ag), title: ag.session.title, sub: [ag.session.stage, ag.event?.title].filter(Boolean).join(" · "), items };
+}
+
+// The AI's scenes, its first one moved to 4.5 s so the intro has the opening seconds.
+function withIntroRoom(scenes) {
+  const list = scenes.filter((s) => s.type !== "session");
+  if (list.length) list[0] = { ...list[0], start: Math.max(list[0].start, list.length > 1 ? Math.min(4.5, list[1].start - 2.5) : 4.5) };
+  return list;
+}
+
+// rosterLine → headshot file, for the name straps (fetched once into the project's assets/)
+async function speakerPhotos(p, dir, scenes) {
+  const people = p.agenda?.session?.people || [];
+  const want = new Set(scenes.map((s) => s.speaker).filter(Boolean));
+  const out = {};
+  for (const x of people) {
+    const line = rosterLine(x);
+    if (!want.has(line)) continue;
+    const f = await saveHeadshot(dir, x).catch(() => "");
+    if (f) out[line] = path.join(dir, f);
+  }
+  return out;
+}
+
+// Puts the event intro first (or refreshes it) from the event data, keeping the other scenes.
+export async function addSessionScene(p, dir) {
+  if (!p.agenda?.session?.people?.length) throw new Error("Pick this video's session from the event data first (Source tab).");
+  const g = loadGraphic(dir);
+  g.scenes = tidyScenes([await sessionScene(p, dir), ...withIntroRoom(g.scenes || [])], p.duration);
+  saveGraphic(dir, g);
+  return graphicView(p, dir);
+}
+
 export async function planScenes(p, dir, ai, update) {
   const cues = parseSrt(p.srtText || "");
   if (cues.length < 2) throw new Error("This project has no transcript yet. Add or make one in Source first.");
@@ -171,7 +244,7 @@ export async function planScenes(p, dir, ai, update) {
   const want = Math.max(3, Math.min(10, Math.round(total / 8)));
   const prompt = `You turn a spoken talk into an animated explainer video. The talk is ${total.toFixed(1)} seconds long. Below is its transcript with times in seconds (speech-to-text: fix obvious mishearings, e.g. "pot rod" that should be "spot fraud").
 
-Plan about ${want} scenes that together cover the whole talk, in order. Each scene shows the key point being said at that moment, as short on-screen text (never full sentences from the transcript). Set "type" to the template that fits the point (one of: ${SCENE_TYPES.join(", ")}):
+Plan about ${want} scenes that together cover the whole talk, in order. Each scene shows the key point being said at that moment, as short on-screen text (never full sentences from the transcript). Set "type" to the template that fits the point (one of: ${AI_TYPES.join(", ")}):
 - hero: an opening idea or big statement. kicker (2-4 words), title (3-6 words), sub (a short line).
 - cards: a list of 2-4 things (benefits, new things, steps). title, items[].text (2-5 words each).
 - merge: many versions or pieces becoming one. title, count (2-7), result (the one thing, 2-5 words), sub.
@@ -187,14 +260,20 @@ Rules:
 - Write the on-screen text in the language the speaker uses. Every kicker is 2-4 words, every title at most 7 words.
 - Fields a template doesn't use: "" for text, 0 for numbers, [] for items, true for ok.
 
-Transcript:
+${eventBrief(p)}Transcript:
 ${lines}
 
-Answer with JSON only: {"scenes": [{"type": "hero", "start": 0, "kicker": "...", "title": "...", "sub": "...", "items": [], "count": 0, "result": "", "center": "", "value": 0, "prefix": "", "suffix": "", "label": "", "highlight": "", "footer": "", "at": 0}, ...]}`;
+Answer with JSON only: {"scenes": [{"type": "hero", "start": 0, "kicker": "...", "title": "...", "sub": "...", "items": [], "count": 0, "result": "", "center": "", "value": 0, "prefix": "", "suffix": "", "label": "", "highlight": "", "footer": "", "at": 0, "speaker": ""}, ...]}`;
   update({ step: "The AI is planning the scenes…", progress: 0.1 });
   const reply = await askAI(ai, prompt, planSchema, (log) => update({ log }));
-  const scenes = tidyScenes(parseJson(reply).scenes, total);
+  const people = p.agenda?.session?.people || [];
+  const planned = (parseJson(reply).scenes || []).map((x) => ({ ...x, speaker: x?.speaker ? toRoster(x.speaker, people) : "" }));
+  let scenes = tidyScenes(planned, total);
   if (!scenes.length) throw new Error("The AI didn't plan any scenes. Try again, or another AI.");
+  if (people.length) {
+    update({ step: "Getting the speakers' photos…", progress: 0.85 });
+    scenes = tidyScenes([await sessionScene(p, dir), ...withIntroRoom(scenes)], total);
+  }
   const g = loadGraphic(dir);
   g.scenes = scenes;
   saveGraphic(dir, g);
@@ -245,11 +324,12 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   fs.mkdirSync(gdir(dir), { recursive: true });
   onStop(() => [out, tmp].forEach((f) => fs.rmSync(f, { force: true })));
 
+  const photos = await speakerPhotos(p, dir, g.scenes);
   update({ step: `Drawing ${g.scenes.length} scenes${preview ? " (quick preview)" : ""}…`, progress: 0.02 });
   await runPython(
     {
       out: tmp, duration: total, fps, mode: layout === "split" ? "half" : layout === "inset" ? "inset" : "full",
-      captions: captionChunks(p.srtText), scenes: g.scenes.map(forRenderer),
+      captions: captionChunks(p.srtText), scenes: g.scenes.map((s) => forRenderer(s, dir, photos)),
       crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
     },
     update, 0.02, 0.85

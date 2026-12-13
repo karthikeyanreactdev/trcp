@@ -6,7 +6,7 @@ import path from "node:path";
 import express from "express";
 import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, proposeEdges, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./shorts5.js";
 import { createEventStore } from "./events5.js";
-import { graphicView, setGraphic, planScenes, renderGraphic, removeGraphicRender, LAYOUTS, SCENE_TYPES } from "./graphic5.js";
+import { graphicView, setGraphic, planScenes, addSessionScene, renderGraphic, removeGraphicRender, LAYOUTS, SCENE_TYPES } from "./graphic5.js";
 import { parseSrt } from "./srt.js";
 import { transcribeMovie } from "./transcribe.js";
 
@@ -164,6 +164,7 @@ export function mountShorts5(app, { root, jobs, startJob, chapterRoute, cardTemp
     const p = store.load(req.params.id);
     return setGraphic(p, store.dirOf(p.id), req.body || {});
   }));
+  app.post(`${B}/:id/graphic/session`, chapterRoute((req) => { const p = store.load(req.params.id); return addSessionScene(p, store.dirOf(p.id)); }));
   app.post(`${B}/:id/graphic/plan`, chapterRoute((req) => {
     const p = store.load(req.params.id);
     return start(p.id, "graphic-plan", (update) => planScenes(p, store.dirOf(p.id), { engine: req.body?.engine, ollamaModel: req.body?.ollamaModel }, update));

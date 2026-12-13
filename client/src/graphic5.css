@@ -59,3 +59,9 @@
   .g5type { display: none; }
 }
 .g5render .pill, .g5render > span { white-space: nowrap; }
+
+.g5event { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; margin: 10px 0; border: 1px solid var(--line); border-radius: var(--r); background: var(--ok-bg); }
+.g5event > svg { color: var(--ok); margin-top: 3px; flex: none; }
+.g5event .grow { display: grid; gap: 2px; min-width: 0; }
+.g5event .hint { margin: 2px 0 0; }
+.g5type.t-session { background: var(--accent); color: #fff; }

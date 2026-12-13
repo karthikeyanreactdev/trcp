@@ -9,6 +9,7 @@ import { EnginePicker, JobStatus } from "./App.jsx";
 import "./graphic5.css";
 
 const TYPE_INFO = {
+  session: { label: "Event intro", hint: "The session, its date and its speakers' photos" },
   hero: { label: "Hero", hint: "A big opening idea" },
   cards: { label: "Cards", hint: "2-4 things, one card each" },
   merge: { label: "Merge", hint: "Many versions become one" },
@@ -118,6 +119,18 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
     }
   };
 
+  const addIntro = async () => {
+    setBusy("intro");
+    try {
+      setG(await api.post(`/api/shorts5/${id}/graphic/session`, {}));
+      setOpen(0);
+      setNotice("Added the event intro: the session, its date and its speakers.");
+    } catch (e) {
+      setError(e.message);
+    }
+    setBusy("");
+  };
+
   if (!g) return <section className="card"><p className="muted">Loading…</p></section>;
   const scenes = g.scenes || [];
   const latest = (g.renders || [])[0];
@@ -134,6 +147,23 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           <span className="hint">The AI reads the transcript and turns each key point into an animated scene, timed to when it's said.</span>
         </div>
         {!p.transcript && <p className="hint warn">Add the transcript in step 1 (Source) first.</p>}
+        {g.event ? (
+          <div className="g5event">
+            <Icon name="check" size={14} />
+            <div className="grow">
+              <b>{g.event.session}</b>
+              <span className="muted">{[g.event.dateline, g.event.stage].filter(Boolean).join(" · ")} · {g.event.people.length} speakers</span>
+              <span className="hint">The AI uses the session's names and topics, adds an event intro, and puts a name strap on who's speaking.</span>
+            </div>
+            {scenes.length > 0 && (
+              <button className="ghost sm" onClick={addIntro} disabled={locked}>
+                <Icon name="image" /> {scenes[0]?.type === "session" ? "Refresh the intro" : "Add the event intro"}
+              </button>
+            )}
+          </div>
+        ) : (
+          <p className="hint">Tip: pick this video's session from the event data in step 1 (Source), and the scenes get the speakers' real names, photos and an event intro.</p>
+        )}
         <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={{}} exclude={["chat"]} />
         <div className="row wrap">
           <button onClick={plan} disabled={locked || !p.transcript}>
@@ -178,11 +208,20 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                           <span>Small heading</span>
                           <input value={s.kicker} maxLength={40} onChange={(e) => upd(i, { kicker: e.target.value })} disabled={locked} />
                         </label>
-                        <label className="field">
-                          <span>Title</span>
-                          <input value={s.title} maxLength={70} onChange={(e) => upd(i, { title: e.target.value })} disabled={locked} />
+                        <label className={`field${s.type === "session" ? " wide" : ""}`}>
+                          <span>{s.type === "session" ? "Session title" : "Title"}</span>
+                          <input value={s.title} maxLength={s.type === "session" ? 110 : 70} onChange={(e) => upd(i, { title: e.target.value })} disabled={locked} />
                         </label>
-                        {["hero", "merge", "speed"].includes(s.type) && (
+                        {g.event && s.type !== "session" && (
+                          <label className="field wide">
+                            <span>Who's speaking (name strap)</span>
+                            <select value={s.speaker || ""} onChange={(e) => upd(i, { speaker: e.target.value })} disabled={locked}>
+                              <option value="">No name strap</option>
+                              {g.event.people.map((x) => <option key={x} value={x}>{x}</option>)}
+                            </select>
+                          </label>
+                        )}
+                        {["hero", "merge", "speed", "session"].includes(s.type) && (
                           <label className="field wide">
                             <span>Line under it</span>
                             <input value={s.sub} maxLength={70} onChange={(e) => upd(i, { sub: e.target.value })} disabled={locked} />
