@@ -117,7 +117,7 @@ export default function App() {
   const [dialog, setDialog] = useState(null);
   const [modelsOpen, setModelsOpen] = useState(false);
   // Which tool is open: the recap steps, or YouTube chapters for a full video.
-  const [mode, setMode] = useState(() => (location.hash.startsWith("#shorts4") ? "shorts4" : location.hash.startsWith("#shorts3") ? "shorts3" : location.hash.startsWith("#shorts") ? "shorts" : load("app.mode", "recap")));
+  const [mode, setMode] = useState(() => (location.hash.startsWith("#shorts5") ? "shorts5" : location.hash.startsWith("#shorts4") ? "shorts4" : location.hash.startsWith("#shorts3") ? "shorts3" : location.hash.startsWith("#shorts") ? "shorts" : load("app.mode", "recap")));
   useEffect(() => save("app.mode", mode), [mode]);
   const ask = (opts) => new Promise((resolve) => setDialog({ danger: true, ...opts, resolve }));
   const closeDialog = (answer) => {
