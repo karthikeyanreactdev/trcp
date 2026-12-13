@@ -122,6 +122,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const [saved, setSaved] = useState("saved");
   const [job, setJob] = useState(null);
   const [busy, setBusy] = useState("");
+  const [tab, setTab] = useState(null); // v4: the page's step: source / moments / style / make
   const [linesInfo, setLinesInfo] = useState({ seconds: 0, ranges: [] }); // v3: what the lines first use
   const [lang, setLang] = useState("");
   const [seconds, setSeconds] = useState(45);
@@ -201,11 +202,14 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
       await load();
       return true;
     } catch (e) {
-      setError(e.message);
+      // v4: a job the creator stopped is a notice, not an error
+      if (/^Stopped/.test(e.message)) setNotice("Stopped. Nothing was saved; your clips are as they were.");
+      else setError(e.message);
       return false;
     } finally {
       setBusy("");
       setJob(null);
+      setStopping(false);
     }
   }
   const runJob = async (kind, url, body) => {
@@ -225,11 +229,73 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   async function draft() {
     if (short.segments.length && !confirm("Replace the current clips and card text with the AI's picks? Logos and pictures you added are kept.")) return;
     const ok = await runJob("draft", `/api/shorts4/${id}/draft`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, seconds, focus, mode, cuts: !!look.pickCuts, topicIds: topicIds.filter((t) => p.topics?.some((x) => x.id === t)) });
-    if (ok) setNotice("The AI picked the moments. Check each clip, then make the Short.");
+    if (!ok) return;
+    // v4: straight after the pick, find who speaks in each clip, so every clip's picture shows
+    // the speaking person (as the Short will frame them)
+    const seen = await runJob("check", `/api/shorts4/${id}/check-speakers`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel });
+    setNotice(seen ? "The AI picked the moments and found who speaks in each. Check each clip, then make the Short." : "The AI picked the moments. Click Find who's speaking to see each speaker in the pictures.");
   }
+  // v4: stop the render that is running (its programs end, nothing is saved)
+  const [stopping, setStopping] = useState(false);
+  async function stopRender() {
+    if (!job?.id || !confirm("Stop making this Short? Nothing is saved; your clips stay as they are.")) return;
+    setStopping(true);
+    try {
+      await api.post(`/api/jobs/${job.id}/stop`, {});
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+  // v4: before each render the AI checks every scene's start and end (by meaning) and the
+  // caption spellings; its suggestions are shown to apply or skip. Clips checked already (no
+  // change since) aren't checked again.
+  const [preFix, setPreFix] = useState(null);
+  const checked = useRef("");
+  const sig = (sh) => JSON.stringify((sh?.segments || []).map((s) => [s.id, s.start, s.end, s.captionText || "", s.audio]));
   async function render() {
+    setTab("make");
+    await flush();
+    const sh = latest.current || short;
+    if (p.transcript && sh.segments.some((s) => s.audio !== "voice") && checked.current !== sig(sh)) {
+      setError("");
+      setBusy("check-edges");
+      setJob({ step: "Starting", progress: 0, log: [] });
+      try {
+        const { jobId } = await api.post(`/api/shorts4/${id}/fix-edges`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel });
+        const fix = await waitForJob(jobId, setJob);
+        checked.current = sig(sh);
+        if (fix?.proposals?.length) return setPreFix(fix);
+      } catch (e) {
+        if (/^Stopped/.test(e.message)) return setNotice("Stopped. Nothing was changed.");
+        setNotice(`Couldn't check the starts and ends (${e.message}). Making the Short as it is.`);
+      } finally {
+        setBusy("");
+        setJob(null);
+        setStopping(false);
+      }
+    }
+    await makeShort();
+  }
+  async function makeShort() {
     const ok = await runJob("render", `/api/shorts4/${id}/render`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel });
     if (ok) setNotice("Your Short is ready below.");
+  }
+  async function applyPreFix(ids) {
+    const pick = new Map(preFix.proposals.filter((x) => ids.has(x.id)).map((x) => [x.id, x]));
+    setPreFix(null);
+    const cur = latest.current || short;
+    const next = { ...cur, segments: cur.segments.map((s) => (pick.has(s.id) ? withEdgeFix(s, pick.get(s.id)) : s)) };
+    clearTimeout(saveTimer.current);
+    setShortRaw((latest.current = next));
+    try {
+      setP(await api.put(`/api/shorts4/${id}/short`, { short: next }));
+      setSaved("saved");
+      checked.current = sig(next);
+    } catch (e) {
+      setSaved("error");
+      return setError(e.message);
+    }
+    await makeShort();
   }
   async function rename() {
     if (title.trim() && title !== p.title) setP(await api.patch(`/api/shorts4/${id}`, { title }).catch((e) => (setError(e.message), p)));
@@ -295,6 +361,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   }, [short, linesInfo]);
 
   if (!p || !short) return <p className="hint">Loading…</p>;
+  const curTab = tab || (!p.transcript ? "source" : "moments");
   const whisperOk = whisper.installed && whisper.model;
   const look = short.look;
   const setLook = (k, v) => setShort({ ...short, look: { ...look, [k]: v } });
@@ -334,16 +401,35 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const previewStrap = (lk) => api.post(`/api/shorts4/${id}/strap-preview`, { look: lk }).then((r) => ({ url: `${p.base}${r.path}?v=${r.at}`, speaker: r.speaker }));
   const cardProps = { now, upload, assetUrl, frameUrl, templates, tplActions, applyTemplate, checkRender: previewCard };
 
+  const tabs = [
+    ["source", "Source", p.transcript ? "transcript ready" : "add the transcript"],
+    ["moments", "Moments", `${short.segments.length} clip${short.segments.length === 1 ? "" : "s"} · ${fmt(total)}`],
+    ["style", "Style", `${look.aspect || "9:16"} · captions ${look.captions ? "on" : "off"}`],
+    ["make", "Make", p.renders?.length ? `${p.renders.length} Short${p.renders.length === 1 ? "" : "s"} made` : "not made yet"],
+  ];
   return (
-    <>
+    <div className="s4">
       <div className="chtop">
         <button className="ghost sm" onClick={async () => { await flush().catch(() => {}); onClose(); }}>← All projects</button>
         <input className="chname" value={title} onChange={(e) => setTitle(e.target.value)} onBlur={rename} onKeyDown={(e) => e.key === "Enter" && e.target.blur()} />
         <span className="muted">{fmt(p.duration)} · {p.width}×{p.height}</span>
         <span className={`savestate ${saved}`}>{saved === "saving" ? "Saving…" : saved === "error" ? "Not saved" : "Saved on this Mac"}</span>
+        <span className="grow" />
+        <button className="s4make" onClick={render} disabled={!!busy || !short.segments.length || !p.videoOk} title={short.segments.length ? "Check the starts, ends and captions, then make the Short" : "Add at least one clip first"}>
+          <Icon name="play" /> {busy === "check-edges" ? "Checking…" : busy === "render" ? "Making…" : p.renders?.length ? "Make again" : "Make the Short"}
+        </button>
       </div>
+      <nav className="s4tabs" role="tablist">
+        {tabs.map(([v, l, sub], i) => (
+          <button key={v} role="tab" aria-selected={curTab === v} className={curTab === v ? "on" : ""} onClick={() => setTab(v)}>
+            <span className="s4n">{i + 1}</span>
+            <span className="s4l"><b>{l}</b><small>{sub}</small></span>
+          </button>
+        ))}
+      </nav>
       {!p.videoOk && <p className="hint warn">The video file has moved or been deleted ({p.videoPath}). Add it again to keep editing.</p>}
 
+      <div className="s4pane" hidden={curTab !== "source"}>
       <EventCard p={p} id={id} setP={setP} busy={busy} job={job} runJob={runJob} setError={setError} />
 
       <section className="card chstep">
@@ -370,54 +456,15 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
         </div>
         {busy === "transcribe" && job && <JobStatus job={job} />}
       </section>
+      {p.transcript && (
+        <div className="s4next">
+          <button className="sm" onClick={() => setTab("moments")}>Next: pick the moments →</button>
+        </div>
+      )}
+      </div>
 
-      <section className="card chstep">
-        <div className="chstephead">
-          <h3><span className="snum">2</span> Pick the moments with AI</h3>
-          <span className="hint">
-            {mode === "summary" ? "The AI picks the best line for each key point, in order: a highlight summary" : "The AI picks the boldest, freshest, most insightful statements, strongest first"}
-            {topicIds.length ? ` from the ${topicIds.length === 1 ? "chosen topic" : `${topicIds.length} chosen topics`}.` : " from the whole video."} You can also add clips by hand below.
-          </span>
-        </div>
-        <Topics
-          topics={p.topics || []}
-          chosen={topicIds}
-          setChosen={setTopicIds}
-          busy={busy}
-          canRun={!!p.transcript}
-          find={() => runJob("topics", `/api/shorts4/${id}/topics`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel })}
-          play={(t) => { const v = videoRef.current; if (v) { v.currentTime = t.start; v.play().catch(() => {}); } }}
-        />
-        {busy === "topics" && job && <JobStatus job={job} />}
-        <div className="seg sm shmode">
-          <button className={mode !== "summary" ? "on" : ""} onClick={() => setMode("insights")} disabled={!!busy} title="Bold, fresh, insightful statements that work on their own">Bold insights</button>
-          <button className={mode === "summary" ? "on" : ""} onClick={() => { setMode("summary"); if (seconds < 60) setSeconds(60); }} disabled={!!busy} title="The key points in order, as a highlight reel">Summarize</button>
-        </div>
-        <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={{}} exclude={["chat"]} />
-        <div className="row wrap chgo">
-          <select value={seconds} onChange={(e) => setSeconds(Number(e.target.value))} disabled={!!busy} title="How long the Short should be">
-            {(mode === "summary" ? [...LENGTHS, 120, 180] : LENGTHS).map((n) => <option key={n} value={n}>About {n >= 120 ? `${n / 60} min` : `${n} s`}</option>)}
-          </select>
-          <select value={look.sceneMax || 12} onChange={(e) => setLook("sceneMax", Number(e.target.value))} disabled={!!busy} title="The longest a scene may be: the AI picks shorter moments, and cuts longer ones at a sentence">
-            {[6, 8, 10, 12, 15, 20, 25].map((n) => <option key={n} value={n}>Scenes up to {n} s</option>)}
-          </select>
-          <label className="check tight qcutpick" title="Let the AI cut out filler inside a scene (it joins 2-3 parts of the same answer). Off: each scene is one unbroken piece.">
-            <input type="checkbox" checked={!!look.pickCuts} onChange={(e) => setLook("pickCuts", e.target.checked)} disabled={!!busy} /> Cuts inside scenes
-          </label>
-          <input className="grow" value={focus} onChange={(e) => setFocus(e.target.value)} disabled={!!busy} placeholder="Optional: what it should be about (e.g. the Mulai pitch, the fraud numbers)" />
-          <button className="sm" onClick={draft} disabled={!!busy || !p.transcript}>
-            <Icon name="sparkle" /> {busy === "draft" ? "Finding moments…" : short.segments.length ? "Pick again" : mode === "summary" ? (topicIds.length ? "Summarize the topic" + (topicIds.length > 1 ? "s" : "") : "Summarize the video") : "Find bold insights"}
-          </button>
-        </div>
-        {linesInfo.seconds > 0 && (
-          <p className="hint">
-            The length includes your lines first ({linesInfo.seconds.toFixed(1)} s): Pick fills about {Math.max(10, Math.round(seconds - linesInfo.seconds))} s with scenes, and never reuses a moment a line already plays.
-          </p>
-        )}
-        {busy === "draft" && job && <JobStatus job={job} />}
-      </section>
 
-      <div className="shgrid">
+      <div className="shgrid" hidden={curTab !== "moments" && curTab !== "style"}>
         <div className="shplayer">
           <div className="player">
             <video ref={videoRef} src={`/api/shorts4/${id}/video`} controls preload="metadata" />
@@ -429,6 +476,78 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
         </div>
 
         <div className="shedit">
+          <div className="s4group" hidden={curTab !== "moments"}>
+          <details className="card chstep s4pick" open={!short.segments.length || busy === "draft" || busy === "check" || busy === "topics"}>
+            <summary className="chstephead">
+              <h3><Icon name="sparkle" /> {short.segments.length ? "Pick again with AI" : "Pick the moments with AI"}</h3>
+              <span className="hint">
+                {mode === "summary" ? "The AI picks the best line for each key point, in order: a highlight summary" : "The AI picks the boldest, freshest, most insightful statements, strongest first"}
+                {topicIds.length ? ` from the ${topicIds.length === 1 ? "chosen topic" : `${topicIds.length} chosen topics`}.` : " from the whole video."} You can also add clips by hand below.
+              </span>
+            </summary>
+            <Topics
+              topics={p.topics || []}
+              chosen={topicIds}
+              setChosen={setTopicIds}
+              busy={busy}
+              canRun={!!p.transcript}
+              find={() => runJob("topics", `/api/shorts4/${id}/topics`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel })}
+              play={(t) => { const v = videoRef.current; if (v) { v.currentTime = t.start; v.play().catch(() => {}); } }}
+            />
+            {busy === "topics" && job && <JobStatus job={job} />}
+            <div className="seg sm shmode">
+              <button className={mode !== "summary" ? "on" : ""} onClick={() => setMode("insights")} disabled={!!busy} title="Bold, fresh, insightful statements that work on their own">Bold insights</button>
+              <button className={mode === "summary" ? "on" : ""} onClick={() => { setMode("summary"); if (seconds < 60) setSeconds(60); }} disabled={!!busy} title="The key points in order, as a highlight reel">Summarize</button>
+            </div>
+            <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={{}} exclude={["chat"]} />
+            <div className="row wrap chgo">
+              <select value={seconds} onChange={(e) => setSeconds(Number(e.target.value))} disabled={!!busy} title="How long the Short should be">
+                {(mode === "summary" ? [...LENGTHS, 120, 180] : LENGTHS).map((n) => <option key={n} value={n}>About {n >= 120 ? `${n / 60} min` : `${n} s`}</option>)}
+              </select>
+              <select value={look.sceneMax || 12} onChange={(e) => setLook("sceneMax", Number(e.target.value))} disabled={!!busy} title="The longest a scene may be: the AI picks shorter moments, and cuts longer ones at a sentence">
+                {[6, 8, 10, 12, 15, 20, 25].map((n) => <option key={n} value={n}>Scenes up to {n} s</option>)}
+              </select>
+              <label className="check tight qcutpick" title="Let the AI cut out filler inside a scene (it joins 2-3 parts of the same answer). Off: each scene is one unbroken piece.">
+                <input type="checkbox" checked={!!look.pickCuts} onChange={(e) => setLook("pickCuts", e.target.checked)} disabled={!!busy} /> Cuts inside scenes
+              </label>
+              <input className="grow" value={focus} onChange={(e) => setFocus(e.target.value)} disabled={!!busy} placeholder="Optional: what it should be about (e.g. the Mulai pitch, the fraud numbers)" />
+              <button className="sm" onClick={draft} disabled={!!busy || !p.transcript}>
+                <Icon name="sparkle" /> {busy === "draft" ? "Finding moments…" : short.segments.length ? "Pick again" : mode === "summary" ? (topicIds.length ? "Summarize the topic" + (topicIds.length > 1 ? "s" : "") : "Summarize the video") : "Find bold insights"}
+              </button>
+            </div>
+            {linesInfo.seconds > 0 && (
+              <p className="hint">
+                The length includes your lines first ({linesInfo.seconds.toFixed(1)} s): Pick fills about {Math.max(10, Math.round(seconds - linesInfo.seconds))} s with scenes, and never reuses a moment a line already plays.
+              </p>
+            )}
+            {(busy === "draft" || busy === "check") && job && <JobStatus job={job} />}
+          </details>
+
+          <ClipEditor
+            short={short}
+            setShort={setShort}
+            cues={cues}
+            duration={p.duration}
+            now={now}
+            playClip={playClip}
+            ai={{ engine: cfg.engine, ollamaModel: cfg.ollamaModel }}
+            projectId={id}
+            busy={busy}
+            job={job}
+            runJob={runJob}
+            flush={flush}
+            setError={setError}
+            hasTranscript={!!p.transcript}
+            frameUrl={frameUrl}
+            linesInfo={linesInfo}
+          />
+          <QuoteLines onPlaced={setLinesInfo} short={short} setShort={setShort} upload={upload} assetUrl={assetUrl} projectId={id} playClip={playClip} hasTranscript={!!p.transcript} setError={setError} now={now} duration={p.duration} frameUrl={frameUrl} busy={busy} job={job} check={() => runJob("check", `/api/shorts4/${id}/check-speakers`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel })} />
+          <div className="s4next">
+            <button className="ghost sm" onClick={() => setTab("style")}>Next: style →</button>
+          </div>
+          </div>
+
+          <div className="s4group" hidden={curTab !== "style"}>
           {CANVAS_CARDS ? (
             <Cards
               label="Before the video"
@@ -456,26 +575,6 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
 
           <SpeakersCard short={short} setShort={setShort} frameUrl={frameUrl} upload={upload} assetUrl={assetUrl} />
 
-          <QuoteLines onPlaced={setLinesInfo} short={short} setShort={setShort} upload={upload} assetUrl={assetUrl} projectId={id} playClip={playClip} hasTranscript={!!p.transcript} setError={setError} now={now} duration={p.duration} frameUrl={frameUrl} busy={busy} job={job} check={() => runJob("check", `/api/shorts4/${id}/check-speakers`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel })} />
-
-          <ClipEditor
-            short={short}
-            setShort={setShort}
-            cues={cues}
-            duration={p.duration}
-            now={now}
-            playClip={playClip}
-            ai={{ engine: cfg.engine, ollamaModel: cfg.ollamaModel }}
-            projectId={id}
-            busy={busy}
-            job={job}
-            runJob={runJob}
-            flush={flush}
-            setError={setError}
-            hasTranscript={!!p.transcript}
-            frameUrl={frameUrl}
-            linesInfo={linesInfo}
-          />
 
           {CANVAS_CARDS ? (
             <Cards
@@ -506,7 +605,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
             id={id} p={p} short={short} look={look} setLook={setLook} upload={upload} assetUrl={assetUrl} flush={flush}
             busy={busy} job={job}
             fillAI={async () => {
-              const filled = ["openerTitle", "dateline", "event", "label", "tickerText", "endSub"].some((k) => String(look[k] || "").trim());
+              const filled = ["openerTitle", "label", "tickerText", "endSub"].some((k) => String(look[k] || "").trim()); // v4: dateline and event are yours: never filled
               const replace = filled && confirm("Replace the graphics text you already have? (Cancel fills only the empty fields.)");
               const ok = await runJob("graphics", `/api/shorts4/${id}/fill-graphics`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, replace });
               if (ok) setNotice("The AI filled in the graphics text. Check it, then preview the style.");
@@ -737,37 +836,61 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
               </div>
             </div>
           </section>
-
-          <section className="card shrender">
-            <div className="row wrap">
-              <button onClick={render} disabled={!!busy || !short.segments.length || !p.videoOk}>
-                <Icon name="play" /> {busy === "render" ? "Making the Short…" : p.renders?.length ? "Make the Short again" : "Make the Short"}
-              </button>
-              {!short.segments.length && <span className="hint">Add at least one clip first.</span>}
-            </div>
-            {busy === "render" && job && <JobStatus job={job} />}
-            {p.renders?.length > 0 && (
-              <div className="shrenders">
-                {p.renders.map((r) => (
-                  <figure key={r.id}>
-                    <video src={`${p.base}${r.file}#t=1`} controls preload="metadata" />
-                    <figcaption>
-                      <b>{r.title}</b>
-                      <span className="muted">{fmt(r.duration)} · {new Date(r.createdAt).toLocaleString()}</span>
-                      <span className="row">
-                        <a className="btn ghost sm" href={`${p.base}${r.file}`} download><Icon name="download" /> MP4</a>
-                        <a className="btn ghost sm" href={`${p.base}${r.captions}`} download>.srt</a>
-                        <button className="iconbtn danger" onClick={() => removeRender(r)} title="Delete this Short"><Icon name="trash" /></button>
-                      </span>
-                    </figcaption>
-                  </figure>
-                ))}
-              </div>
-            )}
-          </section>
+          <div className="s4next">
+            <button className="sm" onClick={render} disabled={!!busy || !short.segments.length || !p.videoOk}>Next: make the Short →</button>
+          </div>
+          </div>
         </div>
       </div>
-    </>
+      <div className="s4pane" hidden={curTab !== "make"}>
+      <section className="card shrender">
+        <div className="row wrap">
+          <button onClick={render} disabled={!!busy || !short.segments.length || !p.videoOk}>
+            <Icon name="play" /> {busy === "check-edges" ? "Checking starts, ends & captions…" : busy === "render" ? "Making the Short…" : p.renders?.length ? "Make the Short again" : "Make the Short"}
+          </button>
+          {(busy === "render" || busy === "check-edges") && job?.id && (
+            <button className="ghost danger" onClick={stopRender} disabled={stopping || job.step === "Stopping…"} title="Stop making this Short: nothing is saved, your clips stay as they are">
+              <Icon name="x" /> {stopping || job.step === "Stopping…" ? "Stopping…" : "Stop rendering"}
+            </button>
+          )}
+          {!short.segments.length && <span className="hint">Add at least one clip first.</span>}
+        </div>
+        {(busy === "render" || busy === "check-edges") && job && <JobStatus job={job} />}
+        {preFix && (
+          <EdgeFixDialog
+            title="Before making the Short"
+            fix={preFix}
+            segs={(latest.current || short).segments}
+            playClip={playClip}
+            onApply={applyPreFix}
+            onSkip={() => {
+              setPreFix(null);
+              makeShort();
+            }}
+            onClose={() => setPreFix(null)}
+          />
+        )}
+        {p.renders?.length > 0 && (
+          <div className="shrenders">
+            {p.renders.map((r) => (
+              <figure key={r.id}>
+                <video src={`${p.base}${r.file}#t=1`} controls preload="metadata" />
+                <figcaption>
+                  <b>{r.title}</b>
+                  <span className="muted">{fmt(r.duration)} · {new Date(r.createdAt).toLocaleString()}</span>
+                  <span className="row">
+                    <a className="btn ghost sm" href={`${p.base}${r.file}`} download><Icon name="download" /> MP4</a>
+                    <a className="btn ghost sm" href={`${p.base}${r.captions}`} download>.srt</a>
+                    <button className="iconbtn danger" onClick={() => removeRender(r)} title="Delete this Short"><Icon name="trash" /></button>
+                  </span>
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+        )}
+      </section>
+      </div>
+    </div>
   );
 }
 
@@ -879,6 +1002,8 @@ function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projec
   const [proposal, setProposal] = useState(null); // { id, kind, text }
   const [tools, setTools] = useState(null); // { id, kind } with the rewrite panel open
   const [open, setOpen] = useState(() => new Set()); // clip ids shown with their editable fields
+  const [edgeRun, setEdgeRun] = useState(null); // v4: the AI reading where scenes start and end
+  const [edgeFix, setEdgeFix] = useState(null); // v4: its suggestions, shown for applying or skipping
   const openClip = (id, on = true) => setOpen((o) => { const n = new Set(o); on ? n.add(id) : n.delete(id); return n; });
   const segs = short.segments;
   const latest = useRef(short);
@@ -936,6 +1061,26 @@ function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projec
       setAiAt(null);
     }
   }
+  // v4: the AI suggests where each scene should start and end (by meaning); nothing changes
+  // until the creator applies them in the dialog
+  async function fixEdges() {
+    setError("");
+    try {
+      await flush();
+      setEdgeRun({ step: "Starting", progress: 0, log: [] });
+      const { jobId } = await api.post(`/api/shorts4/${projectId}/fix-edges`, ai);
+      setEdgeFix(await waitForJob(jobId, setEdgeRun));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setEdgeRun(null);
+    }
+  }
+  function applyEdges(ids) {
+    const pick = new Map(edgeFix.proposals.filter((x) => ids.has(x.id)).map((x) => [x.id, x]));
+    if (pick.size) setSegs(latest.current.segments.map((s) => (pick.has(s.id) ? withEdgeFix(s, pick.get(s.id)) : s)));
+    setEdgeFix(null);
+  }
   function accept() {
     const { id, kind, text } = proposal;
     upd(id, kind === "captions" ? { captionText: text } : { voiceText: text }, true);
@@ -943,7 +1088,7 @@ function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projec
     setTools(null);
   }
 
-  const aiBusy = aiAt !== null || !!busy;
+  const aiBusy = aiAt !== null || !!busy || !!edgeRun;
   const voiced = segs.filter((s) => s.audio === "voice").length;
   const total = segs.reduce((a, s) => a + plen(s), 0);
   const named = segs.filter((s) => s.speaker).length;
@@ -967,37 +1112,39 @@ function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projec
 
   return (
     <section className="card">
-      <div className="shhead">
+      <div className="shhead s4chead">
         <h3><Icon name="film" /> Clips from the video</h3>
-        <button className="ghost sm" onClick={() => blank(segs.length)} disabled={segs.length >= MAX_SCENES} title={segs.length >= MAX_SCENES ? `Up to ${MAX_SCENES} scenes in a Short` : "A new clip starting at the player's position"}>
-          <Icon name="new" /> Add clip at player
-        </button>
-      </div>
-      <div className="toolbar">
         <div className="stats">
           <span><b>{segs.length}</b>/{MAX_SCENES} scenes</span>
-          <span><b>{fmt(total)}</b> of scenes</span>
-          {linesInfo.seconds > 0 && <span>+ <b>{linesInfo.seconds.toFixed(1)} s</b> lines first = <b>{fmt(total + linesInfo.seconds)}</b></span>}
-          {voiced > 0 && <span>{voiced} with voice-over</span>}
-          {segs.length > 0 && <span>{named}/{segs.length} speakers named</span>}
+          <span><b>{fmt(total)}</b>{linesInfo.seconds > 0 ? <> + {linesInfo.seconds.toFixed(1)} s lines = <b>{fmt(total + linesInfo.seconds)}</b></> : ""}</span>
+          {segs.length > 0 && <span className={named < segs.length ? "warn" : ""}>{named}/{segs.length} named</span>}
+          {voiced > 0 && <span>{voiced} voice-over</span>}
         </div>
+        <span className="grow" />
+        <button className="iconbtn" onClick={undo} disabled={!history.length || aiBusy} title="Undo last change (⌘Z)"><Icon name="undo" /></button>
+        <button className={`iconbtn${finding ? " on" : ""}`} onClick={() => setFinding(!finding)} title="Find & replace words in all captions, narration and speaker names (⌘F)"><Icon name="search" /></button>
+        <button className="ghost sm" onClick={() => blank(segs.length)} disabled={segs.length >= MAX_SCENES} title={segs.length >= MAX_SCENES ? `Up to ${MAX_SCENES} scenes in a Short` : "A new clip starting at the player's position"}>
+          <Icon name="new" /> Add clip
+        </button>
+      </div>
+      <div className="toolbar s4ctool">
         <div className="row">
-          <button className={`ghost sm${finding ? " on" : ""}`} onClick={() => setFinding(!finding)} title="Find & replace words in all captions, narration and speaker names (⌘F)">
-            <Icon name="search" /> Find & replace
-          </button>
-          <button className="ghost sm" onClick={undo} disabled={!history.length || aiBusy} title="Undo last change">
-            <Icon name="undo" /> Undo
+          <button className="sm" onClick={fixEdges} disabled={aiBusy || !hasTranscript || !segs.length} title="The AI reads the sentences around every scene and suggests where each should start and end, so it is one whole thought. You choose which changes to use.">
+            <Icon name="wand" /> {edgeRun ? "Checking starts & ends…" : "AI: fix starts & ends"}
           </button>
           <button className="ghost sm" onClick={() => job_("speakers", "find-speakers")} disabled={aiBusy || !hasTranscript || !segs.length} title={hasTranscript ? "The AI reads the transcript and names who is talking in every clip" : "Needs the transcript from step 1"}>
             <Icon name="mic" /> {busy === "speakers" ? "Finding speakers…" : named ? "Find speakers again" : "Find who's speaking"}
           </button>
-          <button className="sm" onClick={() => job_("polish", "polish")} disabled={aiBusy || !voiced} title={voiced ? "Rewrite every voice-over so the Short flows as one story" : "Switch a clip to Voice-over first: this rewrites the narration"}>
+          {voiced > 0 && <button className="sm" onClick={() => job_("polish", "polish")} disabled={aiBusy || !voiced} title={voiced ? "Rewrite every voice-over so the Short flows as one story" : "Switch a clip to Voice-over first: this rewrites the narration"}>
             <Icon name="sparkle" /> {busy === "polish" ? "Polishing…" : "Polish story flow"}
-          </button>
+          </button>}
         </div>
+        <span className="hint">The AI checks are also run before each render.</span>
       </div>
       {finding && <ClipFind segs={segs} cues={cues} setSegs={setSegs} openClip={openClip} onClose={() => setFinding(false)} disabled={aiBusy} />}
       {["speakers", "polish", "moment"].includes(busy) && job && <JobStatus job={job} />}
+      {edgeRun && <JobStatus job={edgeRun} />}
+      {edgeFix && <EdgeFixDialog fix={edgeFix} segs={segs} playClip={playClip} onApply={applyEdges} onClose={() => setEdgeFix(null)} />}
       {segs.length === 0 && <p className="hint">No clips yet: let the AI pick them (step 2), add one at the player's position, or describe one below.</p>}
 
       <ClipInsert at={0} open={inserting === 0} setOpen={setInserting} blank={blank} find={findMoment} working={busy === "moment" && inserting === 0} disabled={aiBusy} canFind={hasTranscript} full={segs.length >= MAX_SCENES} />
@@ -1043,33 +1190,34 @@ function ClipRow({ s, k, n, lines, max, now, play, set, snap, editing, setEditin
   const fitWords = Math.max(6, Math.round(plen(s) * 2.4));
   const [more, setMore] = useState(false);
   if (!editing) {
+    const [who, ...role] = String(s.speaker || "").split(",").map((x) => x.trim());
     return (
-      <article className={`scene shclip${working ? " working" : ""}`}>
-        <div className="shcliphead">
-          <span className="snum">{k + 1}</span>
-          <span className="shtimes">{fmt(s.start)} – {fmt(s.end)}</span>
-          <span className="muted">{plen(s).toFixed(1)} s{s.parts?.length >= 2 ? ` · ${s.parts.length} parts` : ""} · {s.audio === "voice" ? "voice-over" : "clip sound"}</span>
-          <div className="tools">
-            <button className="iconbtn" onClick={play} title="Play this clip in the player"><Icon name="play" /></button>
-            <button className="iconbtn" onClick={() => onMove(-1)} disabled={k === 0 || aiBusy} title="Move up"><Icon name="up" /></button>
-            <button className="iconbtn" onClick={() => onMove(1)} disabled={k === n - 1 || aiBusy} title="Move down"><Icon name="down" /></button>
-            <button className="sm ghost" onClick={() => setEditing(true)} title="Edit the times, captions, speaker and voice-over"><Icon name="edit" /> Edit</button>
-            <button className="iconbtn danger" onClick={onRemove} disabled={aiBusy} title="Remove clip"><Icon name="trash" /></button>
+      <article className={`scene shclip s4clip${working ? " working" : ""}`}>
+        <div className="s4cprev">{preview}</div>
+        <div className="s4cmain" onClick={(e) => !e.target.closest("button") && setEditing(true)} title="Click to edit this clip">
+          <div className="s4cl1">
+            <span className="snum">{k + 1}</span>
+            {s.speaker ? <b className="s4cwho">{who}</b> : <b className="s4cwho warn">Who's speaking?</b>}
+            {role.length > 0 && <span className="s4crole">{role.filter(Boolean).join(", ")}</span>}
           </div>
+          <div className="s4cl2">
+            <span className="s4chip mono">{fmt(s.start)} – {fmt(s.end)}</span>
+            <span className="s4chip mono">{plen(s).toFixed(1)} s</span>
+            {s.parts?.length >= 2 && <span className="s4chip">{s.parts.length} parts</span>}
+            {s.audio === "voice" && <span className="s4chip ai">voice-over</span>}
+            {edited && <span className="s4chip">captions edited</span>}
+          </div>
+          {s.audio === "voice" && <p className="s4csays voice">{s.voiceText || <span className="muted">(voice-over not written yet)</span>}</p>}
+          {caps ? <p className={`s4csays${more ? "" : " clamp"}`}>{caps}</p> : <p className="hint">No transcript lines in this part of the video.</p>}
+          {s.note && <p className="s4cnote">AI picked it: {s.note}</p>}
         </div>
-        {s.note && <p className="hint shnote">AI: {s.note}</p>}
-        <div className="qwho">
-          {preview}
-          {s.speaker ? <p className="shspeaker"><Icon name="mic" /> {s.speaker}</p> : <p className="shspeaker warn"><Icon name="mic" /> No name yet: Edit, or "Check speakers" in Lines first</p>}
+        <div className="s4ctools">
+          <button className="iconbtn" onClick={play} title="Play this clip in the player"><Icon name="play" /></button>
+          <button className="iconbtn" onClick={() => setEditing(true)} title="Edit the times, captions, speaker and voice-over"><Icon name="edit" /></button>
+          <button className="iconbtn" onClick={() => onMove(-1)} disabled={k === 0 || aiBusy} title="Move up"><Icon name="up" /></button>
+          <button className="iconbtn" onClick={() => onMove(1)} disabled={k === n - 1 || aiBusy} title="Move down"><Icon name="down" /></button>
+          <button className="iconbtn danger" onClick={onRemove} disabled={aiBusy} title="Remove clip"><Icon name="trash" /></button>
         </div>
-        {s.audio === "voice" && <blockquote className="shsaid shvoice"><span className="shsaidlabel">Voice-over</span> {s.voiceText || <span className="muted">(not written yet)</span>}</blockquote>}
-        {caps ? (
-          <blockquote className={`shsaid shpre${more ? "" : " clamp"}`} onClick={() => setMore(!more)} title={more ? "Click to show less" : "Click to show all"}>
-            <span className="shsaidlabel">{s.audio === "voice" ? "Clip says" : "Says"}{edited ? " · edited" : ""}</span> {caps}
-          </blockquote>
-        ) : (
-          <p className="hint">No transcript lines in this part of the video.</p>
-        )}
       </article>
     );
   }
@@ -1671,6 +1819,7 @@ function FacePhoto({ p, frameUrl, assetUrl, size = 64 }) {
 // v3: a card before the video with the speakers' photos, names and roles. The people come from
 // Check speakers; each can be left out, renamed or given their own photo.
 function SpeakersCard({ short, setShort, frameUrl, upload, assetUrl }) {
+  const [peek, setPeek] = useState(false); // v4: the people list, shown while the card is off
   const c = short.speakersCard || { on: false, title: "Speakers", seconds: 4, people: [] };
   const set = (part) => setShort((s) => ({ ...s, speakersCard: { ...(s.speakersCard || c), ...part } }));
   const setP = (i, part) => set({ people: c.people.map((x, k) => (k === i ? { ...x, ...part } : x)) });
@@ -1695,7 +1844,13 @@ function SpeakersCard({ short, setShort, frameUrl, upload, assetUrl }) {
       <div className="shhead">
         <label className="check"><input type="checkbox" checked={!!c.on} onChange={(e) => set({ on: e.target.checked })} /> <h3 className="inl"><Icon name="mic" /> Speakers card</h3></label>
         <span className="muted">before the video: photos, names and roles</span>
+        {!c.on && c.people.length > 0 && (
+          <button className="ghost sm" onClick={() => setPeek(!peek)} title="The photos are also used by the speaker montage">
+            {peek ? "Hide people" : `${c.people.length} people…`}
+          </button>
+        )}
       </div>
+      {(c.on || peek) && (<>
       <div className="row wrap qspkbar">
         <button className="ghost sm" onClick={fill} disabled={!short.speakerCheck} title={short.speakerCheck ? "Take the people found by Check speakers" : "Run Check speakers (in Lines first) first"}>
           <Icon name="new" /> {c.people.length ? "Refresh from Check speakers" : "Add speakers from Check speakers"}
@@ -1726,6 +1881,7 @@ function SpeakersCard({ short, setShort, frameUrl, upload, assetUrl }) {
           </div>
         </>
       )}
+      </>)}
     </section>
   );
 }
@@ -1754,6 +1910,17 @@ function FramePreview({ c, at, frameUrl, aspect = "9:16", focus, onFocus }) {
       </>
     );
   }
+  if (!c && at && Number.isFinite(at.start))
+    // v4: not checked yet: the clip's own picture (whole frame) instead of a question mark
+    return (
+      <>
+        <button type="button" className="qframe wide" style={{ width: 72, height: 128 }} onClick={() => onFocus && setPicking(true)} title="Who speaks here isn't checked yet (Find who's speaking). Click to show where the speaker is">
+          <img src={frameUrl(mid)} alt="" style={{ objectFit: "contain" }} />
+          <span>not checked</span>
+        </button>
+        {picker}
+      </>
+    );
   if (!c)
     return (
       <>
@@ -1779,6 +1946,74 @@ function FramePreview({ c, at, frameUrl, aspect = "9:16", focus, onFocus }) {
 }
 
 // The whole frame of the clip: click the person who speaks
+// v4: the AI's suggested starts and ends (by meaning), one row per scene: what it says now and
+// what it would say, with the reason. Each is applied or skipped; nothing changes until Apply.
+// v4: a scene with the AI's suggestion applied: new start / end, and the caption text with its
+// spelling fixes (new times without fixes: the captions go back to the transcript's words)
+export function withEdgeFix(s, x) {
+  const moved = Math.abs(x.start - s.start) > 0.01 || Math.abs(x.end - s.end) > 0.01;
+  return { ...s, start: x.start, end: x.end, captionText: x.captionText || (moved ? "" : s.captionText) };
+}
+
+function EdgeFixDialog({ fix, segs, playClip, onApply, onClose, onSkip, title }) {
+  const list = fix.proposals.filter((x) => segs.some((s) => s.id === x.id));
+  const [on, setOn] = useState(() => new Set(list.map((x) => x.id)));
+  const flip = (id) => setOn((o) => { const n = new Set(o); n.has(id) ? n.delete(id) : n.add(id); return n; });
+  const edited = (x) => !x.captionText && !!segs.find((s) => s.id === x.id)?.captionText;
+  const moved = (x) => Math.abs(x.start - x.oldStart) > 0.01 || Math.abs(x.end - x.oldEnd) > 0.01;
+  return createPortal(
+    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="dialog edgefix">
+        <h2>{title || "Starts and ends by meaning"}</h2>
+        {list.length ? (
+          <p>The AI read the sentences around each scene and suggests these changes, so every scene starts at the beginning of a thought and ends when it is finished, and the captions spell names, numbers and terms right. Tick the ones to use. {onSkip ? "" : "Render again to hear them (the cut points are then fine-tuned by ear)."}</p>
+        ) : (
+          <p>The AI checked {fix.checked} scene{fix.checked === 1 ? "" : "s"}: each already starts and ends on a full thought. Nothing to change.</p>
+        )}
+        {fix.skipped?.length > 0 && <p className="hint">Left out: {fix.skipped.join("; ")}.</p>}
+        <div className="efl">
+          {list.map((x) => (
+            <label key={x.id} className={`efrow${on.has(x.id) ? " on" : ""}`}>
+              <input type="checkbox" checked={on.has(x.id)} onChange={() => flip(x.id)} />
+              <div className="grow">
+                <div className="efhead">
+                  <b>Scene {x.scene}</b>
+                  {moved(x) ? (
+                    <span className="muted">{fmt(x.oldStart)}–{fmt(x.oldEnd)} → {fmt(x.start)}–{fmt(x.end)} ({(x.end - x.start).toFixed(1)} s)</span>
+                  ) : (
+                    <span className="muted">captions only</span>
+                  )}
+                  <span className="grow" />
+                  {moved(x) && <button type="button" className="ghost sm" onClick={(e) => { e.preventDefault(); playClip({ start: x.oldStart, end: x.oldEnd }); }}><Icon name="play" /> Now</button>}
+                  <button type="button" className="ghost sm" onClick={(e) => { e.preventDefault(); playClip({ start: x.start, end: x.end }); }}><Icon name="play" /> {moved(x) ? "New" : "Play"}</button>
+                </div>
+                {x.reason && <div className="efwhy">{x.reason}</div>}
+                {moved(x) && <div className="efold"><span>Now</span> {x.oldText}</div>}
+                {moved(x) && <div className="efnew"><span>New</span> {x.newText}</div>}
+                {x.fixes?.length > 0 && (
+                  <div className="effix"><span>Captions</span> {x.fixes.map((f, i) => <span key={i} className="efpair"><s>{f.wrong}</s> → <b>{f.right}</b></span>)}</div>
+                )}
+                {edited(x) && <div className="hint">Your edited captions for this scene go back to the transcript's words.</div>}
+              </div>
+            </label>
+          ))}
+        </div>
+        <div className="row efbar">
+          <span className="grow" />
+          <button className="ghost sm" onClick={onClose}>{list.length ? "Cancel" : "OK"}</button>
+          {onSkip && <button className="ghost sm" onClick={onSkip}>Make it without changes</button>}
+          {list.length > 0 && (
+            <button className="sm" disabled={!on.size} onClick={() => onApply(on)}>
+              Apply {on.size} change{on.size === 1 ? "" : "s"}{onSkip ? " and make the Short" : ""}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
 function FocusPicker({ t, frameUrl, focus, onPick, onClose }) {
   const [at, setAt] = useState(t);
   const [mark, setMark] = useState(focus || null);

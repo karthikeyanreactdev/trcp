@@ -25,6 +25,7 @@ import { mountShorts4 } from "./shorts4-routes.js";
 import { createTemplateStore } from "./card-templates.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
 import { ENGINES, availableEngines, runCli } from "./cli.js";
+import { jobCtx, newCtx, stopCtx, STOPPED } from "./jobctx.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, "..");
@@ -40,25 +41,48 @@ app.use(express.json({ limit: "20mb" }));
 
 // ---------- jobs (in memory) ----------
 const jobs = new Map();
+const jobCtl = new Map(); // a running job's context, for Stop
 function startJob(kind, fn) {
   const id = crypto.randomUUID();
   const job = { id, kind, status: "running", step: "Starting", progress: 0, log: [], result: null, error: null };
   jobs.set(id, job);
+  const ctx = newCtx();
+  jobCtl.set(id, ctx);
   const update = ({ step, progress, log, quiet }) => {
+    // a stopped job ends at its next step
+    if (ctx.stopped) throw new Error(STOPPED);
     if (step) job.step = step;
     if (progress != null) job.progress = progress;
     if (log) job.log.push(log);
     if (step && !quiet) job.log.push(step);
     if (job.log.length > 200) job.log.splice(0, job.log.length - 200);
   };
-  fn(update)
+  jobCtx
+    .run(ctx, () => fn(update))
     .then((result) => Object.assign(job, { status: "done", progress: 1, step: "Done", result }))
-    .catch((err) => {
+    .catch(async (err) => {
+      if (ctx.stopped) {
+        // what the stopped job had half made is removed
+        for (const undo of ctx.cleanups) await Promise.resolve().then(undo).catch(() => {});
+        return Object.assign(job, { status: "error", stopped: true, step: "Stopped", error: STOPPED });
+      }
       console.error(err);
       Object.assign(job, { status: "error", error: err.message || String(err) });
-    });
+    })
+    .finally(() => jobCtl.delete(id));
   return id;
 }
+// Stop a running job: the programs it started end now, the job at its next step
+app.post("/api/jobs/:id/stop", (req, res) => {
+  const job = jobs.get(req.params.id);
+  if (!job) return res.status(404).json({ error: "No such job" });
+  const ctx = jobCtl.get(req.params.id);
+  if (job.status === "running" && ctx) {
+    stopCtx(ctx);
+    job.step = "Stopping…";
+  }
+  res.json({ ok: true });
+});
 
 app.get("/api/jobs/:id", (req, res) => {
   const job = jobs.get(req.params.id);

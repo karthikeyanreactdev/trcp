@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
-import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./shorts4.js";
+import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, proposeEdges, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./shorts4.js";
 import { createEventStore } from "./events4.js";
 import { parseSrt } from "./srt.js";
 import { transcribeMovie } from "./transcribe.js";
@@ -109,6 +109,12 @@ export function mountShorts4(app, { root, jobs, startJob, chapterRoute, cardTemp
   app.post(`${B}/:id/fill-graphics`, chapterRoute((req) => {
     const p = store.load(req.params.id);
     return start(p.id, "shorts-graphics", async (update) => store.setShort(p.id, await fillGraphics(p, req.body, update)));
+  }));
+  // v4: the AI's suggested scene starts and ends by meaning (nothing is saved: the clip editor
+  // shows them for the creator to apply or skip)
+  app.post(`${B}/:id/fix-edges`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "shorts-edges", (update) => proposeEdges(p, req.body, update));
   }));
   app.post(`${B}/:id/clip-ai`, chapterRoute((req) => rewriteClipText(store.load(req.params.id), req.body)));
   for (const [route, kind, fn] of [["find-speakers", "shorts-speakers", findClipSpeakers], ["polish", "shorts-polish", polishClips], ["find-moment", "shorts-moment", findMoment], ["check-speakers", "shorts-check", checkSpeakers]]) {

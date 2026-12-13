@@ -16,8 +16,22 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
-import { spawn, execFileSync } from "node:child_process";
-import { run, probe, duration, concatCopy, concatAudio } from "./ffmpeg.js";
+import { spawn as spawnRaw, execFileSync } from "node:child_process";
+import { probe, duration, concatCopy, concatAudio } from "./ffmpeg.js";
+import { track, onStop } from "./jobctx.js";
+// v4: every program a job starts is tracked, so Stop can end it at once
+const spawn = (...a) => track(spawnRaw(...a));
+function run(cmd, args) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    p.on("error", reject);
+    p.on("close", (code) => (code === 0 ? resolve(out) : reject(new Error(`${cmd} exited ${code}: ${err.slice(-1500)}`))));
+  });
+}
 import { compactSrt, parseSrt, secondsToTs, tsToSeconds } from "./srt.js";
 import { synthesize, ownPaceVoice } from "./tts.js";
 import { findFaces, findVoices } from "./render.js";
@@ -691,13 +705,25 @@ export async function alignClip(p, sg, words, env, look) {
   if (e1 !== null) start = Math.max(0, e1);
   if (c2 === null && env) e2 = await edgeByWords(p.videoPath, env, look, start, end, inside, "end");
   if (e2 !== null) end = Math.min(p.duration || e2, e2);
+  // v4: a scene doesn't open on a reply or filler word ("Right.", "Yeah,", "You know, so"): the
+  // cut moves to just before the next word (as Whisper hears it), and the captions drop them too
+  let dropLead = 0;
+  let dropHeard = "";
+  if (!multi && env) {
+    const f = await skipFillers(p.videoPath, env, look, start, end, inside);
+    if (f) (start = f.start), (dropLead = f.drop), (dropHeard = f.heard);
+  }
   const moved = Math.abs(start - a) + Math.abs(end - b);
   const w1 = c1 !== null || e1 !== null;
   const w2 = c2 !== null || e2 !== null;
   if (!(end > start + 0.5)) return { sg, moved: 0 };
   // v4: the captions: these words, timed by the voice (one-piece clips; the caption text
   // edited in the clip editor replaces the words when it is set)
-  const capWords = sg.captionText ? sg.captionText.split(/\s+/).filter(Boolean) : inside;
+  let capWords = sg.captionText ? sg.captionText.split(/\s+/).filter(Boolean) : inside.slice(dropLead);
+  if (dropLead && sg.captionText) {
+    capWords = capWords.slice(fillerLead(capWords));
+    sg = { ...sg, captionText: capWords.join(" ") };
+  }
   const startsAt = async (t, w1, w2) => {
     const h = await heardIn(p.videoPath, t - 0.03, 1.6);
     if (!h || !h.length) return false;
@@ -708,7 +734,43 @@ export async function alignClip(p, sg, words, env, look) {
   const sayTimed = multi ? null : (await timeByEar(p.videoPath, capWords, start, end)) || (await timeBySound(capWords, start, end, env, look, startsAt));
   if (sayTimed) sg = { ...sg, sayTimed };
   const out = multi ? { ...sg, start, end, parts: sg.parts.map((x, k) => ({ ...x, ...(k === 0 ? { start } : {}), ...(k === sg.parts.length - 1 ? { end } : {}) })) } : { ...sg, start, end };
-  return { sg: out, moved, heard: !!(w1 || w2), both: !!(w1 && w2), unsure: [...(w1 ? [] : ["start"]), ...(w2 ? [] : ["end"])] };
+  return { sg: out, moved, heard: !!(w1 || w2), both: !!(w1 && w2), unsure: [...(w1 ? [] : ["start"]), ...(w2 ? [] : ["end"])], dropped: dropHeard };
+}
+// v4: reply words count only with their punctuation ("Right." / "Yeah," and not "right now");
+// the fillers at the very start of a scene count as they are ("You know, so ultimately…")
+const REPLY_WORDS = new Set(["right", "yeah", "yes", "yep", "okay", "ok", "absolutely", "exactly", "sure", "correct", "true", "indeed", "no", "now", "well"]);
+const FILLERS = [["you", "know"], ["i", "mean"], ["so"], ["and"], ["um"], ["uh"], ["erm"]];
+function fillerLead(texts) {
+  let k = 0;
+  for (let guard = 0; guard < 4 && k < texts.length; guard++) {
+    const w = norm(String(texts[k] || ""));
+    if (REPLY_WORDS.has(w) && /[.,!?;:\u2014\u2013-]["'\u201d\u2019)]*$/.test(String(texts[k]))) {
+      k += 1;
+      continue;
+    }
+    const f = FILLERS.find((x) => x.every((y, j) => norm(String(texts[k + j] || "")) === y));
+    if (!f) break;
+    k += f.length;
+  }
+  return texts.length - k >= 4 ? k : 0; // a real sentence is left after them
+}
+// the new start just before the first real word: null when Whisper doesn't hear the fillers
+// and the words after them at the start, in order
+async function skipFillers(videoPath, env, look, start, end, inside) {
+  // what Whisper hears from the start (a "Right." the subtitles leave out is heard here)
+  // (the whole clip: Whisper leaves out a short "Right." when it hears only a few seconds)
+  const h = await heardTimed(videoPath, start, end);
+  if (!h || h.length < 3) return null;
+  const hs = h.slice(Math.max(0, h.findIndex((x) => x.t >= start + 0.02)));
+  if (hs.length && hs[0].t > start + 3) return null;
+  const k = fillerLead(hs.map((x) => x.w));
+  if (!k || hs.length < k + 2) return null;
+  const prev = hs[k - 1];
+  const t = hs[k].t - 0.05; // the token time is a moment into the word
+  const g = pausesNear(env, prev.t + 0.1, t, look).filter((x) => x[1] - x[0] >= 0.05).sort((x, y) => y[1] - y[0] - (x[1] - x[0]))[0];
+  const at = g ? g[1] - Math.min(EDGE_LEAD, Math.max(0.02, g[1] - g[0] - 0.02)) : Math.max(prev.t + 0.15, t - 0.15);
+  if (!(at > start + 0.1 && at - start < 3)) return null;
+  return { start: at, drop: fillerLead(inside), heard: hs.slice(0, k).map((x) => x.w).join(" ") };
 }
 // v4: words that count as the same when finding a clip's edge word: Whisper's spelling slips,
 // numbers as figures or words ("1" / "one"), and a word with a short extra front ("other" /
@@ -1386,7 +1448,7 @@ export async function applyEvent(p, dir, { photos = true, update = () => {} } = 
       t: before?.t ?? at.t ?? 0, x: before?.x ?? at.x ?? 0.5, y: before?.y ?? at.y ?? 0.4, fw: before?.fw ?? at.fw ?? 0.06, wide: before?.wide ?? !!at.wide,
     };
   });
-  const look = { ...short.look, event: p.agenda.event.title || short.look.event, dateline: dateline(p.agenda) || short.look.dateline };
+  const look = { ...short.look }; // v4: dateline and event are left to the creator
   return {
     short: tidyShort({ ...short, quotes, segments, look, speakersCard: { ...(short.speakersCard || { title: "Speakers", seconds: 4 }), on: true, people: card } }, p.duration),
     photos: saved,
@@ -1487,6 +1549,7 @@ const GFX_RULES = `- graphics.openerTitle: the headline in the animated opener, 
 function withGraphics(look, g = {}, replace = false) {
   const out = { ...look };
   for (const k of GFX_FIELDS) {
+    if (k === "dateline" || k === "event") continue; // v4: the creator fills these by hand
     const v = String(g[k] || "").trim();
     if (v && (replace || !String(look[k] || "").trim() || (k === "endText" && look[k] === DEFAULT_LOOK.endText))) out[k] = v;
   }
@@ -1547,6 +1610,133 @@ Reply with ONLY JSON: {"clips": [{"n": 1, "startOk": true, "endOk": true, "note"
   } catch (e) {
     update({ log: `AI sentence check skipped (${e.message}).` });
   }
+}
+
+// v4: the AI sets each scene's start and end by MEANING. It reads the sentences around every
+// scene (numbered, with times) and picks the first and last sentence so the clip starts at the
+// beginning of a thought (not a reply word, a leftover or the host's hand-over) and ends on a
+// finished one (not a set-up without its payoff, not a hand-over to the next speaker). Nothing
+// is changed here: the suggestions go back to the clip editor, where each is applied or skipped.
+const edgeFixSchema = {
+  type: "object",
+  properties: { clips: { type: "array", items: { type: "object", properties: { n: { type: "integer" }, first: { type: "integer" }, last: { type: "integer" }, reason: { type: "string" }, fixes: { type: "array", items: { type: "object", properties: { wrong: { type: "string" }, right: { type: "string" } }, required: ["wrong", "right"], additionalProperties: false } } }, required: ["n", "first", "last", "reason", "fixes"], additionalProperties: false } } },
+  required: ["clips"],
+  additionalProperties: false,
+};
+export async function proposeEdges(p, { engine, ollamaModel }, update) {
+  const all = p.srtText ? parseSrt(p.srtText) : [];
+  if (!all.length) throw new Error("Add the transcript first (step 1).");
+  const sh = tidyShort(p.short, p.duration);
+  const sceneMax = sh.look.sceneMax;
+  const hardMax = Math.round(sceneMax * 1.6);
+  const words = wordsOf(all);
+  // the transcript as sentences (Whisper's full stops: some are in the wrong place, so a
+  // sentence here can be a fragment; the AI joins them by meaning)
+  const sents = [];
+  let cur = [];
+  for (const w of words) {
+    cur.push(w);
+    if (endsSentence(w.text)) {
+      sents.push(cur);
+      cur = [];
+    }
+  }
+  if (cur.length) sents.push(cur);
+  const S = sents.map((ws, k) => ({ k: k + 1, start: ws[0].start, end: ws[ws.length - 1].end, text: ws.map((w) => w.text).join(" ") }));
+  const mid = (x) => (x.start + x.end) / 2;
+  // the Lines' moments (they play first): a scene may not move into them
+  const sil = sh.look.tighten || sh.look.wholeSentences ? cachedSilence(p) : null;
+  const lineRanges = usedRanges(placeQuotes(sh.quotes, all, sh.look.quoteMax, sh.look, sil).quotes.filter((q) => q.use));
+  const items = [];
+  sh.segments.forEach((sg, i) => {
+    if (sg.audio === "voice" || sg.parts?.length >= 2) return;
+    const inside = S.filter((s) => mid(s) >= sg.start && mid(s) <= sg.end);
+    if (!inside.length) return;
+    const ctx = S.filter((s) => s.end > sg.start - 15 && s.start < sg.end + 15);
+    items.push({ n: items.length + 1, i, sg, first: inside[0].k, last: inside[inside.length - 1].k, ctx });
+  });
+  if (!items.length) throw new Error("No scenes to check (voice-over and cut-up scenes are left as they are).");
+  const prompt = `You are a short-form video editor. Each clip below is a scene cut from a talk, with the numbered sentences of the transcript around it (Whisper's subtitles: some full stops are in the wrong place, so a "sentence" can be half of one, and words can be misheard; judge by MEANING, not punctuation).
+
+For each clip, choose the FIRST and LAST sentence number so that the clip:
+- STARTS at the beginning of a thought: not mid-sentence, not with the leftover end of the sentence before, not with a reply word to a question we don't hear ("Right.", "Yes.", "Exactly."), not with the host's question or hand-over ("Ramana, you're the expert here…") unless the clip needs it to make sense;
+- ENDS on a finished thought: not mid-sentence, not on a set-up without its payoff ("I'll repeat what I said."), not with the start of the next point, a question to someone else or a hand-over to the next speaker;
+- keeps the point the clip was picked for ("why"), spoken by the same speaker;
+- lasts at most ${sceneMax} seconds where possible, never more than ${hardMax} seconds (see the times).
+If the clip is already right, give its current first and last numbers. Prefer the smallest change that fixes it.
+"reason": a few plain words on what you changed and why (for example "starts at 'I think…', leaving out 'Right.'"), or "" when unchanged.
+"fixes": the words the transcription got wrong in the clip's sentences (first to last), shown on screen as captions: misheard or misspelt names, companies, products, acronyms, numbers and terms. Each as the exact wrong text, copied from the sentence, and the right text, for example {"wrong": "SWIFT Mt one O 3", "right": "SWIFT MT103"}, {"wrong": "bips", "right": "bps"}, {"wrong": "stable coins", "right": "stablecoins"}. Only real transcription mistakes you are sure of: never reword, shorten or correct the speaker's grammar. [] when there are none.
+
+${items
+  .map(
+    (it) => `Clip ${it.n} (now sentences ${it.first}-${it.last}; speaker: ${it.sg.speaker || "unknown"}; why: ${it.sg.note || "-"}):
+${it.ctx.map((s) => `  [${s.k}] ${hms(s.start)}-${hms(s.end)} ${s.text}`).join("\n")}`,
+  )
+  .join("\n\n")}
+
+Reply with ONLY JSON: {"clips": [{"n": 1, "first": 12, "last": 15, "reason": "", "fixes": []}]}`;
+  update({ step: `The AI is reading where each of the ${items.length} scenes starts and ends…`, progress: 0.2 });
+  const d = parseJson(await askAI({ engine, ollamaModel }, prompt, edgeFixSchema, (m) => update({ log: m })));
+  const byK = new Map(S.map((s) => [s.k, s]));
+  const proposals = [];
+  const skipped = [];
+  // v4: the caption text of a scene with the AI's spelling fixes: one line per transcript line
+  // (so each keeps its timing); null when nothing changes
+  const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const fixText = (sg, start, end, fixes) => {
+    const ok = (fixes || []).filter((f) => f && String(f.wrong || "").trim() && String(f.right || "").trim() && f.wrong.trim() !== f.right.trim());
+    if (!ok.length) return null;
+    const lines = sg.captionText && start === sg.start && end === sg.end ? sg.captionText.split("\n") : all.filter((c) => mid(c) >= start && mid(c) <= end).map((c) => c.text.replace(/\s+/g, " ").trim());
+    let text = lines.join("\n");
+    const used = [];
+    for (const f of ok) {
+      const re = new RegExp(`(^|[^\\p{L}\\p{N}])${esc(f.wrong.trim()).replace(/\s+/g, "\\s+")}(?=$|[^\\p{L}\\p{N}])`, "giu");
+      const next = text.replace(re, (m0, pre) => `${pre}${f.right.trim()}`);
+      if (next !== text) (text = next), used.push({ wrong: f.wrong.trim(), right: f.right.trim() });
+    }
+    return used.length ? { text, used } : null;
+  };
+  // the times can't change (left out below): the caption fixes still count, for the scene as it is
+  const captionsOnly = (it, x) => {
+    const fx = fixText(it.sg, it.sg.start, it.sg.end, x.fixes);
+    if (fx) proposals.push({ id: it.sg.id, scene: it.i + 1, oldStart: it.sg.start, oldEnd: it.sg.end, start: it.sg.start, end: it.sg.end, oldText: "", newText: "", reason: "", captionText: fx.text, fixes: fx.used });
+  };
+  for (const x of d.clips || []) {
+    const it = items.find((y) => y.n === x.n);
+    if (!it) continue;
+    if (x.first === it.first && x.last === it.last) {
+      captionsOnly(it, x);
+      continue;
+    }
+    const a = byK.get(x.first);
+    const b = byK.get(x.last);
+    const inCtx = (k) => it.ctx.some((s) => s.k === k);
+    if (!a || !b || x.last < x.first || !inCtx(x.first) || !inCtx(x.last)) {
+      skipped.push(`scene ${it.i + 1}: the AI's sentences weren't near the clip`);
+      captionsOnly(it, x);
+      continue;
+    }
+    const start = Math.max(0, a.start - 0.1);
+    const end = Math.min(p.duration || Infinity, b.end + 0.15);
+    if (end - start > hardMax || end - start < 2.5) {
+      skipped.push(`scene ${it.i + 1}: ${(end - start).toFixed(1)} s is ${end - start < 2.5 ? "too short" : `longer than ${hardMax} s`}`);
+      captionsOnly(it, x);
+      continue;
+    }
+    // never into another scene or a Line
+    const others = [...lineRanges, ...sh.segments.filter((o, j) => j !== it.i && o.audio !== "voice").flatMap((o) => usedRanges([o]))];
+    if (others.some((r) => start < r.end - 0.05 && end > r.start + 0.05)) {
+      skipped.push(`scene ${it.i + 1}: the new times would overlap another clip`);
+      captionsOnly(it, x);
+      continue;
+    }
+    const textOf = (s, e) => S.filter((y) => mid(y) >= s && mid(y) <= e).map((y) => y.text).join(" ");
+    const fx = fixText(it.sg, start, end, x.fixes);
+    proposals.push({ id: it.sg.id, scene: it.i + 1, oldStart: it.sg.start, oldEnd: it.sg.end, start, end, oldText: textOf(it.sg.start, it.sg.end), newText: textOf(start, end), reason: String(x.reason || "").trim(), ...(fx ? { captionText: fx.text, fixes: fx.used } : {}) });
+  }
+  for (const s of skipped) update({ log: `Left out a suggestion for ${s}.` });
+  update({ log: proposals.length ? `The AI suggests changes for ${proposals.length} of ${items.length} scene(s).` : `The AI finds every scene starts and ends on a full thought, with no caption spellings to fix.` });
+  return { proposals, checked: items.length, skipped };
 }
 
 // The AI reads the timed transcript and picks the moments that make the strongest Short,
@@ -1777,7 +1967,7 @@ Reply with ONLY one JSON object: {"openerTitle": "...", "dateline": "...", "even
   update({ step: "The AI is writing the graphics text…", progress: 0.2 });
   const d = parseJson(await askAI({ engine, ollamaModel }, prompt, graphicsSchema, (m) => update({ log: m })));
   const filled = GFX_FIELDS.filter((k) => String(d[k] || "").trim());
-  update({ log: `Filled ${filled.length} of ${GFX_FIELDS.length} fields.` });
+  update({ log: `Filled ${filled.filter((k) => k !== "dateline" && k !== "event").length} fields (the dateline and event are yours to fill).` });
   return { ...short, look: withGraphics(short.look, d, replace) };
 }
 
@@ -1973,6 +2163,58 @@ export function fullNameOnScreen(sp, screen) {
 // v3: before rendering, who speaks in each line and scene and where they sit, so the screen can
 // show the name and a preview of the framing. Names: kept when set; else the same voice as a
 // named line or scene; else the AI from the transcript and on-screen text (then by voice again).
+// v4: the clip's main voice when it is heard most of the time (share of the clip)
+function mainVoice(turns, len, share) {
+  const tot = {};
+  for (const [a, b, v] of turns || []) tot[v] = (tot[v] || 0) + (b - a);
+  const [v, d] = Object.entries(tot).sort((x, y) => y[1] - x[1])[0] || [];
+  return v !== undefined && d >= len * share ? String(v) : null;
+}
+// v4: the voice overrules a name guessed from the words. A clip whose clear voice is the one
+// heard in other clips that all carry one other name takes that name, when the name it has is
+// shown to be wrong: that person speaks with a different voice in another clip, or the voice's
+// name is on 3+ clips. Returns [index, name] pairs.
+export function voiceFix(main, names) {
+  const key = (x) => String(x || "").split(",")[0].trim().toLowerCase();
+  const out = [];
+  main.forEach((v, k) => {
+    if (v === null || !names[k]) return;
+    const same = main.map((x, j) => (j !== k && x === v && names[j] ? j : -1)).filter((j) => j >= 0);
+    const keys = new Set(same.map((j) => key(names[j])));
+    if (!same.length || keys.size !== 1 || keys.has(key(names[k]))) return;
+    const elsewhere = main.some((x, j) => j !== k && x !== null && x !== v && key(names[j]) === key(names[k]));
+    if (same.length >= 3 || elsewhere) out.push([k, names[same[0]]]);
+  });
+  return out;
+}
+// v4: a clip still shown whole (a wide panel shot where the faces are too small to tell who
+// talks): the half minute either side, where the others talk in the same shot, shows which seat
+// is whose voice; the frame then follows the voice heard in the clip. Fills tracks in place.
+async function seatsFromAround(p, spans, tracks, update) {
+  const miss = tracks.map((x, k) => (x?.wide && spans[k].len > 1 ? k : -1)).filter((k) => k >= 0);
+  if (!miss.length) return 0;
+  const CTX = 30;
+  const all = [];
+  for (const k of miss) {
+    const s = spans[k];
+    const e = s.start + s.len;
+    all.push({ start: s.start, len: s.len, speaker: "", k });
+    if (s.start > 3) all.push({ start: Math.max(0, s.start - CTX), len: Math.min(CTX, s.start), speaker: "" });
+    const room = (p.duration || e + CTX) - e;
+    if (room > 3) all.push({ start: e, len: Math.min(CTX, room), speaker: "" });
+  }
+  update({ step: "Finding who sits where in the wide shots" });
+  const v = await findVoices(p.videoPath, all);
+  if (!v?.clips) return 0;
+  all.forEach((c, j) => (c.turns = v.clips[j] || []));
+  const tr = await findFaces4(p.videoPath, all, FACE_OPTS);
+  let n = 0;
+  all.forEach((c, j) => {
+    if (c.k !== undefined && tr[j] && !tr[j].wide) (tracks[c.k] = tr[j]), (n += 1);
+  });
+  return n;
+}
+
 export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   const cues = p.srtText ? parseSrt(p.srtText) : [];
   const short = tidyShort(p.short, p.duration);
@@ -2040,6 +2282,14 @@ export async function checkSpeakers(p, { engine, ollamaModel }, update) {
     }
     update({ log: r ? `Matched ${r} name(s) to the event's speaker list.` : "All names already match the event's speaker list." });
   }
+  // v4: a name the voice clearly contradicts is corrected
+  const sceneNo = (it) => (it.kind === "scene" ? `Scene ${short.segments.findIndex((s) => s.id === it.id) + 1}` : `The line at ${hms(it.start)}`);
+  const byVoiceFix = new Set();
+  for (const [k, name] of voiceFix(spans.map((s) => mainVoice(s.turns, s.len, 0.7)), items.map((it) => it.speaker))) {
+    update({ log: `⚠ ${sceneNo(items[k])} was named ${items[k].speaker.split(",")[0]}, but it's the voice of ${name.split(",")[0]} (as in their other clips): renamed. Check it in the clip editor.` });
+    items[k].speaker = name;
+    byVoiceFix.add(items[k].id);
+  }
   const better = items.filter((it) => before.has(it) && before.get(it) && it.speaker !== before.get(it)).length;
   if (better) update({ log: `Completed or corrected ${better} incomplete name(s).` });
   n = byVoice();
@@ -2047,7 +2297,9 @@ export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   update({ step: "Finding where each speaker sits", progress: 0.6 });
   let tracks = [];
   try {
-    tracks = await findFaces4(p.videoPath, spans, FACE_OPTS);
+    tracks = await findFaces4Shots(p.videoPath, spans, FACE_OPTS);
+    const w = await seatsFromAround(p, spans, tracks, update);
+    if (w) update({ log: `Found the speaker in ${w} wide shot(s) from the half minute around them.` });
   } catch (e) {
     update({ log: `Couldn't find faces (${e.message}).` });
   }
@@ -2061,6 +2313,7 @@ export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   });
   const nameOf = Object.fromEntries(items.map((it) => [it.id, it.speaker || ""]));
   const changed = new Set(items.filter((it) => before.has(it) && it.speaker && it.speaker !== before.get(it)).map((it) => it.id));
+  for (const id of byVoiceFix) changed.add(id);
   for (const it of items) if (fixed && it.speaker) changed.add(it.id);
   const followed = items.filter((it, k) => !tracks[k]?.wide).length;
   update({ log: `Named ${items.filter((it) => it.speaker).length} of ${items.length}; the camera follows the speaker in ${followed}.` });
@@ -2260,8 +2513,31 @@ async function renderClipPiece({ video, info, it, W, H, look, track, out, framin
   await run("ffmpeg", args);
 }
 
-// v4: the stretch [a, b] (seconds into the clip) of a clip's speaker track, starting at 0
+// v4: the stretch [a, b] (seconds into the clip) of a clip's speaker track, starting at 0.
+// A clip that cuts between cameras has a track per shot: the piece takes the shot it is mostly
+// in (whole frame when nobody was clear in that shot)
 function sliceTrack(tr, a, b) {
+  if (tr?.shots?.length) {
+    const over = (x) => Math.min(b, x.b) - Math.max(a, x.a);
+    const sh = [...tr.shots].sort((x, y) => over(y) - over(x))[0];
+    const { shots, ...rest } = tr;
+    // a piece across a cut between two framed shots: each shot's own position, in turn
+    const both = tr.shots.filter((x) => over(x) > 0.1);
+    if (both.length > 1 && both.every((x) => !x.wide)) {
+      const t = [];
+      const xs = [];
+      for (const x of both) {
+        const p = sliceTrack({ ...rest, ...x, t: x.t, x: x.x }, Math.max(a, x.a) - x.a, Math.min(b, x.b) - x.a);
+        const off = Math.max(a, x.a) - a;
+        (p?.t || [0]).forEach((tt, j) => { const at = Math.round((off + tt) * 1000) / 1000; if (!t.length || at > t[t.length - 1]) (t.push(at), xs.push(p?.x?.[j] ?? x.x[0])); });
+        // hold the old position right up to the cut, then jump (no slow pan across it)
+        if (x !== both[both.length - 1]) { const end = Math.round((Math.min(b, x.b) - a - 0.04) * 1000) / 1000; if (end > t[t.length - 1]) (t.push(end), xs.push(xs[xs.length - 1])); }
+      }
+      return { ...rest, ...sh, t, x: xs, a: undefined, b: undefined };
+    }
+    if (sh.wide) return { t: [0], x: [0.5], wide: true, ...(Number.isFinite(sh.y) ? { y: sh.y } : {}), why: "shot" };
+    return sliceTrack({ ...rest, ...sh, t: sh.t, x: sh.x }, a - sh.a, b - sh.a);
+  }
   if (!tr || tr.wide || !Array.isArray(tr.t) || !tr.t.length) return tr;
   let j = 0;
   while (j + 1 < tr.t.length && tr.t[j + 1] <= a) j += 1;
@@ -2343,6 +2619,80 @@ async function imageInput(file, dur) {
 // v3: the face finder keeps more candidates (small faces in wide stage shots) and learns a
 // speaker's seat from a shot where only they were found talking
 const FACE_OPTS = { topK: 5000, loneSeat: true };
+// v4: the video's own name caption (a lower third with the speaker's name) in a clip's first
+// seconds, read by OCR from the bottom of the picture: true when it names this speaker
+const TESS = ["/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract", "/usr/bin/tesseract"].find((x) => fs.existsSync(x));
+function ocr(png) {
+  return new Promise((resolve) => {
+    const pr = spawn(TESS, [png, "-", "--psm", "11"], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    pr.stdout.on("data", (d) => (out += d));
+    pr.on("error", () => resolve(""));
+    pr.on("close", () => resolve(out));
+  });
+}
+async function ownNameCard(videoPath, t, len, speaker, dir) {
+  const names = String(speaker || "").split(",")[0].split(/\s+/).map((x) => x.toLowerCase().replace(/[^\p{L}]/gu, "")).filter((x) => x.length >= 3);
+  if (!names.length || !TESS) return false;
+  const need = Math.min(2, names.length);
+  for (const o of [0.5, 2, 3.5].filter((x) => x < len - 0.3)) {
+    const png = path.join(dir, `card-${uid()}.png`);
+    try {
+      await run("ffmpeg", ["-v", "error", "-y", "-ss", (t + o).toFixed(2), "-i", videoPath, "-frames:v", "1", "-vf", "crop=iw:ih*0.45:0:ih*0.55", png]);
+      const words = new Set((await ocr(png)).toLowerCase().split(/[^\p{L}]+/u));
+      if (names.filter((w) => words.has(w)).length >= need) return true;
+    } catch {
+    } finally {
+      await fsp.rm(png, { force: true });
+    }
+  }
+  return false;
+}
+
+// v4: where the picture cuts to another camera inside a clip (seconds into it)
+function shotCuts(videoPath, start, len) {
+  return new Promise((resolve) => {
+    // frames half a second apart: a slide that animates in changes little from frame to frame
+    // (0.05) but a lot over half a second (0.34); a talking close-up stays under 0.08
+    const pr = spawn("ffmpeg", ["-hide_banner", "-ss", start.toFixed(3), "-t", len.toFixed(3), "-i", videoPath, "-an", "-vf", "fps=2,scale=320:-2,select='gt(scene,0.25)',showinfo", "-f", "null", "-"], { stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    pr.stderr.on("data", (d) => (err += d));
+    pr.on("error", () => resolve([]));
+    pr.on("close", () => resolve([...err.matchAll(/pts_time:([\d.]+)/g)].map((m) => +m[1] - 0.25).filter((t) => t > 0.4 && t < len - 0.4)));
+  });
+}
+// v4: the speaker per shot: a clip that cuts from a close-up to the wide stage shot (or a slide)
+// is looked at shot by shot, so each shot gets its own framing instead of one for the whole clip
+async function findFaces4Shots(moviePath, spans, opts = {}) {
+  const parts = [];
+  for (const [k, s] of spans.entries()) {
+    const edges = [0];
+    for (const c of await shotCuts(moviePath, s.start, s.len)) if (c - edges[edges.length - 1] >= 1) edges.push(c); // flashes and wipes: one cut
+    if (edges.length > 1 && s.len - edges[edges.length - 1] < 1) edges.pop();
+    edges.push(s.len);
+    for (let i = 0; i + 1 < edges.length; i++) parts.push({ k, a: edges[i], b: edges[i + 1] });
+  }
+  if (parts.length === spans.length) return findFaces4(moviePath, spans, opts);
+  const sub = parts.map(({ k, a, b }) => {
+    const s = spans[k];
+    const turns = (s.turns || []).map(([x, y, v]) => [Math.max(0, x - a), Math.min(b - a, y - a), v]).filter(([x, y]) => y - x > 0.05);
+    return { ...s, start: s.start + a, len: b - a, turns };
+  });
+  const tr = await findFaces4(moviePath, sub, opts);
+  return spans.map((s, k) => {
+    const mine = parts.map((q, i) => ({ q, t: tr[i] })).filter((o) => o.q.k === k);
+    if (mine.length === 1) return mine[0].t;
+    const shots = mine.map(({ q, t }) => ({ ...t, a: q.a, b: q.b }));
+    const main = shots.filter((x) => !x.wide).sort((x, y) => y.b - y.a - (x.b - x.a))[0];
+    if (!main) return { t: [0], x: [0.5], wide: true, shots, ...(Number.isFinite(shots[0].y) ? { y: shots[0].y } : {}) };
+    const t = [];
+    const x = [];
+    for (const sh of shots) if (!sh.wide) sh.t.forEach((tt, j) => (t.push(Math.round((sh.a + tt) * 1000) / 1000), x.push(sh.x[j])));
+    const { a, b, ...m } = main;
+    return { ...m, t, x, shots };
+  });
+}
+
 // v4: the speaker finder on full-size frames (scripts/faces4.py); v2/v3 keep scripts/faces.py
 const FACE_MODEL4 = path.join(os.homedir(), ".cache", "recap-faces", "face_detection_yunet_2023mar.onnx");
 function findFaces4(moviePath, clips, opts = {}) {
@@ -2773,6 +3123,8 @@ export async function renderShort(p, dir, update, opts = {}) {
   const out = opts.outDir || path.join(dir, "renders", rid);
   const work = path.join(out, "work");
   await fsp.mkdir(work, { recursive: true });
+  // stopped: the half-made render is removed
+  onStop(() => fsp.rm(out, { recursive: true, force: true }));
   const look = short.look;
   const rate = ownPaceVoice(look.voice) ? 0 : look.voiceSpeed;
   const st = resolveStyle(look);
@@ -2819,6 +3171,7 @@ export async function renderShort(p, dir, update, opts = {}) {
       if (r.moved >= 0.3) fixedEdges += 1;
       if (!r.heard) heardNone += 1;
       else if (r.unsure?.length) unsureEdges.push(`the ${r.unsure.join(" and ")} of ${what} ${k + 1}`);
+      if (r.dropped) update({ log: `${what === "line" ? "Line" : "Scene"} ${k + 1} now starts after “${r.dropped}”.` });
       out.push(r.sg);
     }
     return out;
@@ -2993,12 +3346,22 @@ export async function renderShort(p, dir, update, opts = {}) {
         }
       });
       if (n) update({ log: `Named ${n} more clip${n === 1 ? "" : "s"} by voice.` });
+      // v4: a name the voice clearly contradicts is corrected (the AI guessed it from the words)
+      const label = (k) => {
+        const i = short.segments.findIndex((s) => s.id === units[k].seg.id);
+        return i >= 0 ? `Scene ${i + 1}` : `The line at ${hms(spans[k].start)}`;
+      };
+      for (const [k, name] of voiceFix(spans.map((s) => mainVoice(s.turns, s.len, 0.7)), spans.map((s) => s.speaker))) {
+        update({ log: `⚠ ${label(k)} was named ${spans[k].speaker.split(",")[0]}, but it's the voice of ${name.split(",")[0]} (as in their other clips): shown as ${name.split(",")[0]}. Fix the name in the clip editor (or run Find speakers) to keep it.` });
+        for (const g of units[k].tight ? units[k].tight.items : [units[k]]) g.seg = { ...g.seg, speaker: name };
+        spans[k].speaker = name;
+      }
     } else update({ log: "Voice models not installed (Models page): following faces only." });
   }
   if (follow) {
     update({ step: "Finding the speaker in each clip", progress: 0.34 });
     try {
-      tracks = await findFaces4(p.videoPath, spans, FACE_OPTS);
+      tracks = await findFaces4Shots(p.videoPath, spans, FACE_OPTS);
       // v4: a clip with no face found (a very wide shot: tiny faces are caught in some frames
       // only): look again over a little more on each side, a few windows at once (the frames
       // checked differ), and keep the first track found, cut to the clip
@@ -3049,6 +3412,13 @@ export async function renderShort(p, dir, update, opts = {}) {
           });
         } catch {}
       }
+      // v4: still whole-frame (a wide panel shot): learn the seats from the half minute around it
+      try {
+        const w = await seatsFromAround(p, spans, tracks, update);
+        if (w) update({ log: `Found the speaker in ${w} wide shot(s) from the half minute around them.` });
+      } catch (e) {
+        update({ log: `Couldn't place the speaker in the wide shots (${e.message}).` });
+      }
       // v4: a clip whose speaker was clicked by hand: the camera stays there (the face size from
       // the finder when it found one, for the zoom)
       let byHand = 0;
@@ -3082,7 +3452,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     else {
       const head = it.tightOf || it;
       const tr = tracks[units.indexOf(head)];
-      const track = head.tight ? sliceTrack(tr, it.seg.start - head.tight.seg.start, it.seg.end - head.tight.seg.start) : tr;
+      const track = head.tight ? sliceTrack(tr, it.seg.start - head.tight.seg.start, it.seg.end - head.tight.seg.start) : tr?.shots ? sliceTrack(tr, 0, it.t1 - it.t0) : tr;
       await renderClipPiece({ video: p.videoPath, info, it, W, H, look, track, out: file, framing, grade: gradeFilter(st) });
     }
     pieces.push(file);
@@ -3093,6 +3463,20 @@ export async function renderShort(p, dir, update, opts = {}) {
 
   // 4. The style's graphics on top, in one pass: captions, straps, ticker, wipes, opener and
   //    closer text, and the event logo in the corner if the style has one.
+  // v4: where the video shows its own name caption for the speaker, our name strap is left out
+  // (it would sit on top of it)
+  if (look.strap) {
+    const own = [];
+    for (const it of plan) {
+      if (it.kind !== "clip" || it.tightOf || !it.seg.speaker || it.seg.cont || it.seg.audio === "voice") continue;
+      const whole = it.tight ? it.tight.seg : it.seg; // a scene with its pauses out: all of it
+      if (await ownNameCard(p.videoPath, whole.start, whole.end - whole.start, it.seg.speaker, work)) {
+        it.seg = { ...it.seg, ownCard: true };
+        own.push(it.seg.speaker.split(",")[0]);
+      }
+    }
+    if (own.length) update({ log: `The video already shows the name of ${own.join(", ")}: no name strap over it there.` });
+  }
   update({ step: `Adding the ${st.name} graphics`, progress: 0.85 });
   const { ass, srt } = buildOverlay({ W, H, items: plan, look, st, meta, cardText: cardText(W, H, look) });
   const assFile = path.join(work, "overlay.ass");

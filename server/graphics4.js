@@ -646,7 +646,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if (look.captions && words.length) captionsFor(words, wordsEnd);
     if (st.statPop && words.length) statPop(words, wordsEnd);
     // v3: a name on every line and scene (or only when the speaker changes)
-    if (look.strap && s.speaker && !s.cont && (look.strapWhen !== "change" || s.speaker !== lastSpeaker)) {
+    if (look.strap && s.speaker && !s.cont && !s.ownCard && (look.strapWhen !== "change" || s.speaker !== lastSpeaker)) {
       const a = it.t0 + 0.4;
       // v3: over the following parts of the same scene too (they are one scene)
       let end = it.t1;
