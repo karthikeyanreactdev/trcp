@@ -155,6 +155,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
     });
   };
   const make = (preview) => run(preview ? "preview" : "final", `/api/shorts5/${id}/graphic/render`, { layout: g.layout, preview }, () => setNotice(preview ? "Preview ready: it plays below." : "Your graphic video is ready."));
+  const toConcat = () => run("concat", `/api/shorts5/${id}/graphic/concat`, {}, () => setNotice("Opened in Concat: edit it there, then export from Concat."));
   const stop = () => job?.id && api.post(`/api/jobs/${job.id}/stop`, {}).catch(() => {});
   const delRender = async (r) => {
     if (!confirm("Delete this video?")) return;
@@ -399,9 +400,29 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           <button onClick={() => make(false)} disabled={locked || !scenes.length || !p.videoOk}>
             <Icon name="download" /> {busy === "final" ? "Making the video…" : "Make the final video"}
           </button>
-          {(busy === "preview" || busy === "final") && <button className="ghost sm danger" onClick={stop}>Stop</button>}
+          <button className="ghost" onClick={toConcat} disabled={locked || !scenes.length || !p.videoOk || !g.concatInstalled} title={g.concatInstalled ? "Build an editable Concat project (scenes, speaker, captions on their own lanes) and open it" : "Install Concat (free, concatapp.com) to use this"}>
+            <Icon name="film" /> {busy === "concat" ? "Building for Concat…" : "Open in Concat"}
+          </button>
+          {(busy === "preview" || busy === "final" || busy === "concat") && <button className="ghost sm danger" onClick={stop}>Stop</button>}
         </div>
-        {(busy === "preview" || busy === "final") && job && <JobStatus job={job} />}
+        <p className="hint">
+          {g.concatInstalled
+            ? "Open in Concat: the same layout as an editable project in Concat (free, works offline): the scenes, the speaker's video and every caption on their own lanes, to fine-tune and export there."
+            : "Install Concat (free, open source, offline) to fine-tune the video by hand: concatapp.com."}
+        </p>
+        {(busy === "preview" || busy === "final" || busy === "concat") && job && <JobStatus job={job} />}
+        {g.concat?.length > 0 && (
+          <div className="g5renders g5concat">
+            {g.concat.slice(0, 5).map((c) => (
+              <div key={c.id} className="g5render">
+                <span className="pill">Concat</span>
+                <span className="grow">{LAYOUT_INFO[c.layout]?.label || c.layout}</span>
+                <span className="muted">{new Date(c.createdAt).toLocaleString()}</span>
+                <button className="ghost sm" onClick={() => api.post(`/api/shorts5/${id}/graphic/concat/${c.id}/open`, {}).catch((e) => setError(e.message))}>Open</button>
+              </div>
+            ))}
+          </div>
+        )}
         {latest && (
           <div className="g5player">
             <video key={latest.file} src={`${g.base}${latest.file}`} controls playsInline />

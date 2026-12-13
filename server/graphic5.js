@@ -14,6 +14,7 @@ import { track, onStop } from "./jobctx.js";
 import { parseSrt } from "./srt.js";
 import { askAI } from "./shorts5.js";
 import { rosterLine, dateline, toRoster, saveHeadshot } from "./events5.js";
+import { concatSession, concatBin } from "./concat5.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PY = path.join(ROOT, "tts-env", "bin", "python");
@@ -62,7 +63,7 @@ export function graphicView(p, dir) {
   const event = ag?.session
     ? { title: ag.event?.title || "", session: ag.session.title, dateline: dateline(ag), stage: [ag.session.stage, ag.session.hall].filter(Boolean).join(", "), people: (ag.session.people || []).map(rosterLine) }
     : null;
-  return { ...g, pip: tidyPip(g.pip), event, renders: (g.renders || []).filter((r) => fs.existsSync(path.join(gdir(dir), r.file))), base: `/shorts5-files/${p.id}/graphic/` };
+  return { ...g, pip: tidyPip(g.pip), event, concatInstalled: !!concatBin(), concat: (g.concat || []).filter((c) => fs.existsSync(c.folder)), renders: (g.renders || []).filter((r) => fs.existsSync(path.join(gdir(dir), r.file))), base: `/shorts5-files/${p.id}/graphic/` };
 }
 export function setGraphic(p, dir, { scenes, layout, pip }) {
   const g = loadGraphic(dir);
@@ -421,4 +422,103 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   saveGraphic(dir, fresh);
   update({ step: preview ? "Preview ready" : "Video ready", progress: 1 });
   return { ...graphicView(p, dir), render: r };
+}
+
+// ---------- Open in Concat ----------
+// The Graphic video as an editable Concat project, in <project>/concat/<name>: the scenes as one
+// clip (drawn without captions), the speaker's video on the lane above it, placed as the layout
+// puts it (and carrying the sound), and the captions as Concat captions you can edit or restyle.
+const FW = 1080, FH = 1920;
+
+// clip_transform/crop values that put source rect c (of a w x h video) into box (x, y, bw, bh)
+function placeIn(c, w, h, box) {
+  const crop = { left: c.x / w, top: c.y / h, right: (w - c.x - c.w) / w, bottom: (h - c.y - c.h) / h };
+  const aspect = c.w / c.h;
+  const fitW = aspect > FW / FH ? FW : FH * aspect;
+  return { crop, scale: box.w / fitW, offsetX: (box.x + box.w / 2 - FW / 2) / FW, offsetY: (box.y + box.h / 2 - FH / 2) / FH };
+}
+
+export async function exportToConcat(p, dir, update) {
+  const g = loadGraphic(dir);
+  if (!g.scenes?.length) throw new Error("Plan the scenes first.");
+  if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
+  const layout = LAYOUTS[g.layout] ? g.layout : "split";
+  const info = await probe(p.videoPath);
+  const total = info.duration || p.duration;
+  const id = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}-${crypto.randomBytes(2).toString("hex")}`;
+  const root = path.join(dir, "concat");
+  const name = `Graphic video ${layout} ${id.slice(0, 16).replace("T", " ")}`.replace(/:/g, "-");
+  const folder = path.join(root, name);
+  const gfx = path.join(root, `graphics-${layout}-${id}.mp4`);
+  fs.mkdirSync(root, { recursive: true });
+  onStop(() => fs.rmSync(gfx, { force: true }));
+
+  // 1. the scenes, without captions (Concat gets the captions as its own titles)
+  const half = layout === "split";
+  const photos = await speakerPhotos(p, dir, g.scenes);
+  update({ step: `Drawing ${g.scenes.length} scenes for Concat…`, progress: 0.03 });
+  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], scenes: g.scenes.map((s) => forRenderer(s, dir, photos)), crf: 16, preset: "medium" }, update, 0.03, 0.8);
+
+  // 2. the Concat project
+  update({ step: "Building the Concat project…", progress: 0.82 });
+  const cc = await concatSession();
+  try {
+    await cc.call("project_create", { location: root, name, video: { width: FW, height: FH, rateNum: 30, rateDen: 1 } });
+    const tl = await cc.call("timeline_read", { path: folder });
+    const lanes = tl.timeline.tracks; // top to bottom
+    const bottom = lanes[lanes.length - 1].id, above = lanes[lanes.length - 2]?.id || (await cc.call("track_add", { path: folder })).createdId;
+    const mg = (await cc.call("media_import", { path: folder, file: gfx })).createdId;
+    const mv = (await cc.call("media_import", { path: folder, file: p.videoPath })).createdId;
+    const cg = (await cc.call("clip_add", { path: folder, mediaId: mg, trackId: bottom, start: 0 })).createdId;
+    if (half) await cc.call("clip_transform", { path: folder, clipId: cg, scale: 1, offsetY: 0.25 });
+    const cv = (await cc.call("clip_add", { path: folder, mediaId: mv, trackId: above, start: 0 })).createdId;
+
+    // the speaker, as the layout places them
+    let place = null, mask = null;
+    if (layout === "graphics") {
+      await cc.call("clip_update", { path: folder, clipId: cv, patch: { opacity: 0 } }); // heard, not seen
+    } else if (layout === "inset") {
+      place = placeIn(speakerCrop(info.width, info.height, 1, 0.05), info.width, info.height, { x: FW - 248 - 36, y: 28, w: 248, h: 248 });
+    } else if (layout === "split") {
+      place = placeIn(speakerCrop(info.width, info.height, FW / 960, 0.12), info.width, info.height, { x: 0, y: 0, w: FW, h: 960 });
+    } else {
+      const pip = tidyPip(g.pip);
+      const pw = even(FW * pip.size), ph = even(pw / PIP_SHAPES[pip.shape]);
+      const box = { x: Math.round((FW - pw) * pip.x), y: Math.round((FH - ph) * pip.y), w: pw, h: ph };
+      place = placeIn(pipCrop(info.width, info.height, pw / ph, pip.zoom, pip.focusX, pip.focusY), info.width, info.height, box);
+      if (pip.shape === "circle") mask = { shape: "circle", roundness: 0 };
+      else if (pip.shape !== "square") mask = { shape: "rectangle", roundness: 0.24 };
+    }
+    if (place) {
+      await cc.call("clip_update", { path: folder, clipId: cv, patch: { crop: place.crop } });
+      await cc.call("clip_transform", { path: folder, clipId: cv, scale: place.scale, offsetX: place.offsetX, offsetY: place.offsetY });
+    }
+    if (mask) {
+      await cc.call("clip_masks", { path: folder, clipId: cv, masks: [{ source: { kind: "shape", shape: mask.shape, width: 1, height: 1, roundness: mask.roundness }, mode: "add" }] }).catch((e) => update({ log: `Shape not set in Concat: ${e.message}` }));
+    }
+
+    // 3. captions, editable in Concat
+    const caps = captionChunks(p.srtText).filter(([a, b]) => b > a).map(([start, end, text]) => ({ start, end, text }));
+    if (caps.length) await cc.call("captions_add", { path: folder, captions: caps, offsetY: half ? 0.47 : 0.4 });
+    update({ step: "Saving the Concat project…", progress: 0.95 });
+    await cc.call("project_close", { path: folder, save: true });
+  } finally {
+    cc.close();
+  }
+
+  const fresh = loadGraphic(dir);
+  fresh.concat = [{ id, layout, folder, createdAt: new Date().toISOString() }, ...(fresh.concat || [])];
+  saveGraphic(dir, fresh);
+  openInConcat(folder);
+  update({ step: "Opened in Concat", progress: 1 });
+  return graphicView(p, dir);
+}
+
+// Opens a Concat project folder in the Concat window.
+export function openInConcat(folder) {
+  const bin = concatBin();
+  if (!bin) throw new Error("Concat isn't installed.");
+  if (!fs.existsSync(folder)) throw new Error("That Concat project is gone.");
+  spawn(bin, ["--project", folder], { detached: true, stdio: "ignore" }).unref();
+  return { ok: true };
 }

@@ -84,3 +84,4 @@
 @media (max-width: 760px) { .g5pip { grid-template-columns: 1fr; justify-items: center; } }
 .g5pipctl label.row { justify-content: flex-start; gap: 8px; width: auto; }
 .g5pipctl label.row input { width: auto; margin: 0; }
+.g5concat { margin-top: 10px; }

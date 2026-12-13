@@ -6,7 +6,7 @@ import path from "node:path";
 import express from "express";
 import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, proposeEdges, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./shorts5.js";
 import { createEventStore } from "./events5.js";
-import { graphicView, setGraphic, planScenes, addSessionScene, renderGraphic, removeGraphicRender, LAYOUTS, SCENE_TYPES } from "./graphic5.js";
+import { graphicView, setGraphic, planScenes, addSessionScene, exportToConcat, openInConcat, loadGraphic, renderGraphic, removeGraphicRender, LAYOUTS, SCENE_TYPES } from "./graphic5.js";
 import { parseSrt } from "./srt.js";
 import { transcribeMovie } from "./transcribe.js";
 
@@ -163,6 +163,16 @@ export function mountShorts5(app, { root, jobs, startJob, chapterRoute, cardTemp
   app.put(`${B}/:id/graphic`, chapterRoute((req) => {
     const p = store.load(req.params.id);
     return setGraphic(p, store.dirOf(p.id), req.body || {});
+  }));
+  app.post(`${B}/:id/graphic/concat`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "graphic-concat", (update) => exportToConcat(p, store.dirOf(p.id), update));
+  }));
+  app.post(`${B}/:id/graphic/concat/:cid/open`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    const c = (loadGraphic(store.dirOf(p.id)).concat || []).find((x) => x.id === req.params.cid);
+    if (!c) throw new Error("That Concat project isn't in this project.");
+    return openInConcat(c.folder);
   }));
   app.post(`${B}/:id/graphic/session`, chapterRoute((req) => { const p = store.load(req.params.id); return addSessionScene(p, store.dirOf(p.id)); }));
   app.post(`${B}/:id/graphic/plan`, chapterRoute((req) => {
