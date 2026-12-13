@@ -85,3 +85,8 @@
 .g5pipctl label.row { justify-content: flex-start; gap: 8px; width: auto; }
 .g5pipctl label.row input { width: auto; margin: 0; }
 .g5concat { margin-top: 10px; }
+.g5cut { position: absolute; right: 4px; bottom: 0; width: 18px; height: 30px; border-radius: 9px 9px 0 0; background: linear-gradient(#d8b49a 0 34%, #3a4a6b 34%); }
+.g5cutbox { outline: 2px dashed rgba(255,255,255,.6) !important; background: transparent; }
+.g5cutbox video { opacity: .85; }
+.g5fx { align-items: flex-start; gap: 8px; margin: 4px 0 10px; }
+.g5fx input { width: auto; margin-top: 3px; }

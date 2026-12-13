@@ -24,6 +24,7 @@ const LAYOUT_INFO = {
   inset: { label: "Corner inset", hint: "Scenes full screen, the speaker in a corner" },
   split: { label: "Split screen", hint: "Speaker on top, scenes below" },
   custom: { label: "Your own", hint: "Put the video where you want, any size and shape" },
+  cutout: { label: "Speaker cut-out", hint: "The speaker without their background, in front of the scenes (made by Concat)" },
 };
 const PIP_SHAPES = { rounded: ["Rounded", 1], circle: ["Circle", 1], square: ["Square", 1], wide: ["Wide 16:9", 16 / 9], tall: ["Tall 3:4", 3 / 4] };
 const PIP_PRESETS = {
@@ -33,7 +34,7 @@ const PIP_PRESETS = {
 
 // A live picture of "Your own": the phone frame with the speaker's video placed and cropped as
 // it will be in the video (same maths as the server's pipCrop).
-function PipPreview({ id, pip }) {
+function PipPreview({ id, pip, cutout = false }) {
   const [nat, setNat] = useState(null);
   const PW = 216, PH = 384;
   const aspect = PIP_SHAPES[pip.shape]?.[1] || 1;
@@ -52,7 +53,7 @@ function PipPreview({ id, pip }) {
   return (
     <div className="g5pipphone" style={{ width: PW, height: PH }}>
       <span className="g5gfx"><i /><i /><i /></span>
-      <div className="g5pipbox" style={{ left, top, width: bw, height: bh, borderRadius: radius, outline: pip.border ? "2px solid #fff" : "none" }}>
+      <div className={`g5pipbox${cutout ? " g5cutbox" : ""}`} style={{ left, top, width: bw, height: bh, borderRadius: cutout ? 0 : radius, outline: pip.border && !cutout ? "2px solid #fff" : "none" }}>
         <video src={`/api/shorts5/${id}/video#t=20`} muted playsInline preload="metadata" style={vid || { width: "100%" }}
           onLoadedMetadata={(e) => setNat({ w: e.target.videoWidth, h: e.target.videoHeight })}
           onMouseEnter={(e) => e.target.play().catch(() => {})} onMouseLeave={(e) => e.target.pause()} />
@@ -70,6 +71,7 @@ function LayoutThumb({ kind }) {
       <span className="g5gfx"><i /><i /><i /></span>
       {kind === "inset" && <span className="g5face g5corner" />}
       {kind === "custom" && <span className="g5face g5free" />}
+      {kind === "cutout" && <span className="g5cut" />}
     </span>
   );
 }
@@ -116,13 +118,19 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
     clearTimeout(timer.current);
     timer.current = setTimeout(flush, 700);
   };
-  const setPip = (patch) => {
+  // the placement of "Your own" (pip) or of the cut-out speaker (cut)
+  const setPlace = (key, patch) => {
     setG((cur) => {
-      const pip = { ...cur.pip, ...patch };
+      const v = { ...cur[key], ...patch };
       clearTimeout(pipTimer.current);
-      pipTimer.current = setTimeout(() => save({ pip }), 400);
-      return { ...cur, pip };
+      pipTimer.current = setTimeout(() => save({ [key]: v }), 400);
+      return { ...cur, [key]: v };
     });
+  };
+  const setFx = (patch) => {
+    const fx = { ...g.fx, ...patch };
+    setG((cur) => ({ ...cur, fx }));
+    save({ fx });
   };
   const setLayout = (layout) => {
     setG((cur) => ({ ...cur, layout }));
@@ -351,21 +359,37 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
             </button>
           ))}
         </div>
-        {g.layout === "custom" && g.pip && (
+        {(g.layout === "custom" || g.layout === "cutout") && (() => {
+          const key = g.layout === "custom" ? "pip" : "cut";
+          const pl = g[key];
+          const setPip = (patch) => setPlace(key, patch);
+          if (!pl) return null;
+          return (
           <div className="g5pip">
-            <PipPreview id={id} pip={g.pip} />
+            <PipPreview id={id} pip={pl} cutout={key === "cut"} />
             <div className="g5pipctl">
+              {key === "cut" && (
+                <p className={`hint${g.concatInstalled && g.concatModels?.cutout ? "" : " warn"}`}>
+                  {!g.concatInstalled
+                    ? "Needs Concat (free, concatapp.com)."
+                    : g.concatModels?.cutout
+                    ? "Concat's AI cuts the speaker out of their background, so they stand in front of the scenes. Place the box around them."
+                    : "Download the cut-out model once in Concat › Settings (AI models). Until then the speaker keeps their background."}
+                </p>
+              )}
               <div className="row wrap">
-                {Object.entries(PIP_PRESETS).map(([k, v]) => (
+                {Object.entries(key === "cut" ? { "Bottom right": { x: 1, y: 1 }, "Bottom left": { x: 0, y: 1 }, "Bottom middle": { x: 0.5, y: 1 } } : PIP_PRESETS).map(([k, v]) => (
                   <button key={k} className="ghost sm" onClick={() => setPip(v)} disabled={locked}>{k}</button>
                 ))}
               </div>
-              <label className="field">
-                <span>Shape</span>
-                <select value={g.pip.shape} onChange={(e) => setPip({ shape: e.target.value })} disabled={locked}>
-                  {Object.entries(PIP_SHAPES).map(([v, [l]]) => <option key={v} value={v}>{l}</option>)}
-                </select>
-              </label>
+              {key === "pip" && (
+                <label className="field">
+                  <span>Shape</span>
+                  <select value={pl.shape} onChange={(e) => setPip({ shape: e.target.value })} disabled={locked}>
+                    {Object.entries(PIP_SHAPES).map(([v, [l]]) => <option key={v} value={v}>{l}</option>)}
+                  </select>
+                </label>
+              )}
               {[
                 ["size", "Size", 0.15, 1, (v) => `${Math.round(v * 100)}% of the width`],
                 ["x", "Left ↔ right", 0, 1, (v) => `${Math.round(v * 100)}%`],
@@ -375,17 +399,20 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                 ["focusY", "Aim up ↕ down", 0, 1, (v) => `${Math.round(v * 100)}%`],
               ].map(([k, label, min, max, show]) => (
                 <label key={k} className="field g5slider">
-                  <span>{label} <em>{show(g.pip[k])}</em></span>
-                  <input type="range" min={min} max={max} step="0.01" value={g.pip[k]} onChange={(e) => setPip({ [k]: Number(e.target.value) })} disabled={locked} />
+                  <span>{label} <em>{show(pl[k])}</em></span>
+                  <input type="range" min={min} max={max} step="0.01" value={pl[k]} onChange={(e) => setPip({ [k]: Number(e.target.value) })} disabled={locked} />
                 </label>
               ))}
-              <label className="row">
-                <input type="checkbox" checked={g.pip.border} onChange={(e) => setPip({ border: e.target.checked })} disabled={locked} /> White edge
-              </label>
+              {key === "pip" && (
+                <label className="row">
+                  <input type="checkbox" checked={pl.border} onChange={(e) => setPip({ border: e.target.checked })} disabled={locked} /> White edge
+                </label>
+              )}
               <span className="hint">Hover the picture to play the video. Make a preview to see it with the scenes.</span>
             </div>
           </div>
-        )}
+          );
+        })()}
       </section>
 
       <section className="card chstep">
@@ -393,6 +420,14 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           <h3><span className="snum">3</span> Preview, then make it</h3>
           <span className="hint">The preview is quick and small (540p, 15 fps). The final video is 1080×1920 at 30 fps.</span>
         </div>
+        <label className="row g5fx">
+          <input type="checkbox" checked={!!g.fx?.voice} onChange={(e) => setFx({ voice: e.target.checked })} disabled={locked || !g.concatInstalled} />
+          <span>
+            <b>Clean the voice</b> <span className="muted">— Concat's AI keeps the speech and takes out hall echo, crowd and noise.</span>
+            {g.fx?.voice && !g.concatModels?.voice && <span className="hint warn"> Download the voice model once in Concat › Settings.</span>}
+          </span>
+        </label>
+        {g.needsConcat && <p className="hint">{g.layout === "cutout" && g.fx?.voice ? "The cut-out and the clean voice" : g.layout === "cutout" ? "The cut-out" : "The clean voice"} need Concat, so Concat makes this video (a little slower).</p>}
         <div className="row wrap">
           <button className="ghost" onClick={() => make(true)} disabled={locked || !scenes.length || !p.videoOk}>
             <Icon name="play" /> {busy === "preview" ? "Making preview…" : "Make a preview"}
