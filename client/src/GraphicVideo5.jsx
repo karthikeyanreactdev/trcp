@@ -423,8 +423,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
         <label className="row g5fx">
           <input type="checkbox" checked={!!g.fx?.voice} onChange={(e) => setFx({ voice: e.target.checked })} disabled={locked || !g.concatInstalled} />
           <span>
-            <b>Clean the voice</b> <span className="muted">— Concat's AI keeps the speech and takes out hall echo, crowd and noise.</span>
-            {g.fx?.voice && !g.concatModels?.voice && <span className="hint warn"> Download the voice model once in Concat › Settings.</span>}
+            <b>Clean the voice</b> <span className="muted">— Concat takes out background noise, makes the voice clearer and evens out the loudness. (Opened in Concat, its AI voice isolation also separates the speech from the hall.)</span>
           </span>
         </label>
         {g.needsConcat && <p className="hint">{g.layout === "cutout" && g.fx?.voice ? "The cut-out and the clean voice" : g.layout === "cutout" ? "The cut-out" : "The clean voice"} need Concat, so Concat makes this video (a little slower).</p>}

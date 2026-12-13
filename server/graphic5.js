@@ -455,7 +455,8 @@ export function concatModels() {
   const has = (sub, re) => {
     try { return fs.readdirSync(path.join(base, sub)).some((f) => re.test(f)); } catch { return false; }
   };
-  return { cutout: has("cutout-models", /^rvm-.*\.onnx$/), voice: has("voice-models", /\.onnx$/) || has("cutout-models", /spleeter|voice|speech|denois/i) || has("audio-models", /\.onnx$/) };
+  // the voice filters need no model; the AI isolation (used in the Concat window) uses spleeter
+  return { cutout: has("cutout-models", /^rvm-.*\.onnx$/), voice: true, isolation: has("cutout-models", /^spleeter-2stems-vocals/) };
 }
 
 // Builds the Graphic video as a Concat project (closed and saved) and returns its folder.
@@ -524,7 +525,10 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
       await cc.call("clip_masks", { path: folder, clipId: cv, masks: [{ source: { kind: "shape", shape: mask.shape, width: 1, height: 1, roundness: mask.roundness }, mode: "add" }] }).catch((e) => update({ log: `Shape not set in Concat: ${e.message}` }));
     }
     if (g.fx?.voice) {
-      await cc.call("edit_apply", { path: folder, command: { op: "setClipVoice", clipId: cv, voice: { kind: "speech", voice: 1, background: 0 } } });
+      // noise reduction, a clearer voice and even loudness: Concat renders these anywhere. Its AI
+      // voice isolation is set too: the Concat window works it out when the project is opened there.
+      await cc.call("clip_update", { path: folder, clipId: cv, patch: { filters: [{ id: "concat.denoise", params: { strength: 70 } }, { id: "concat.enhance-voice", params: { amount: 60 } }, { id: "concat.loudness", params: { target: -16 } }] } });
+      await cc.call("edit_apply", { path: folder, command: { op: "setClipVoice", clipId: cv, voice: { kind: "speech", voice: 1, background: 0.05 } } }).catch(() => {});
     }
 
     // 3. captions, editable in Concat
@@ -553,7 +557,6 @@ export async function exportToConcat(p, dir, update) {
 async function renderWithConcat(p, dir, g, { preview }, update) {
   const m = concatModels();
   if (g.layout === "cutout" && !m.cutout) update({ log: "Concat's cut-out model isn't downloaded (Concat › Settings): the speaker keeps their background." });
-  if (g.fx?.voice && !m.voice) update({ log: "Concat's voice model may not be downloaded (Concat › Settings)." });
   const { id, layout, folder, gfx } = await buildConcatProject(p, dir, g, update, { tag: preview ? "Preview" : "Render", from: 0.02, to: 0.55 });
   const out = path.join(gdir(dir), `${preview ? "preview" : "graphic"}-${layout}-${id}.mp4`);
   onStop(() => fs.rmSync(out, { force: true }));
