@@ -1,0 +1,284 @@
+// ---------- Shorts v5 · Graphic video ----------
+// A talk turned into animated scenes: the AI reads the transcript and plans scenes from a fixed
+// set of templates (hero, cards, merge, orbit, checklist, counter, speed, features), each timed
+// to when the words are said; scripts/graphic5.py draws them; ffmpeg lays them out with the
+// speaker: graphics only (the speaker's voice), a corner inset, or a split screen.
+// Everything is kept in the project's own folder, in graphic/ (graphic.json + the renders).
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { probe, run } from "./ffmpeg.js";
+import { track, onStop } from "./jobctx.js";
+import { parseSrt } from "./srt.js";
+import { askAI } from "./shorts5.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PY = path.join(ROOT, "tts-env", "bin", "python");
+export const SCENE_TYPES = ["hero", "cards", "merge", "orbit", "checklist", "counter", "speed", "features"];
+export const LAYOUTS = { graphics: "Graphics only", inset: "Corner inset", split: "Split screen" };
+
+// ---------- saved state (graphic/graphic.json) ----------
+const gdir = (dir) => path.join(dir, "graphic");
+const gfile = (dir) => path.join(gdir(dir), "graphic.json");
+export function loadGraphic(dir) {
+  try {
+    return JSON.parse(fs.readFileSync(gfile(dir), "utf8"));
+  } catch {
+    return { scenes: [], layout: "split", renders: [] };
+  }
+}
+function saveGraphic(dir, g) {
+  fs.mkdirSync(gdir(dir), { recursive: true });
+  g.updatedAt = new Date().toISOString();
+  fs.writeFileSync(gfile(dir), JSON.stringify(g, null, 2));
+  return g;
+}
+export function graphicView(p, dir) {
+  const g = loadGraphic(dir);
+  return { ...g, renders: (g.renders || []).filter((r) => fs.existsSync(path.join(gdir(dir), r.file))), base: `/shorts5-files/${p.id}/graphic/` };
+}
+export function setGraphic(p, dir, { scenes, layout }) {
+  const g = loadGraphic(dir);
+  if (Array.isArray(scenes)) g.scenes = tidyScenes(scenes, p.duration);
+  if (layout && LAYOUTS[layout]) g.layout = layout;
+  saveGraphic(dir, g);
+  return graphicView(p, dir);
+}
+export function removeGraphicRender(p, dir, rid) {
+  const g = loadGraphic(dir);
+  const r = (g.renders || []).find((x) => x.id === rid);
+  if (r) fs.rmSync(path.join(gdir(dir), r.file), { force: true });
+  g.renders = (g.renders || []).filter((x) => x.id !== rid);
+  saveGraphic(dir, g);
+  return graphicView(p, dir);
+}
+
+// ---------- scenes: one shape for the AI, the editor and the renderer ----------
+const num = (v, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d);
+const str = (v, max = 80) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+
+// Sorted, inside the video, back to back (each scene runs until the next one starts), at least
+// 2.5 s long, with the fields each template uses.
+export function tidyScenes(raw, total) {
+  const T = num(total, 60);
+  let list = (raw || [])
+    .map((s) => (s ? { ...s, type: String(s.type || s.template || "").toLowerCase().trim() } : s))
+    .filter((s) => s && SCENE_TYPES.includes(s.type))
+    .map((s) => ({
+      type: s.type,
+      start: Math.max(0, Math.min(T, num(s.start))),
+      kicker: str(s.kicker, 40),
+      title: str(s.title, 70),
+      sub: str(s.sub, 70),
+      items: (Array.isArray(s.items) ? s.items : []).slice(0, 6).map((it) => (typeof it === "string" ? { text: str(it, 40) } : { text: str(it.text, 50), sub: str(it.sub, 50), ok: it.ok !== false, at: it.at == null || it.at === "" ? null : num(it.at) })).filter((it) => it.text),
+      count: Math.round(Math.max(2, Math.min(7, num(s.count, 5)))),
+      result: str(s.result, 50),
+      center: str(s.center, 14),
+      value: num(s.value),
+      prefix: str(s.prefix, 4),
+      suffix: str(s.suffix, 6),
+      label: str(s.label, 30),
+      highlight: str(s.highlight, 40),
+      footer: str(s.footer, 40),
+      at: s.at == null || s.at === "" ? null : num(s.at),
+    }))
+    .sort((a, b) => a.start - b.start);
+  list = list.filter((s, i) => i === 0 || s.start - list[i - 1].start >= 2.5);
+  if (list.length) list[0].start = 0;
+  list.forEach((s, i) => (s.end = i < list.length - 1 ? list[i + 1].start : T));
+  return list;
+}
+
+// What the renderer gets: only the fields a template uses, times inside the scene.
+function forRenderer(s) {
+  const inside = (t) => (t == null ? undefined : Math.max(s.start + 0.3, Math.min(s.end - 0.8, t)));
+  const items = s.items.map((it) => ({ text: it.text, title: it.text, sub: it.sub, note: it.sub, done: it.sub ? undefined : "Done", ok: it.ok, at: inside(it.at) }));
+  const o = { type: s.type, start: s.start, end: s.end, kicker: s.kicker, title: s.title, sub: s.sub, items, count: s.count, result: s.result, center: s.center, value: s.value, prefix: s.prefix, suffix: s.suffix, label: s.label, highlight: s.highlight, footer: s.footer };
+  if (s.type === "features") o.items = s.items.map((it) => ({ title: it.text, sub: it.sub, done: "Done", at: inside(it.at) }));
+  if (s.type === "orbit") o.items = s.items.map((it) => it.text);
+  if (inside(s.at) != null) o.at = inside(s.at);
+  if (s.type === "features" && s.at != null) o.footerAt = inside(s.at);
+  return o;
+}
+
+// The transcript as short caption chunks (about 4 words), timed through each line by length.
+export function captionChunks(srtText) {
+  const out = [];
+  for (const c of parseSrt(srtText || "")) {
+    const words = String(c.text).replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+    if (!words.length) continue;
+    const chunks = [];
+    for (let i = 0; i < words.length; i += 4) chunks.push(words.slice(i, i + 4).join(" "));
+    const total = chunks.reduce((a, ch) => a + ch.length + 1, 0);
+    let t = c.start;
+    for (const ch of chunks) {
+      const d = ((c.end - c.start) * (ch.length + 1)) / total;
+      out.push([Math.round(t * 100) / 100, Math.round((t + d) * 100) / 100, ch]);
+      t += d;
+    }
+  }
+  return out;
+}
+
+// ---------- the AI's plan ----------
+const itemSchema = {
+  type: "object",
+  properties: { text: { type: "string" }, sub: { type: "string" }, ok: { type: "boolean" }, at: { type: "number" } },
+  required: ["text", "sub", "ok", "at"],
+  additionalProperties: false,
+};
+const sceneSchema = {
+  type: "object",
+  properties: {
+    type: { type: "string", enum: SCENE_TYPES },
+    start: { type: "number" },
+    kicker: { type: "string" },
+    title: { type: "string" },
+    sub: { type: "string" },
+    items: { type: "array", items: itemSchema },
+    count: { type: "integer" },
+    result: { type: "string" },
+    center: { type: "string" },
+    value: { type: "number" },
+    prefix: { type: "string" },
+    suffix: { type: "string" },
+    label: { type: "string" },
+    highlight: { type: "string" },
+    footer: { type: "string" },
+    at: { type: "number" },
+  },
+  required: ["type", "start", "kicker", "title", "sub", "items", "count", "result", "center", "value", "prefix", "suffix", "label", "highlight", "footer", "at"],
+  additionalProperties: false,
+};
+const planSchema = { type: "object", properties: { scenes: { type: "array", items: sceneSchema } }, required: ["scenes"], additionalProperties: false };
+
+function parseJson(text) {
+  if (text && typeof text === "object") return text;
+  const body = String(text || "").replace(/```(?:json)?/g, "");
+  const a = body.indexOf("{");
+  const b = body.lastIndexOf("}");
+  if (a === -1 || b <= a) throw new Error("The AI's reply had no scenes in it. Try again.");
+  return JSON.parse(body.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1"));
+}
+
+export async function planScenes(p, dir, ai, update) {
+  const cues = parseSrt(p.srtText || "");
+  if (cues.length < 2) throw new Error("This project has no transcript yet. Add or make one in Source first.");
+  const lines = cues.map((c) => `[${c.start.toFixed(1)}-${c.end.toFixed(1)}] ${c.text}`).join("\n");
+  const total = num(p.duration, cues[cues.length - 1].end);
+  const want = Math.max(3, Math.min(10, Math.round(total / 8)));
+  const prompt = `You turn a spoken talk into an animated explainer video. The talk is ${total.toFixed(1)} seconds long. Below is its transcript with times in seconds (speech-to-text: fix obvious mishearings, e.g. "pot rod" that should be "spot fraud").
+
+Plan about ${want} scenes that together cover the whole talk, in order. Each scene shows the key point being said at that moment, as short on-screen text (never full sentences from the transcript). Set "type" to the template that fits the point (one of: ${SCENE_TYPES.join(", ")}):
+- hero: an opening idea or big statement. kicker (2-4 words), title (3-6 words), sub (a short line).
+- cards: a list of 2-4 things (benefits, new things, steps). title, items[].text (2-5 words each).
+- merge: many versions or pieces becoming one. title, count (2-7), result (the one thing, 2-5 words), sub.
+- orbit: one thing with others around it. title, center (one word), items[].text (4-6 single words).
+- checklist: what something does / doesn't do, pros and cons. title, items[].text with ok true/false, items[].sub a 1-3 word note.
+- counter: a number that is said (a percentage, money, a count). title, value (the number), prefix ("$" or ""), suffix ("%", "x", "M" or ""), label (2-4 words under the number), highlight (a short takeaway).
+- speed: speed, real time, moving fast. title, sub.
+- features: two concrete capabilities and what they rest on. items (exactly 2): text (2-4 words) and sub (a short line); footer (what it's all built on, 2-5 words).
+
+Rules:
+- "start": when the scene begins (seconds). The first scene starts at 0. A scene lasts until the next one starts; make each 4-14 seconds.
+- "at": the time the scene's main moment is said (a counter's number, a merge's coming together, a features footer). Each item's "at": when that item is said. Use times from the transcript.
+- Write the on-screen text in the language the speaker uses. Every kicker is 2-4 words, every title at most 7 words.
+- Fields a template doesn't use: "" for text, 0 for numbers, [] for items, true for ok.
+
+Transcript:
+${lines}
+
+Answer with JSON only: {"scenes": [{"type": "hero", "start": 0, "kicker": "...", "title": "...", "sub": "...", "items": [], "count": 0, "result": "", "center": "", "value": 0, "prefix": "", "suffix": "", "label": "", "highlight": "", "footer": "", "at": 0}, ...]}`;
+  update({ step: "The AI is planning the scenes…", progress: 0.1 });
+  const reply = await askAI(ai, prompt, planSchema, (log) => update({ log }));
+  const scenes = tidyScenes(parseJson(reply).scenes, total);
+  if (!scenes.length) throw new Error("The AI didn't plan any scenes. Try again, or another AI.");
+  const g = loadGraphic(dir);
+  g.scenes = scenes;
+  saveGraphic(dir, g);
+  update({ step: `${scenes.length} scenes planned`, progress: 1 });
+  return graphicView(p, dir);
+}
+
+// ---------- render ----------
+function runPython(job, update, from, to) {
+  return new Promise((resolve, reject) => {
+    const pr = track(spawn(PY, [path.join(ROOT, "scripts", "graphic5.py")], { stdio: ["pipe", "pipe", "pipe"] }));
+    let err = "";
+    pr.stderr.on("data", (d) => {
+      const s = d.toString();
+      const m = [...s.matchAll(/progress ([\d.]+)/g)].pop();
+      if (m) update({ progress: from + (to - from) * Number(m[1]), quiet: true });
+      else err = (err + s).slice(-2000);
+    });
+    pr.on("error", reject);
+    pr.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`Drawing the scenes failed: ${err.trim().split("\n").slice(-4).join(" ")}`))));
+    pr.stdin.end(JSON.stringify(job));
+  });
+}
+
+const even = (n) => Math.max(2, Math.floor(n / 2) * 2);
+
+// The speaker's picture for the top half of a split screen (1080x960) or the corner inset (square).
+function speakerCrop(w, h, aspect, topShare) {
+  if (w / h > aspect) {
+    const cw = even(h * aspect);
+    return { w: cw, h: even(h), x: even((w - cw) / 2), y: 0 };
+  }
+  const ch = even(w / aspect);
+  return { w: even(w), h: ch, x: 0, y: even(Math.min(h * topShare, h - ch)) };
+}
+
+export async function renderGraphic(p, dir, { layout = "split", preview = false } = {}, update) {
+  if (!LAYOUTS[layout]) throw new Error("Pick a layout.");
+  if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
+  const g = loadGraphic(dir);
+  if (!g.scenes?.length) throw new Error("Plan the scenes first.");
+  const info = await probe(p.videoPath);
+  const total = info.duration || p.duration;
+  const fps = preview ? 15 : 30;
+  const id = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}-${crypto.randomBytes(2).toString("hex")}`;
+  const out = path.join(gdir(dir), `${preview ? "preview" : "graphic"}-${layout}-${id}.mp4`);
+  const tmp = path.join(gdir(dir), `tmp-${id}.mp4`);
+  fs.mkdirSync(gdir(dir), { recursive: true });
+  onStop(() => [out, tmp].forEach((f) => fs.rmSync(f, { force: true })));
+
+  update({ step: `Drawing ${g.scenes.length} scenes${preview ? " (quick preview)" : ""}…`, progress: 0.02 });
+  await runPython(
+    {
+      out: tmp, duration: total, fps, mode: layout === "split" ? "half" : layout === "inset" ? "inset" : "full",
+      captions: captionChunks(p.srtText), scenes: g.scenes.map(forRenderer),
+      crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
+    },
+    update, 0.02, 0.85
+  );
+
+  update({ step: `Putting it together: ${LAYOUTS[layout].toLowerCase()}…`, progress: 0.87 });
+  const audio = info.hasAudio ? ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"] : [];
+  const enc = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", preview ? "28" : "18", "-preset", preview ? "ultrafast" : "medium", "-r", String(fps)];
+  const scale = preview ? ",scale=540:-2" : "";
+  let filter;
+  if (layout === "graphics") {
+    filter = `[0:v]null${scale}[v]`;
+  } else if (layout === "inset") {
+    const c = speakerCrop(info.width, info.height, 1, 0.05);
+    filter = `[1:v]crop=${c.w}:${c.h}:${c.x}:${c.y},scale=248:248,pad=256:256:4:4:white[s];[0:v][s]overlay=W-w-32:24:shortest=1${scale}[v]`;
+  } else {
+    const c = speakerCrop(info.width, info.height, 1080 / 960, 0.12);
+    filter = `[1:v]crop=${c.w}:${c.h}:${c.x}:${c.y},scale=1080:960,setsar=1[s];[s][0:v]vstack=inputs=2:shortest=1${scale}[v]`;
+  }
+  await run("ffmpeg", ["-y", "-v", "error", "-i", tmp, "-i", p.videoPath, "-filter_complex", filter, "-map", "[v]", ...audio, ...enc, "-shortest", "-movflags", "+faststart", out]);
+  fs.rmSync(tmp, { force: true });
+
+  const fresh = loadGraphic(dir);
+  const r = { id, layout, preview, file: path.basename(out), createdAt: new Date().toISOString() };
+  // one preview per layout is kept (the newest); final renders are all kept
+  if (preview) for (const old of (fresh.renders || []).filter((x) => x.preview && x.layout === layout)) fs.rmSync(path.join(gdir(dir), old.file), { force: true });
+  fresh.renders = [r, ...(fresh.renders || []).filter((x) => !(preview && x.preview && x.layout === layout))];
+  fresh.layout = layout;
+  saveGraphic(dir, fresh);
+  update({ step: preview ? "Preview ready" : "Video ready", progress: 1 });
+  return { ...graphicView(p, dir), render: r };
+}

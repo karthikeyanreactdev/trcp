@@ -5,6 +5,7 @@ import Icon from "./Icon.jsx";
 import { EnginePicker, JobStatus, MovieSource } from "./App.jsx";
 import { toSrt } from "./subs.js";
 import { CardEditor, TemplateGallery, cardFromTemplate } from "./CardCanvas.jsx";
+import { GraphicVideo5 } from "./GraphicVideo5.jsx";
 
 // The canvas card editor (CardCanvas.jsx) is switched off for now: start/end cards use the
 // simple form below. Set this and CANVAS_CARDS in server/card-templates.js to true to bring
@@ -406,6 +407,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     ["moments", "Moments", `${short.segments.length} clip${short.segments.length === 1 ? "" : "s"} · ${fmt(total)}`],
     ["style", "Style", `${look.aspect || "9:16"} · captions ${look.captions ? "on" : "off"}`],
     ["make", "Make", p.renders?.length ? `${p.renders.length} Short${p.renders.length === 1 ? "" : "s"} made` : "not made yet"],
+    ["graphic", "Graphic video", "talk → animated scenes"],
   ];
   return (
     <div className="s4">
@@ -841,6 +843,9 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
           </div>
           </div>
         </div>
+      </div>
+      <div className="s4pane" hidden={curTab !== "graphic"}>
+        {curTab === "graphic" && <GraphicVideo5 id={id} p={p} cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} setError={setError} setNotice={setNotice} outerBusy={busy} />}
       </div>
       <div className="s4pane" hidden={curTab !== "make"}>
       <section className="card shrender">

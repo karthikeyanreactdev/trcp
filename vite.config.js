@@ -15,6 +15,7 @@ export default defineConfig({
       "/shorts-tpl": `http://localhost:${process.env.API_PORT || 5174}`,
       "/shorts3-files": `http://localhost:${process.env.API_PORT || 5174}`,
       "/shorts4-files": `http://localhost:${process.env.API_PORT || 5174}`,
+      "/shorts5-files": `http://localhost:${process.env.API_PORT || 5174}`,
       "/music-library": `http://localhost:${process.env.API_PORT || 5174}`,
     },
   },

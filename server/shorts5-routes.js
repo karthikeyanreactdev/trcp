@@ -6,6 +6,7 @@ import path from "node:path";
 import express from "express";
 import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, proposeEdges, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./shorts5.js";
 import { createEventStore } from "./events5.js";
+import { graphicView, setGraphic, planScenes, renderGraphic, removeGraphicRender, LAYOUTS, SCENE_TYPES } from "./graphic5.js";
 import { parseSrt } from "./srt.js";
 import { transcribeMovie } from "./transcribe.js";
 
@@ -153,6 +154,28 @@ export function mountShorts5(app, { root, jobs, startJob, chapterRoute, cardTemp
     }
   });
   app.use("/shorts5-files", express.static(store.root));
+  // v5: Graphic video. The talk as animated scenes (the AI plans them from the transcript), laid
+  // out with the speaker: graphics only, a corner inset or a split screen. Kept in <project>/graphic/.
+  app.get(`${B}/:id/graphic`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return { ...graphicView(p, store.dirOf(p.id)), layouts: LAYOUTS, types: SCENE_TYPES, duration: p.duration };
+  }));
+  app.put(`${B}/:id/graphic`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return setGraphic(p, store.dirOf(p.id), req.body || {});
+  }));
+  app.post(`${B}/:id/graphic/plan`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "graphic-plan", (update) => planScenes(p, store.dirOf(p.id), { engine: req.body?.engine, ollamaModel: req.body?.ollamaModel }, update));
+  }));
+  app.post(`${B}/:id/graphic/render`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "graphic-render", (update) => renderGraphic(p, store.dirOf(p.id), { layout: req.body?.layout, preview: !!req.body?.preview }, update));
+  }));
+  app.delete(`${B}/:id/graphic/renders/:rid`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return removeGraphicRender(p, store.dirOf(p.id), req.params.rid);
+  }));
   // where each Bold / Fresh / Insightful line is said, and which ones fit (nothing is saved)
   app.post(`${B}/:id/match-quotes`, chapterRoute((req) => {
     const p = store.load(req.params.id);

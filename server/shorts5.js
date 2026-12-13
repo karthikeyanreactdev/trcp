@@ -1566,7 +1566,7 @@ function parseJson(text) {
   return JSON.parse(body.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1"));
 }
 
-async function askAI({ engine, ollamaModel }, prompt, schema, log) {
+export async function askAI({ engine, ollamaModel }, prompt, schema, log) {
   if (engine === "ollama" || engine === "chat") {
     if (!ollamaModel) throw new Error("Pick a local model in the AI settings.");
     return runOllama(ollamaModel, prompt, { schema, log, maxOutputTokens: 6000 });
