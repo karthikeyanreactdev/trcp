@@ -125,7 +125,23 @@ export function mountShorts4(app, { root, jobs, startJob, chapterRoute, cardTemp
   }
   app.post(`${B}/:id/render`, chapterRoute((req) => {
     const p = store.load(req.params.id);
-    return start(p.id, "shorts-render", async (update) => store.addRender(p.id, await renderShort(store.load(p.id), store.dirOf(p.id), update, { ai: req.body?.engine ? { engine: req.body.engine, ollamaModel: req.body.ollamaModel } : null })));
+    // v4: one video per shape picked in Make (9:16, 16:9…), one after another in the same job
+    return start(p.id, "shorts-render", async (update) => {
+      const ai = req.body?.engine ? { engine: req.body.engine, ollamaModel: req.body.ollamaModel } : null;
+      const cur = store.load(p.id);
+      const look = tidyShort(cur.short, cur.duration).look;
+      const shapes = look.makeAspects.length ? look.makeAspects : [look.aspect];
+      let last = null;
+      for (const [i, aspect] of shapes.entries()) {
+        const q = store.load(p.id);
+        const one = { ...q, short: { ...q.short, look: { ...q.short.look, aspect } } };
+        const tag = shapes.length > 1 ? `${aspect} (${i + 1} of ${shapes.length}): ` : "";
+        if (tag) update({ log: `Making the ${aspect} video (${i + 1} of ${shapes.length})` });
+        const up = (u) => update({ ...u, ...(u.step && tag ? { step: tag + u.step } : {}), ...(Number.isFinite(u.progress) ? { progress: (i + u.progress) / shapes.length } : {}) });
+        last = store.addRender(p.id, await renderShort(one, store.dirOf(p.id), up, { ai }));
+      }
+      return last;
+    });
   }));
   app.get(`${B}/:id/video`, (req, res) => {
     try {

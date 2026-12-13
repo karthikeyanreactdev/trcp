@@ -1128,6 +1128,8 @@ export function tidyShort(short = {}, total = Infinity) {
   look.strapSeconds = Math.max(2, Math.min(10, Number(look.strapSeconds) || 4.5));
   look.resolution = SIZES[look.resolution] ? Number(look.resolution) : 1080;
   if (!ASPECTS[look.aspect]) look.aspect = "9:16";
+  // v4: the shapes one click on Make the Short makes (each its own video); empty: just look.aspect
+  look.makeAspects = [...new Set((Array.isArray(look.makeAspects) ? look.makeAspects : []).filter((a) => ASPECTS[a]))];
   look.music = look.music !== false;
   look.introCards = look.introCards !== false;
   look.outroCards = look.outroCards !== false;
@@ -3546,7 +3548,7 @@ export async function renderShort(p, dir, update, opts = {}) {
   await fsp.writeFile(path.join(out, "edit.json"), JSON.stringify(short, null, 2));
   if (!process.env.KEEP_WORK) await fsp.rm(work, { recursive: true, force: true });
 
-  return { id: rid, file: `renders/${rid}/short.mp4`, captions: `renders/${rid}/short.srt`, duration: await duration(final), title: short.title || p.title, createdAt: new Date().toISOString() };
+  return { id: rid, file: `renders/${rid}/short.mp4`, captions: `renders/${rid}/short.srt`, duration: await duration(final), title: short.title || p.title, aspect: look.aspect, createdAt: new Date().toISOString() };
 }
 
 // A still of one card, made exactly like the real render (same drawing, text and logo),

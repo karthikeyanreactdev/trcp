@@ -278,7 +278,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   }
   async function makeShort() {
     const ok = await runJob("render", `/api/shorts4/${id}/render`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel });
-    if (ok) setNotice("Your Short is ready below.");
+    if (ok) setNotice(look.makeAspects?.length > 1 ? `Your ${look.makeAspects.length} videos are ready below.` : "Your Short is ready below.");
   }
   async function applyPreFix(ids) {
     const pick = new Map(preFix.proposals.filter((x) => ids.has(x.id)).map((x) => [x.id, x]));
@@ -844,9 +844,31 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
       </div>
       <div className="s4pane" hidden={curTab !== "make"}>
       <section className="card shrender">
+        {(() => {
+          // v4: the shapes to make in one go: each becomes its own video
+          const picked = look.makeAspects?.length ? look.makeAspects : [look.aspect || "9:16"];
+          const flip = (v) => {
+            const next = picked.includes(v) ? picked.filter((x) => x !== v) : [...picked, v];
+            if (next.length) setLook("makeAspects", ["9:16", "16:9", "4:5", "1:1"].filter((x) => next.includes(x)));
+          };
+          return (
+            <div className="s4shapes">
+              <span className="s4shapes-l">Make these shapes</span>
+              {[["9:16", "Shorts, Reels, TikTok"], ["16:9", "YouTube, LinkedIn"], ["4:5", "Feed"], ["1:1", "Square"]].map(([v, l]) => (
+                <label key={v} className={`s4shape${picked.includes(v) ? " on" : ""}`} title={l}>
+                  <input type="checkbox" checked={picked.includes(v)} disabled={!!busy} onChange={() => flip(v)} />
+                  <i style={{ aspectRatio: v.replace(":", " / ") }} />
+                  <b>{v}</b>
+                  <small>{l}</small>
+                </label>
+              ))}
+              {picked.length > 1 && <span className="hint">{picked.length} videos, made one after another (about {picked.length}× the time).</span>}
+            </div>
+          );
+        })()}
         <div className="row wrap">
           <button onClick={render} disabled={!!busy || !short.segments.length || !p.videoOk}>
-            <Icon name="play" /> {busy === "check-edges" ? "Checking starts, ends & captions…" : busy === "render" ? "Making the Short…" : p.renders?.length ? "Make the Short again" : "Make the Short"}
+            <Icon name="play" /> {busy === "check-edges" ? "Checking starts, ends & captions…" : busy === "render" ? "Making the Short…" : (look.makeAspects?.length > 1 ? `Make ${look.makeAspects.length} videos` : p.renders?.length ? "Make the Short again" : "Make the Short")}
           </button>
           {(busy === "render" || busy === "check-edges") && job?.id && (
             <button className="ghost danger" onClick={stopRender} disabled={stopping || job.step === "Stopping…"} title="Stop making this Short: nothing is saved, your clips stay as they are">
@@ -877,7 +899,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
                 <video src={`${p.base}${r.file}#t=1`} controls preload="metadata" />
                 <figcaption>
                   <b>{r.title}</b>
-                  <span className="muted">{fmt(r.duration)} · {new Date(r.createdAt).toLocaleString()}</span>
+                  <span className="muted">{r.aspect && <b className="s4ar">{r.aspect}</b>} {fmt(r.duration)} · {new Date(r.createdAt).toLocaleString()}</span>
                   <span className="row">
                     <a className="btn ghost sm" href={`${p.base}${r.file}`} download><Icon name="download" /> MP4</a>
                     <a className="btn ghost sm" href={`${p.base}${r.captions}`} download>.srt</a>
