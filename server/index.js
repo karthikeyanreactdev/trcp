@@ -15,6 +15,7 @@ import { listOllamaModels, runOllama } from "./ollama.js";
 import { fetchWikipediaPlot } from "./wiki.js";
 import { transcribeMovie, whisperStatus } from "./transcribe.js";
 import { renderRecap } from "./render.js";
+import { jobStore } from "./job-store.js";
 import { checkRecap } from "./check-recap.js";
 import { allVoices, synthesize } from "./tts.js";
 import { modelList, startModelDownload } from "./models.js";
@@ -47,13 +48,16 @@ const app = express();
 app.use(localOnly);
 app.use(express.json({ limit: "20mb" }));
 
-// ---------- jobs (in memory) ----------
+// ---------- jobs (in memory, kept on disk across restarts) ----------
 const jobs = new Map();
+const jobDisk = jobStore(path.join(WORKSPACE, "jobs"));
+for (const j of jobDisk.load()) jobs.set(j.id, j);
 const jobCtl = new Map(); // a running job's context, for Stop
 function startJob(kind, fn) {
   const id = crypto.randomUUID();
   const job = { id, kind, status: "running", step: "Starting", progress: 0, log: [], result: null, error: null };
   jobs.set(id, job);
+  jobDisk.save(job, true);
   const ctx = newCtx();
   jobCtl.set(id, ctx);
   const update = ({ step, progress, log, quiet }) => {
@@ -64,6 +68,7 @@ function startJob(kind, fn) {
     if (log) job.log.push(log);
     if (step && !quiet) job.log.push(step);
     if (job.log.length > 200) job.log.splice(0, job.log.length - 200);
+    jobDisk.save(job);
   };
   jobCtx
     .run(ctx, () => fn(update))
@@ -77,7 +82,7 @@ function startJob(kind, fn) {
       console.error(err);
       Object.assign(job, { status: "error", error: err.message || String(err) });
     })
-    .finally(() => jobCtl.delete(id));
+    .finally(() => (jobCtl.delete(id), jobDisk.save(job, true)));
   return id;
 }
 // Stop a running job: the programs it started end now, the job at its next step

@@ -76,9 +76,17 @@ Suggested order: 1 (loudness) → 8 (SRT offset) → 3 + 2 (word times, quote ch
 | Calm camera (gap 4, part) | 9:16 crop holds within 5%, eases 0.8 s, cuts to far seats (`server/calm.js`, look.calmCamera); Graphic face follow eases small moves | unit tests, frame strips |
 | Beat start (gap 7, part) | music bed starts where its beats fall on the most cuts (`scripts/beats.py`, numpy only; look.beatSync) | exact tempo on the four synthesised beds; 2 of 3 cuts on a beat in the e2e Short |
 
-Tests: `npm test` (30 unit tests), `tests/e2e-shorts5.mjs`, `e2e-sync.mjs`, `e2e-draft.mjs` (need a test video; see each file's header).
+| Word times (gap 3) | multi-part clips timed by ear too (whisper-cli DTW words matched to the clip's text, `timePartsByEar`); captions on the voice in the Short (look.wordTimes, "Captions on the voice") | e2e-words: 29 words, mean move 0.76 s from the subtitle times |
+| Framing (rest of gap 4) | `faces5.py`: SFace face ID from the agenda photos pins each named speaker to their seat (≥ 0.30, margin 0.08; look.faceId), photos on the backdrop screen are not seats (row of faces ≥ 1.4× bigger above the panel), small faces found on a 2× frame, panel not taken for audience, PTZ zooms split where the face layout changes (`layoutCuts`) | e2e-faces: all 4 Asia speakers on the right seat (0.43–0.55 vs ≤ 0.22) |
+| One-encode clip cache (gap 6) | clip pieces rendered near-lossless (x264 crf 12, PCM, .mkv) and cached by content (`server/piece-cache.js`, 4 GB, pruned); the final pass is the only lossy encode | warm re-render 33 s → 17 s, "Reused 26 clip(s)", also after a caption change |
+| Every cut on a beat (rest of gap 7) | each piece may run up to one beat longer so every cut lands on a beat; a scene's pieces move together; sound fades over the hold (look.cutOnBeat) | e2e-beats: 4 cuts 2–13 ms off the beat, +0.9 s in total |
+| Flair (gap 10) | punch lines in big type word by word on Whisper word times (AI pick, else by rule), a 3-flash cold open, slow push-in, synthesised whoosh/swish/boom (`server/flair5.js`, `scripts/sfx.py`); all off by default (look: Flair) | flair.test.mjs; e2e 9:16 + 16:9: −14 LUFS, −0.9 dBTP |
+| Movie recap (gap 11) | every clip / movie moment checked against the movie and its subtitles before voicing (`server/check-recap.js`: clamp past the end, credits, footage twice, story jumping back, movie moments on whole lines); character name cards from the script (`card`), drawn over the scene's clip with the clearest face; "Check times and cards" in Edit scenes | check-recap.test.mjs, e2e-recap.mjs |
+| Jobs on disk (gap 12) | jobs saved in `workspace/jobs/` (every 2 s while running), loaded on start; a job cut off by a restart comes back as "Interrupted" with its log; 7 days / 300 kept (`server/job-store.js`) | job-store.test.mjs (incl. a real server restart), e2e-recap job read back from disk |
+
+Tests: `npm test` (44 unit tests), `tests/e2e-shorts5.mjs`, `e2e-sync.mjs`, `e2e-draft.mjs`, `e2e-words.mjs`, `e2e-faces.mjs`, `e2e-beats.mjs`, `e2e-recap.mjs` (need a test video; see each file's header).
 Needs on the Mac: `brew install ffmpeg-full whisper-cpp tesseract` (plain Homebrew ffmpeg has no libass, so Shorts captions fail).
 
-**Still to port:** real Whisper word times per bite (gap 3), seat finding / face-ID pinning / PTZ split (rest of gap 4),
-one-encode clip cache (6), segment lengths stretched to land every cut on a beat (rest of 7), 16:9 director (9), flair (10),
-movie-recap validator and cards (11), jobs from disk (12). Duplicate shorts4/5 code left alone (owner's call).
+**Not ported:** the 16:9 director (gap 9, left out on request). End-card faces: ClipForge's closer already has the
+speakers' photo montage. Opening-sting detection: ClipForge makes its own opener card. PTZ split is unit-tested only
+(no PTZ test footage at hand). Duplicate shorts4/5 code left alone (owner's call).
