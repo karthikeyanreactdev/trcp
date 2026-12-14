@@ -26,6 +26,7 @@ try {
           { start: 60, end: 71, speaker: "Speaker Two, Fund" },
         ],
     look: { aspect: aspects[0], makeAspects: aspects, music: true, ...(process.env.TEST_LOOK ? JSON.parse(process.env.TEST_LOOK) : {}) },
+    ...(process.env.TEST_EXTRA ? JSON.parse(process.env.TEST_EXTRA) : {}),
   };
   const put = await s.api("PUT", `/api/shorts5/${p.id}/short`, { short });
   if (put.status !== 200) throw new Error(`short: ${JSON.stringify(put.data)}`);

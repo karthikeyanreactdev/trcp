@@ -22,6 +22,7 @@ import { track, onStop } from "./jobctx.js";
 import { assetRef, parseLooseJson, num } from "./safe.js";
 import { findOffset, shiftedSrt, vadSegments } from "./sync.js";
 import { cached } from "./analysis-cache.js";
+import { cachedPiece, prunePieces, fileStamp, fileHash, codeStamp } from "./piece-cache.js";
 import { calmTrack } from "./calm.js";
 import { measure as measureLoudness, gainTo, normalizeFile, DEFAULTS as LOUD } from "./loudness.js";
 // v4: every program a job starts is tracked, so Stop can end it at once
@@ -76,6 +77,13 @@ export function frameSize(look, short = Number(look.resolution) || 1080) {
 const ENCODE = [
   "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-r", "30", "-pix_fmt", "yuv420p",
   "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+];
+// The pieces a Short is joined from (.mkv): picture at a near-lossless quality and the sound as
+// plain PCM, so the Short is lossy-encoded once, in the final pass (before, every piece was
+// AAC/crf 20 and then encoded again).
+const PIECE_ENCODE = [
+  "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-r", "30", "-pix_fmt", "yuv420p",
+  "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
 ];
 
 const uid = () => crypto.randomBytes(4).toString("hex");
@@ -2652,7 +2660,7 @@ async function renderClipPiece({ video, info, it, W, H, look, track, out, framin
   } else {
     f.push(`${clipA},apad,afade=t=in:st=0:d=${ain},afade=t=out:st=${Math.max(0, dur - aout).toFixed(3)}:d=${aout}[ao]`);
   }
-  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...PIECE_ENCODE, out);
   await run("ffmpeg", args);
 }
 
@@ -2709,7 +2717,7 @@ function drawLayers(input) {
 async function renderLayeredCard({ video, dir, it, W, H, out }) {
   const c = it.card;
   const dur = it.t1 - it.t0;
-  const png = out.replace(/\.mp4$/, "-layers.png");
+  const png = out.replace(/\.(mp4|mkv)$/, "-layers.png");
   await drawLayers({ W, H, out: png, dir, layers: c.layers });
   const args = ["-y", "-v", "error"];
   const f = [];
@@ -2731,7 +2739,7 @@ async function renderLayeredCard({ video, dir, it, W, H, out }) {
     args.push("-i", it.voiceWav);
     f.push(`[2:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.5,adelay=150|150,apad[ao]`);
   } else f.push(`anullsrc=r=48000:cl=stereo[ao]`);
-  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...PIECE_ENCODE, out);
   await run("ffmpeg", args);
 }
 
@@ -3001,7 +3009,7 @@ async function renderMontagePiece({ p, dir, W, H, info, look, people, bgAt, len,
   });
   f.push(`[${last}]ass='${esc(assFile)}':fontsdir='${esc(FONTS_DIR)}',format=yuv420p,fade=t=in:st=0:d=0.2,fade=t=out:st=${Math.max(0, len - 0.25).toFixed(3)}:d=0.25[vo]`);
   f.push("anullsrc=r=48000:cl=stereo[ao]");
-  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", len.toFixed(3), ...ENCODE, out);
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", len.toFixed(3), ...PIECE_ENCODE, out);
   await run("ffmpeg", args);
 }
 
@@ -3105,7 +3113,7 @@ async function renderSpeakersPiece({ p, dir, W, H, info, look, sc, bgAt, len, wo
   });
   f.push(`[${last}]ass='${esc(assFile)}':fontsdir='${esc(FONTS_DIR)}',format=yuv420p,fade=t=in:st=0:d=0.25,fade=t=out:st=${Math.max(0, len - 0.25).toFixed(3)}:d=0.25[vo]`);
   f.push("anullsrc=r=48000:cl=stereo[ao]");
-  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", len.toFixed(3), ...ENCODE, out);
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", len.toFixed(3), ...PIECE_ENCODE, out);
   await run("ffmpeg", args);
 }
 
@@ -3116,7 +3124,7 @@ async function renderCardPiece({ video, dir, it, W, H, out, accent, hasAudio = f
   const f = [];
   if (CANVAS_CARDS && c.layers?.length) return renderLayeredCard({ video, dir, it, W, H, out });
   if (c.style === "editorial") {
-    const png = out.replace(/\.mp4$/, ".jpg");
+    const png = out.replace(/\.(mp4|mkv)$/, ".jpg");
     const asset = (a) => (a && fs.existsSync(path.join(dir, a)) ? path.join(dir, a) : "");
     await drawCard({
       W, H, out: png, kicker: c.kicker, tags: c.tags, title: c.title, text: c.text,
@@ -3129,7 +3137,7 @@ async function renderCardPiece({ video, dir, it, W, H, out, accent, hasAudio = f
       args.push("-i", it.voiceWav);
       f.push(`[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.5,adelay=150|150,apad[ao]`);
     } else f.push(`anullsrc=r=48000:cl=stereo[ao]`);
-    args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
+    args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...PIECE_ENCODE, out);
     return run("ffmpeg", args);
   }
   // input 0: background
@@ -3177,7 +3185,7 @@ async function renderCardPiece({ video, dir, it, W, H, out, accent, hasAudio = f
   } else {
     f.push(`anullsrc=r=48000:cl=stereo[ao]`);
   }
-  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...PIECE_ENCODE, out);
   await run("ffmpeg", args);
 }
 
@@ -3319,7 +3327,7 @@ async function renderBrandPiece({ video, dir, it, W, H, st, look = {}, logo, wor
   }
   f.push(`[${last}]format=yuv420p,fade=t=in:st=0:d=${which === "opener" ? 0.2 : 0.15},fade=t=out:st=${Math.max(0, dur - 0.3).toFixed(3)}:d=0.3[vo]`);
   f.push(`anullsrc=r=48000:cl=stereo[ao]`);
-  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...ENCODE, out);
+  args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...PIECE_ENCODE, out);
   await run("ffmpeg", args);
 }
 
@@ -3717,10 +3725,12 @@ export async function renderShort(p, dir, update, opts = {}) {
 
   // 3. One piece per card / clip, all with the same format so they join without re-encoding.
   const pieces = [];
+  let reused = 0;
+  const usedPieces = new Set();
   for (let k = 0; k < plan.length; k++) {
     const it = plan[k];
     update({ step: `Making part ${k + 1}/${plan.length}`, progress: 0.35 + 0.45 * (k / plan.length) });
-    const file = path.join(work, `piece_${String(k).padStart(2, "0")}.mp4`);
+    let file = path.join(work, `piece_${String(k).padStart(2, "0")}.mkv`);
     if (it.kind === "opener" || it.kind === "closer") {
       const at = it.kind === "opener" ? clipsInPlan[0].seg.start : Math.max(0, clipsInPlan[clipsInPlan.length - 1].seg.end - it.len);
       await renderBrandPiece({ video: p.videoPath, dir, it, W, H, st, look, logo: it.kind === "opener" ? look.eventLogo : look.endLogo || look.eventLogo, work, out: file, at });
@@ -3738,10 +3748,23 @@ export async function renderShort(p, dir, update, opts = {}) {
         if (info.hasAudio && !it.voiceWav) gain = await levelOf(`clip|${whole.start}|${whole.end}`, () => measureLoudness(p.videoPath, { start: whole.start, dur: whole.end - whole.start }));
         if (it.voiceWav) voiceGain = await levelOf(`voice|${it.voiceWav}`, () => measureLoudness(it.voiceWav));
       }
-      await renderClipPiece({ video: p.videoPath, info, it, W, H, look, track, out: file, framing, grade: gradeFilter(st), gain, voiceGain });
+      // the same clip, framed and mixed the same way, is read back from the piece cache
+      const grade = gradeFilter(st);
+      const key = {
+        code: codeStamp(path.join(ROOT, "server", "shorts5.js"), path.join(ROOT, "server", "graphics5.js")),
+        video: fileStamp(p.videoPath), start: it.seg.start, dur: +(it.t1 - it.t0).toFixed(6), cont: !!it.seg.cont, more: !!it.seg.more,
+        voice: it.voiceWav ? await fileHash(it.voiceWav) : null, voiceDur: it.voiceDur || 0,
+        W, H, framing, zoom: look.zoom, underVoice: look.underVoice, track: track || null, grade, gain, voiceGain, audio: info.hasAudio,
+      };
+      const r = await cachedPiece("clip", key, (o) => renderClipPiece({ video: p.videoPath, info, it, W, H, look, track, out: o, framing, grade, gain, voiceGain }));
+      file = r.file;
+      if (r.hit) reused += 1;
+      usedPieces.add(file);
     }
     pieces.push(file);
   }
+  if (reused) update({ log: `Reused ${reused} clip(s) cut in an earlier render.` });
+  prunePieces(undefined, usedPieces).catch(() => {});
   // The parts are joined in the final pass below, each trimmed to its exact length. (Joining
   // the encoded files as they are let each part's AAC padding push the sound later and later:
   // over 100 ms behind the lips by the third clip.)
@@ -3870,7 +3893,7 @@ export async function previewCard(p, dir, rawCard, rawLook) {
   const work = await fsp.mkdtemp(path.join(dir, ".preview-"));
   try {
     const it = { kind: "card", card: { ...c, seconds: Math.min(c.seconds, 2) }, t0: 0, t1: Math.min(c.seconds, 2), voiceDur: 0 };
-    const clip = path.join(work, "card.mp4");
+    const clip = path.join(work, "card.mkv");
     await renderCardPiece({ video: p.videoPath, dir, it, W, H, out: clip, accent: look.cardAccent });
     const { ass } = buildOverlay({ W, H, items: [it], look: { ...look, captions: false }, st: resolveStyle(look), cardText: cardText(W, H, { ...look, captions: false }) });
     const assFile = path.join(work, "card.ass");
