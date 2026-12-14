@@ -566,7 +566,8 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                 <>
                   <div className="g5optlabel">Your videos ({g.renders.length})</div>
                   {g.renders.map((r) => (
-                    <div key={r.id} className={`g5render ${r.id === shown.id ? "on" : ""}`}>
+                    <div key={r.id} className={`g5render click ${r.id === shown.id ? "on" : ""}`} role="button" tabIndex={0} title="Play this video in the player"
+                      onClick={(e) => { if (!e.target.closest("a, button")) play(r); }} onKeyDown={(e) => { if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) { e.preventDefault(); play(r); } }}>
                       <button className="iconbtn" onClick={() => play(r)} title="Play this video in the player" aria-label="Play this video"><Icon name="play" /></button>
                       <span className={`g5tag ${r.preview ? "" : "final"}`}>{r.preview ? "Preview" : "Final"}</span>
                       <span className="g5rname">{LAYOUT_INFO[r.layout]?.label || r.layout}</span>

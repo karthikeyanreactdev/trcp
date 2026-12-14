@@ -144,3 +144,7 @@
 .g5tag.final { color: var(--ok); border-color: var(--ok); background: var(--ok-bg); }
 .g5rname { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 760px) { .g5out { grid-template-columns: 1fr; } }
+
+.g5list .g5render.click { cursor: pointer; }
+.g5list .g5render.click:hover:not(.on) { border-color: var(--line-strong); background: var(--card); }
+.g5list .g5render.click:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
