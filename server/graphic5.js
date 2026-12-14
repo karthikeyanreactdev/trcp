@@ -35,6 +35,32 @@ export const LAYOUTS = { graphics: "Graphics only", inset: "Corner inset", split
 // layouts and options only Concat can make (its AI cuts the speaker out / cleans the voice)
 const needsConcat = (g) => g.layout === "cutout" || !!g.fx?.voice;
 
+// The video's shape: 9:16 (a phone, 1080x1920) or 16:9 (landscape, 1920x1080), and for each
+// layout where the graphics and the speaker go. Split screen is top / bottom in 9:16 and left /
+// right in 16:9. "panel" graphics are drawn at the panel's real shape (scripts/graphic5.py).
+export const ASPECTS = ["9:16", "16:9"];
+export function frameOf(g, layout = g.layout) {
+  const land = g.aspect === "16:9";
+  const W = land ? 1920 : 1080, H = land ? 1080 : 1920;
+  if (layout === "split") {
+    return land
+      ? { W, H, land, job: { mode: "panel", width: 960, height: 1080, logo: false }, speaker: { x: 0, y: 0, w: 960, h: 1080 }, gfxAt: { x: 960, y: 0 } }
+      : { W, H, land, job: { mode: "panel", width: 1080, height: 960, logo: false }, speaker: { x: 0, y: 0, w: 1080, h: 960 }, gfxAt: { x: 0, y: 960 } };
+  }
+  if (layout === "inset") {
+    return land
+      ? { W, H, land, job: { mode: "panel", width: W, height: H, logo: true }, speaker: { x: W - 300 - 40, y: 30, w: 300, h: 300 }, gfxAt: { x: 0, y: 0 } }
+      : { W, H, land, job: { mode: "inset" }, speaker: { x: W - 256 - 32, y: 24, w: 256, h: 256 }, gfxAt: { x: 0, y: 0 } };
+  }
+  return { W, H, land, job: land ? { mode: "panel", width: W, height: H, logo: true } : { mode: "full" }, speaker: null, gfxAt: { x: 0, y: 0 } };
+}
+// "Your own" / the cut-out: the picture's size is a share of the short side, its place within the frame
+function pipBox(pip, fr) {
+  const S = Math.min(fr.W, fr.H);
+  const pw = even(S * pip.size), ph = even(pw / PIP_SHAPES[pip.shape]);
+  return { x: Math.round((fr.W - pw) * pip.x), y: Math.round((fr.H - ph) * pip.y), w: pw, h: Math.min(ph, fr.H) };
+}
+
 // "Speaker cut-out": the speaker without their background, standing in front of the scenes.
 // Same placement knobs as "Your own" (no shape: the person's outline is the shape).
 export const CUT_DEFAULT = { x: 1, y: 1, size: 0.62, shape: "tall", zoom: 1.15, focusX: 0.5, focusY: 0.1, border: false };
@@ -334,10 +360,11 @@ export function graphicView(p, dir) {
       items: shortClips(p).map((x, i) => ({ id: x.id, n: i + 1, start: Number(x.start), end: Number(x.end), length: +(x.parts?.length >= 2 ? x.parts.reduce((a, q) => a + q.end - q.start, 0) : x.end - x.start).toFixed(1), speaker: String(x.speaker || "").split(",")[0], note: x.note || x.text || "", on: !(g.clipsOff || []).includes(x.id) })),
       shorts: madeShorts(p, dir).map((r) => ({ id: r.id, title: r.title || "Short", duration: r.duration, aspect: r.aspect, createdAt: r.createdAt })), shortId: pickedShort(p, dir, g)?.id || "",
       url: src.kind === "short" ? `/shorts5-files/${p.id}/${src.short.file}` : src.kind === "clips" && fs.existsSync(path.join(gdir(dir), srcFile)) ? `/shorts5-files/${p.id}/graphic/${srcFile}` : "" },
-    show: tidyShow(g.show), bookends: tidyBookends(g.bookends), bookendText: bookendView(p, dir, g), stale: staleScenes(g, src) };
+    show: tidyShow(g.show), bookends: tidyBookends(g.bookends), bookendText: bookendView(p, dir, g), stale: staleScenes(g, src), aspect: g.aspect === "16:9" ? "16:9" : "9:16" };
 }
-export function setGraphic(p, dir, { scenes, layout, pip, cut, fx, source, shortId, bookends, clipsOff, show }) {
+export function setGraphic(p, dir, { scenes, layout, pip, cut, fx, source, shortId, bookends, clipsOff, show, aspect }) {
   const g = loadGraphic(dir);
+  if (ASPECTS.includes(aspect)) g.aspect = aspect;
   if (["whole", "clips", "short"].includes(source)) g.source = source;
   if (typeof shortId === "string") g.shortId = shortId;
   if (show && typeof show === "object") g.show = tidyShow({ ...tidyShow(g.show), ...show });
@@ -605,10 +632,14 @@ async function strapsFor(p, dir, g) {
 // Where the speaker's picture sits over the graphics ("Your own" and the cut-out), so the slides
 // keep their titles clear of it.
 function avoidBox(g, layout) {
+  const fr = frameOf(g, layout);
   const pip = layout === "custom" ? tidyPip(g.pip) : layout === "cutout" ? tidyCut(g.cut) : null;
-  if (!pip) return null;
-  const pw = even(1080 * pip.size), ph = even(pw / PIP_SHAPES[pip.shape]);
-  return { x: Math.round((1080 - pw) * pip.x), y: Math.round((1920 - ph) * pip.y), w: pw, h: ph };
+  const box = pip ? pipBox(pip, fr) : fr.land && layout === "inset" ? fr.speaker : null;
+  if (!box) return null;
+  if (fr.job.mode !== "panel") return box;
+  // in design units of the panel (the renderer draws it at least 1350 tall)
+  const k = Math.min(1, fr.job.width / 1080, fr.job.height / 1350);
+  return { x: box.x / k, y: box.y / k, w: box.w / k, h: box.h / k };
 }
 
 // Puts the event intro first (or refreshes it) from the event data, keeping the other scenes.
@@ -826,7 +857,8 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   const total = info.duration || p.duration;
   const fps = preview ? 15 : 30;
   const id = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}-${crypto.randomBytes(2).toString("hex")}`;
-  const out = path.join(gdir(dir), `${preview ? "preview" : "graphic"}-${layout}-${id}.mp4`);
+  const fr = frameOf(g, layout);
+  const out = path.join(gdir(dir), `${preview ? "preview" : "graphic"}-${layout}${fr.land ? "-169" : ""}-${id}.mp4`);
   const tmp = path.join(gdir(dir), `tmp-${id}.mp4`);
   fs.mkdirSync(gdir(dir), { recursive: true });
   onStop(() => [out, tmp].forEach((f) => fs.rmSync(f, { force: true })));
@@ -835,7 +867,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   update({ step: `Drawing ${g.scenes.length} scenes${preview ? " (quick preview)" : ""}…`, progress: 0.02 });
   await runPython(
     {
-      out: tmp, duration: total, fps, mode: layout === "split" ? "half" : layout === "inset" ? "inset" : "full",
+      out: tmp, duration: total, fps, ...fr.job,
       captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g), avoid: avoidBox(g, layout),
       crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
     },
@@ -845,19 +877,18 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   update({ step: `Putting it together: ${LAYOUTS[layout].toLowerCase()}…`, progress: 0.87 });
   const audio = info.hasAudio ? ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"] : [];
   const enc = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", preview ? "28" : "18", "-preset", preview ? "ultrafast" : "medium", "-r", String(fps)];
-  const scale = preview ? ",scale=540:-2" : "";
+  const scale = preview ? (fr.land ? ",scale=960:-2" : ",scale=540:-2") : "";
   let filter;
   const extra = [], cleanup = [];
   if (layout === "graphics") {
     filter = `[0:v]null${scale}[v]`;
   } else if (layout === "inset") {
-    const c = speakerCrop(info.width, info.height, 1, 0.05);
+    const c = speakerCrop(info.width, info.height, 1, 0.05), b = fr.speaker;
     const f = followFace(c, info.width, info.height, await faceTrack(p, dir, p.videoPath, total, update));
-    filter = `[1:v]crop=${c.w}:${c.h}:${f.x}:${f.y},scale=248:248,pad=256:256:4:4:white[s];[0:v][s]overlay=W-w-32:24:shortest=1${scale}[v]`;
+    filter = `[1:v]crop=${c.w}:${c.h}:${f.x}:${f.y},scale=${b.w - 8}:${b.h - 8},pad=${b.w}:${b.h}:4:4:white[s];[0:v][s]overlay=${b.x}:${b.y}:shortest=1${scale}[v]`;
   } else if (layout === "custom") {
     const pip = tidyPip(g.pip);
-    const pw = even(1080 * pip.size), ph = even(pw / PIP_SHAPES[pip.shape]);
-    const X = Math.round((1080 - pw) * pip.x), Y = Math.round((1920 - ph) * pip.y);
+    const { w: pw, h: ph, x: X, y: Y } = pipBox(pip, fr);
     const c = pipCrop(info.width, info.height, pw / ph, pip.zoom, pip.focusX, pip.focusY);
     const b = pip.border ? 6 : 0;
     const mask = path.join(gdir(dir), `tmp-${id}-mask.png`), edge = path.join(gdir(dir), `tmp-${id}-edge.png`);
@@ -870,19 +901,21 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
       (b ? `[0:v][3:v]overlay=${X - b}:${Y - b}:shortest=1[b0];[b0][s]` : `[0:v][s]`) +
       `overlay=${X}:${Y}:shortest=1,format=yuv420p${scale}[v]`;
   } else {
-    const c = speakerCrop(info.width, info.height, 1080 / 960, 0.12);
+    const b = fr.speaker, c = speakerCrop(info.width, info.height, b.w / b.h, 0.12);
     const f = followFace(c, info.width, info.height, await faceTrack(p, dir, p.videoPath, total, update));
-    filter = `[1:v]crop=${c.w}:${c.h}:${f.x}:${f.y},scale=1080:960,setsar=1[s];[s][0:v]vstack=inputs=2:shortest=1${scale}[v]`;
+    filter = `[1:v]crop=${c.w}:${c.h}:${f.x}:${f.y},scale=${b.w}:${b.h},setsar=1[s];[s][0:v]${fr.land ? "hstack" : "vstack"}=inputs=2:shortest=1${scale}[v]`;
   }
   await run("ffmpeg", ["-y", "-v", "error", "-i", tmp, "-i", p.videoPath, ...extra, "-filter_complex", filter, "-map", "[v]", ...audio, ...enc, "-shortest", "-movflags", "+faststart", out]);
   [tmp, ...cleanup].forEach((f) => fs.rmSync(f, { force: true }));
   await addBookends(out, p, dir, g, preview, update);
 
   const fresh = loadGraphic(dir);
-  const r = { id, layout, preview, file: path.basename(out), createdAt: new Date().toISOString(), from: sourceLabel(p) };
-  // one preview per layout is kept (the newest); final renders are all kept
-  if (preview) for (const old of (fresh.renders || []).filter((x) => x.preview && x.layout === layout)) fs.rmSync(path.join(gdir(dir), old.file), { force: true });
-  fresh.renders = [r, ...(fresh.renders || []).filter((x) => !(preview && x.preview && x.layout === layout))];
+  const aspect = fr.land ? "16:9" : "9:16";
+  const r = { id, layout, aspect, preview, file: path.basename(out), createdAt: new Date().toISOString(), from: sourceLabel(p) };
+  // one preview per layout and shape is kept (the newest); final renders are all kept
+  const same = (x) => x.preview && x.layout === layout && (x.aspect || "9:16") === aspect;
+  if (preview) for (const old of (fresh.renders || []).filter(same)) fs.rmSync(path.join(gdir(dir), old.file), { force: true });
+  fresh.renders = [r, ...(fresh.renders || []).filter((x) => !(preview && same(x)))];
   fresh.layout = layout;
   saveGraphic(dir, fresh);
   update({ step: preview ? "Preview ready" : "Video ready", progress: 1 });
@@ -893,10 +926,9 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
 // The Graphic video as an editable Concat project, in <project>/concat/<name>: the scenes as one
 // clip (drawn without captions), the speaker's video on the lane above it, placed as the layout
 // puts it (and carrying the sound), and the captions as Concat captions you can edit or restyle.
-const FW = 1080, FH = 1920;
 
 // clip_transform/crop values that put source rect c (of a w x h video) into box (x, y, bw, bh)
-function placeIn(c, w, h, box) {
+function placeIn(c, w, h, box, FW, FH) {
   const crop = { left: c.x / w, top: c.y / h, right: (w - c.x - c.w) / w, bottom: (h - c.y - c.h) / h };
   const aspect = c.w / c.h;
   const fitW = aspect > FW / FH ? FW : FH * aspect;
@@ -933,7 +965,8 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
   const half = layout === "split";
   const photos = await speakerPhotos(p, dir, g.scenes);
   update({ step: `Drawing ${g.scenes.length} scenes for Concat…`, progress: from });
-  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g), avoid: avoidBox(g, layout), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
+  const fr = frameOf(g, layout), FW = fr.W, FH = fr.H;
+  await runPython({ out: gfx, duration: total, fps: 30, ...fr.job, captions: [], logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g), avoid: avoidBox(g, layout), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
 
   // 2. the Concat project
   update({ step: "Building the Concat project…", progress: to - (to - from) * 0.1 });
@@ -946,7 +979,7 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
     const mg = (await cc.call("media_import", { path: folder, file: gfx })).createdId;
     const mv = (await cc.call("media_import", { path: folder, file: p.videoPath })).createdId;
     const cg = (await cc.call("clip_add", { path: folder, mediaId: mg, trackId: bottom, start: 0 })).createdId;
-    if (half) await cc.call("clip_transform", { path: folder, clipId: cg, scale: 1, offsetY: 0.25 });
+    if (half) await cc.call("clip_transform", { path: folder, clipId: cg, scale: 1, ...(fr.land ? { offsetX: 0.25 } : { offsetY: 0.25 }) });
     const cv = (await cc.call("clip_add", { path: folder, mediaId: mv, trackId: above, start: 0 })).createdId;
 
     // the speaker, as the layout places them
@@ -956,23 +989,20 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
       const tr = (await faceTrack(p, dir, p.videoPath, total, update)).filter((x) => x.face).sort((a, b) => b.t1 - b.t0 - (a.t1 - a.t0));
       return tr.length ? { ...c, ...onFace(c, info.width, info.height, tr[0].face) } : c;
     };
-    const boxOf = (pip) => {
-      const pw = even(FW * pip.size), ph = even(pw / PIP_SHAPES[pip.shape]);
-      return { x: Math.round((FW - pw) * pip.x), y: Math.round((FH - ph) * pip.y), w: pw, h: ph };
-    };
+    const boxOf = (pip) => pipBox(pip, fr);
     if (layout === "graphics") {
       await cc.call("clip_update", { path: folder, clipId: cv, patch: { opacity: 0 } }); // heard, not seen
     } else if (layout === "inset") {
-      place = placeIn(await faceCrop(speakerCrop(info.width, info.height, 1, 0.05)), info.width, info.height, { x: FW - 248 - 36, y: 28, w: 248, h: 248 });
+      place = placeIn(await faceCrop(speakerCrop(info.width, info.height, 1, 0.05)), info.width, info.height, fr.speaker, FW, FH);
     } else if (layout === "split") {
-      place = placeIn(await faceCrop(speakerCrop(info.width, info.height, FW / 960, 0.12)), info.width, info.height, { x: 0, y: 0, w: FW, h: 960 });
+      place = placeIn(await faceCrop(speakerCrop(info.width, info.height, fr.speaker.w / fr.speaker.h, 0.12)), info.width, info.height, fr.speaker, FW, FH);
     } else if (layout === "cutout") {
       const cut = tidyCut(g.cut), box = boxOf(cut);
-      place = placeIn(pipCrop(info.width, info.height, box.w / box.h, cut.zoom, cut.focusX, cut.focusY), info.width, info.height, box);
+      place = placeIn(pipCrop(info.width, info.height, box.w / box.h, cut.zoom, cut.focusX, cut.focusY), info.width, info.height, box, FW, FH);
       await cc.call("edit_apply", { path: folder, command: { op: "setClipCutout", clipId: cv, cutout: { mode: "auto", subject: "person", feather: 0.01, strokes: [] } } });
     } else {
       const pip = tidyPip(g.pip), box = boxOf(pip);
-      place = placeIn(pipCrop(info.width, info.height, box.w / box.h, pip.zoom, pip.focusX, pip.focusY), info.width, info.height, box);
+      place = placeIn(pipCrop(info.width, info.height, box.w / box.h, pip.zoom, pip.focusX, pip.focusY), info.width, info.height, box, FW, FH);
       if (pip.shape === "circle") mask = { shape: "circle", roundness: 0 };
       else if (pip.shape !== "square") mask = { shape: "rectangle", roundness: 0.24 };
     }
@@ -997,7 +1027,7 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
   } finally {
     cc.close();
   }
-  return { id, layout, folder, gfx };
+  return { id, layout, folder, gfx, land: fr.land };
 }
 
 function checkFresh(p, g, dir) {
@@ -1024,14 +1054,14 @@ export async function exportToConcat(p, dir, update) {
 async function renderWithConcat(p, dir, g, { preview }, update) {
   const m = concatModels();
   if (g.layout === "cutout" && !m.cutout) update({ log: "Concat's cut-out model isn't downloaded (Concat › Settings): the speaker keeps their background." });
-  const { id, layout, folder, gfx } = await buildConcatProject(p, dir, g, update, { tag: preview ? "Preview" : "Render", from: 0.02, to: 0.55 });
-  const out = path.join(gdir(dir), `${preview ? "preview" : "graphic"}-${layout}-${id}.mp4`);
+  const { id, layout, folder, gfx, land } = await buildConcatProject(p, dir, g, update, { tag: preview ? "Preview" : "Render", from: 0.02, to: 0.55 });
+  const out = path.join(gdir(dir), `${preview ? "preview" : "graphic"}-${layout}${land ? "-169" : ""}-${id}.mp4`);
   onStop(() => fs.rmSync(out, { force: true }));
   update({ step: `Concat is making the ${preview ? "preview" : "video"}${layout === "cutout" ? " (cutting the speaker out)" : ""}${g.fx?.voice ? " (cleaning the voice)" : ""}…`, progress: 0.56 });
   const cc = await concatSession();
   try {
     await cc.call("project_open", { path: folder });
-    const job = await cc.call("export_start", { path: folder, output: out, ...(preview ? { width: 540, height: 960, crf: 28, preset: "ultrafast" } : { crf: 18, preset: "medium" }) });
+    const job = await cc.call("export_start", { path: folder, output: out, ...(preview ? { width: land ? 960 : 540, height: land ? 540 : 960, crf: 28, preset: "ultrafast" } : { crf: 18, preset: "medium" }) });
     const jid = job.job || job.id;
     for (;;) {
       const st = await cc.call("export_wait", { job: jid, timeoutSeconds: 20 });
@@ -1048,9 +1078,11 @@ async function renderWithConcat(p, dir, g, { preview }, update) {
   fs.rmSync(gfx, { force: true });
   await addBookends(out, p, dir, g, preview, update);
   const fresh = loadGraphic(dir);
-  const r = { id, layout, preview, file: path.basename(out), createdAt: new Date().toISOString(), from: sourceLabel(p), concat: true, voice: !!g.fx?.voice };
-  if (preview) for (const old of (fresh.renders || []).filter((x) => x.preview && x.layout === layout)) fs.rmSync(path.join(gdir(dir), old.file), { force: true });
-  fresh.renders = [r, ...(fresh.renders || []).filter((x) => !(preview && x.preview && x.layout === layout))];
+  const aspect = land ? "16:9" : "9:16";
+  const r = { id, layout, aspect, preview, file: path.basename(out), createdAt: new Date().toISOString(), from: sourceLabel(p), concat: true, voice: !!g.fx?.voice };
+  const same = (x) => x.preview && x.layout === layout && (x.aspect || "9:16") === aspect;
+  if (preview) for (const old of (fresh.renders || []).filter(same)) fs.rmSync(path.join(gdir(dir), old.file), { force: true });
+  fresh.renders = [r, ...(fresh.renders || []).filter((x) => !(preview && same(x)))];
   fresh.layout = layout;
   saveGraphic(dir, fresh);
   update({ step: preview ? "Preview ready" : "Video ready", progress: 1 });

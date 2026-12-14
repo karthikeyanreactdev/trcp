@@ -47,11 +47,11 @@ function Opt({ on, onChange, name, desc, disabled }) {
   );
 }
 
-function PipPreview({ id, pip, cutout = false, src = "" }) {
+function PipPreview({ id, pip, cutout = false, src = "", land = false }) {
   const [nat, setNat] = useState(null);
-  const PW = 216, PH = 384;
+  const PW = land ? 384 : 216, PH = land ? 216 : 384;
   const aspect = PIP_SHAPES[pip.shape]?.[1] || 1;
-  const bw = PW * pip.size, bh = bw / aspect;
+  const bw = Math.min(PW, PH) * pip.size, bh = Math.min(PH, bw / aspect);
   const left = (PW - bw) * pip.x, top = (PH - bh) * pip.y;
   let vid = null;
   if (nat) {
@@ -189,6 +189,10 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
     const bookends = { ...g.bookends, ...patch };
     setG((cur) => ({ ...cur, bookends }));
     save({ bookends });
+  };
+  const setAspect = (aspect) => {
+    setG((cur) => ({ ...cur, aspect }));
+    save({ aspect });
   };
   const setLayout = (layout) => {
     setG((cur) => ({ ...cur, layout }));
@@ -542,8 +546,13 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
       <section className="card chstep">
         <div className="chstephead">
           <h3><span className="snum">2</span> Layout</h3>
+          <div className="seg g5aspect" role="radiogroup" aria-label="Video shape">
+            {[["9:16", "9:16 Portrait", "Phones: Shorts, Reels, TikTok"], ["16:9", "16:9 Landscape", "YouTube, slides, screens"]].map(([v, l, h]) => (
+              <button key={v} role="radio" aria-checked={(g.aspect || "9:16") === v} className={(g.aspect || "9:16") === v ? "on" : ""} onClick={() => setAspect(v)} disabled={locked} title={h}>{l}</button>
+            ))}
+          </div>
         </div>
-        <div className="g5layouts" role="radiogroup">
+        <div className={`g5layouts${g.aspect === "16:9" ? " land" : ""}`} role="radiogroup">
           {Object.entries(LAYOUT_INFO).map(([v, l]) => (
             <button key={v} role="radio" aria-checked={g.layout === v} className={`g5layout${g.layout === v ? " on" : ""}`} onClick={() => setLayout(v)} disabled={locked}>
               <LayoutThumb kind={v} />
@@ -559,7 +568,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           if (!pl) return null;
           return (
           <div className="g5pip">
-            <PipPreview id={id} pip={pl} cutout={key === "cut"} src={g.source?.url || ""} />
+            <PipPreview id={id} pip={pl} cutout={key === "cut"} src={g.source?.url || ""} land={g.aspect === "16:9"} />
             <div className="g5pipctl">
               {key === "cut" && (
                 <p className={`hint${g.concatInstalled && g.concatModels?.cutout ? "" : " warn"}`}>
@@ -611,7 +620,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
       <section className="card chstep">
         <div className="chstephead">
           <h3><span className="snum">3</span> Preview, then make it</h3>
-          <span className="hint">The preview is quick and small (540p, 15 fps). The final video is 1080×1920 at 30 fps.</span>
+          <span className="hint">The preview is quick and small (540p, 15 fps). The final video is {g.aspect === "16:9" ? "1920×1080" : "1080×1920"} at 30 fps.</span>
         </div>
         <div className="g5opts">
           <div className="g5optgroup">
@@ -674,7 +683,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                         <button className={`iconbtn ${on ? "playing" : ""}`} onClick={() => play(r)} title={on ? "Pause" : "Play this video in the player"} aria-label={on ? "Pause" : "Play this video"}><Icon name={on ? "pause" : "play"} /></button>
                       ); })()}
                       <span className={`g5tag ${r.preview ? "" : "final"}`}>{r.preview ? "Preview" : "Final"}</span>
-                      <span className="g5rname">{LAYOUT_INFO[r.layout]?.label || r.layout}{r.from && <small className="muted"> · {r.from}</small>}</span>
+                      <span className="g5rname">{LAYOUT_INFO[r.layout]?.label || r.layout} · {r.aspect || "9:16"}{r.from && <small className="muted"> · {r.from}</small>}</span>
                       <small className="muted">{new Date(r.createdAt).toLocaleString()}</small>
                       <a className="iconbtn" href={`${g.base}${r.file}`} download title="Download"><Icon name="download" /></a>
                       <button className="iconbtn danger" onClick={() => delRender(r)} disabled={locked} title="Delete"><Icon name="trash" /></button>

@@ -160,3 +160,9 @@
 .g5beatcount { font-size: 11px; color: var(--muted); white-space: nowrap; }
 .g5type.t-live { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--accent); }
 .g5radio { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
+/* the video's shape */
+.g5aspect { display: inline-flex; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; margin-left: auto; }
+.g5aspect button { border: 0; border-radius: 0; background: transparent; color: inherit; padding: 5px 12px; font-size: 12px; }
+.g5aspect button + button { border-left: 1px solid var(--line); }
+.g5aspect button.on { background: var(--accent); color: #fff; }
+.g5layouts.land .g5thumb { width: 82px; height: 46px; flex-direction: row; }
