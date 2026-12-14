@@ -166,3 +166,4 @@
 .g5aspect button + button { border-left: 1px solid var(--line); }
 .g5aspect button.on { background: var(--accent); color: #fff; }
 .g5layouts.land .g5thumb { width: 82px; height: 46px; flex-direction: row; }
+.g5slider.stuck input { opacity: 0.35; }

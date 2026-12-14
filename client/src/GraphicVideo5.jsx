@@ -47,7 +47,18 @@ function Opt({ on, onChange, name, desc, disabled }) {
   );
 }
 
-function PipPreview({ id, pip, cutout = false, src = "", land = false }) {
+// How much of the video the picture shows at this shape and zoom, and so how far it can be aimed
+// (0 = it already shows the whole width / height: aiming that way does nothing).
+export function aimRoom(nat, pip) {
+  if (!nat) return { x: 1, y: 1 };
+  const aspect = PIP_SHAPES[pip.shape]?.[1] || 1;
+  let cw = nat.w, ch = nat.w / aspect;
+  if (ch > nat.h) { ch = nat.h; cw = nat.h * aspect; }
+  cw /= pip.zoom; ch /= pip.zoom;
+  return { x: Math.max(0, 1 - cw / nat.w), y: Math.max(0, 1 - ch / nat.h) };
+}
+
+function PipPreview({ id, pip, cutout = false, src = "", land = false, onSize }) {
   const [nat, setNat] = useState(null);
   const PW = land ? 384 : 216, PH = land ? 216 : 384;
   const aspect = PIP_SHAPES[pip.shape]?.[1] || 1;
@@ -68,7 +79,7 @@ function PipPreview({ id, pip, cutout = false, src = "", land = false }) {
       <span className="g5gfx"><i /><i /><i /></span>
       <div className={`g5pipbox${cutout ? " g5cutbox" : ""}`} style={{ left, top, width: bw, height: bh, borderRadius: cutout ? 0 : radius, outline: pip.border && !cutout ? "2px solid #fff" : "none" }}>
         <video key={src || "whole"} src={`${src || `/api/shorts5/${id}/video`}#t=${src ? 5 : 20}`} muted playsInline preload="metadata" style={vid || { width: "100%" }}
-          onLoadedMetadata={(e) => setNat({ w: e.target.videoWidth, h: e.target.videoHeight })}
+          onLoadedMetadata={(e) => { const n = { w: e.target.videoWidth, h: e.target.videoHeight }; setNat(n); onSize?.(n); }}
           onMouseEnter={(e) => e.target.play().catch(() => {})} onMouseLeave={(e) => e.target.pause()} />
       </div>
     </div>
@@ -102,6 +113,7 @@ function LayoutThumb({ kind }) {
 }
 
 export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, setNotice, outerBusy }) {
+  const [vidSize, setVidSize] = useState(null); // the source video's size, for how far the picture can be aimed
   const [g, setG] = useState(null);
   const [playing, setPlaying] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false); // is the player running right now
@@ -568,7 +580,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           if (!pl) return null;
           return (
           <div className="g5pip">
-            <PipPreview id={id} pip={pl} cutout={key === "cut"} src={g.source?.url || ""} land={g.aspect === "16:9"} />
+            <PipPreview id={id} pip={pl} cutout={key === "cut"} src={g.source?.url || ""} land={g.aspect === "16:9"} onSize={setVidSize} />
             <div className="g5pipctl">
               {key === "cut" && (
                 <p className={`hint${g.concatInstalled && g.concatModels?.cutout ? "" : " warn"}`}>
@@ -599,12 +611,17 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                 ["zoom", "Zoom into the video", 1, 3, (v) => `${v.toFixed(1)}×`],
                 ["focusX", "Aim left ↔ right", 0, 1, (v) => `${Math.round(v * 100)}%`],
                 ["focusY", "Aim up ↕ down", 0, 1, (v) => `${Math.round(v * 100)}%`],
-              ].map(([k, label, min, max, show]) => (
-                <label key={k} className="field g5slider">
-                  <span>{label} <em>{show(pl[k])}</em></span>
-                  <input type="range" min={min} max={max} step="0.01" value={pl[k]} onChange={(e) => setPip({ [k]: Number(e.target.value) })} disabled={locked} />
-                </label>
-              ))}
+              ].map(([k, label, min, max, show]) => {
+                const room = aimRoom(vidSize, pl);
+                const stuck = (k === "focusX" && room.x < 0.01) || (k === "focusY" && room.y < 0.01);
+                return (
+                  <label key={k} className={`field g5slider${stuck ? " stuck" : ""}`}>
+                    <span>{label} <em>{stuck ? "nothing to aim at" : show(pl[k])}</em></span>
+                    <input type="range" min={min} max={max} step="0.01" value={pl[k]} onChange={(e) => setPip({ [k]: Number(e.target.value) })} disabled={locked || stuck} />
+                    {stuck && <small className="hint">The picture already shows the video's whole {k === "focusX" ? "width" : "height"}. Zoom in{k === "focusX" ? " or pick a wider shape" : ""} to aim {k === "focusX" ? "left or right" : "up or down"}.</small>}
+                  </label>
+                );
+              })}
               {key === "pip" && (
                 <label className="row">
                   <input type="checkbox" checked={pl.border} onChange={(e) => setPip({ border: e.target.checked })} disabled={locked} /> White edge
