@@ -167,6 +167,8 @@ export const DEFAULT_LOOK = {
   faceId: true,
   // the music starts where its beats fall on the most cuts (beats.py)
   beatSync: true,
+  // every cut on a beat: the part before a cut runs up to one beat longer
+  cutOnBeat: false,
 };
 
 // a picture a card uses: a file in the project (never outside it), or a link / data URL as is
@@ -1245,6 +1247,7 @@ export function tidyShort(short = {}, total = Infinity) {
   look.calmCamera = look.calmCamera !== false;
   look.faceId = look.faceId !== false;
   look.beatSync = look.beatSync !== false;
+  look.cutOnBeat = look.cutOnBeat === true;
   if (!["speaker", "full", "crop", "split"].includes(look.framing)) look.framing = "speaker";
   if (!["auto", "minimal", "wire", "red", "business", "corporate", "terminal", "exec", "doc", "kinetic"].includes(look.strapStyle)) look.strapStyle = "auto";
   if (!["every", "change"].includes(look.strapWhen)) look.strapWhen = "every";
@@ -2644,7 +2647,10 @@ async function renderClipPiece({ video, info, it, W, H, look, track, out, framin
   const fin = it.seg.cont ? "" : "fade=t=in:st=0:d=0.12,";
   const fout = it.seg.more ? "" : `fade=t=out:st=${Math.max(0, dur - 0.12).toFixed(3)}:d=0.12,`;
   const ain = it.seg.cont ? 0.03 : 0.08;
-  const aout = it.seg.more ? 0.03 : 0.15;
+  // held to land the cut on a beat: the picture runs on, the sound fades where the clip ended
+  const hold = it.hold || 0;
+  const aout = hold ? Math.min(0.25, hold) : it.seg.more ? 0.03 : 0.15;
+  const aoutAt = Math.max(0, hold ? dur - hold : dur - aout);
   const fadeV = `[v]${grade ? `${grade},` : ""}${fin}${fout}null[vo]`;
   f.push(fadeV);
   const lift = gain ? `,volume=${gain.toFixed(2)}dB` : "";
@@ -2656,9 +2662,9 @@ async function renderClipPiece({ video, info, it, W, H, look, track, out, framin
     f.push(`${clipA},volume='if(lt(t,${v.toFixed(3)}),${lo},min(1,${lo}+(1-${lo})*(t-${v.toFixed(3)})/0.6))':eval=frame,apad[ca]`);
     const vo = voiceGain === null ? "volume=1.5" : `volume=${voiceGain.toFixed(2)}dB`;
     f.push(`[1:a]aresample=48000,aformat=channel_layouts=stereo,${vo},adelay=100|100,apad[va]`);
-    f.push(`[ca][va]amix=inputs=2:duration=longest:normalize=0,afade=t=in:st=0:d=${ain},afade=t=out:st=${Math.max(0, dur - aout).toFixed(3)}:d=${aout}[ao]`);
+    f.push(`[ca][va]amix=inputs=2:duration=longest:normalize=0,afade=t=in:st=0:d=${ain},afade=t=out:st=${aoutAt.toFixed(3)}:d=${aout}[ao]`);
   } else {
-    f.push(`${clipA},apad,afade=t=in:st=0:d=${ain},afade=t=out:st=${Math.max(0, dur - aout).toFixed(3)}:d=${aout}[ao]`);
+    f.push(`${clipA},apad,afade=t=in:st=0:d=${ain},afade=t=out:st=${aoutAt.toFixed(3)}:d=${aout}[ao]`);
   }
   args.push("-filter_complex", f.join(";"), "-map", "[vo]", "-map", "[ao]", "-t", dur.toFixed(3), ...PIECE_ENCODE, out);
   await run("ffmpeg", args);
@@ -3237,6 +3243,28 @@ async function musicBeat(file) {
   return b && b.period > 0.25 && b.strength >= 0.3 ? b : null;
 }
 
+// Moves every cut later to the next beat (period seconds apart, the first at 0) by holding the
+// part before it; parts of one scene (pauses taken out) play as one. Lengths stay whole frames.
+export function holdToBeats(plan, period, fps = 30) {
+  let shift = 0;
+  let cuts = 0;
+  for (let k = 0; k < plan.length; k++) {
+    const it = plan[k];
+    it.t0 += shift;
+    it.t1 += shift;
+    const next = plan[k + 1];
+    if (!next || (next.tightOf || next) === (it.tightOf || it)) continue;
+    const d = Math.round((Math.ceil(it.t1 / period - 1e-6) * period - it.t1) * fps) / fps;
+    if (d > 0) {
+      it.t1 += d;
+      it.hold = (it.hold || 0) + d;
+      shift += d;
+    }
+    cuts += 1;
+  }
+  return { cuts, added: shift };
+}
+
 // Where the picture cuts in the finished Short: the starts of its parts, except a scene's own
 // pieces (pauses taken out) which play as one.
 export function cutTimes(plan) {
@@ -3575,6 +3603,19 @@ export async function renderShort(p, dir, update, opts = {}) {
     t += len;
     if (it.kind === "clip") it.cues = cues.filter((c) => c.end > it.seg.start && c.start < it.seg.start + len);
   }
+  // Every cut on a beat of the music: the music starts on a beat, and the part before each cut
+  // runs up to one beat longer (a clip's picture runs on while its sound fades where it ended)
+  let earlyMusic = null;
+  let beatGrid = null;
+  if (look.music && look.musicVolume > 0 && look.cutOnBeat) {
+    const est = plan.reduce((a, it) => a + (it.t1 - it.t0), 0);
+    earlyMusic = await musicTrack({ look, st, dir, work, seconds: est + plan.length * 1.2 + 3 });
+    beatGrid = earlyMusic && (await musicBeat(earlyMusic.file));
+    if (beatGrid) {
+      const r = holdToBeats(plan, beatGrid.period);
+      update({ log: `Every cut on a beat (${Math.round(60 / beatGrid.period)} BPM): ${r.cuts} cut(s), ${r.added.toFixed(1)} s longer in all.` });
+    } else update({ log: "The music has no clear beat: cuts stay where they are." });
+  }
 
   // 2. Where the speaker is in each clip.
   const clipsInPlan = plan.filter((it) => it.kind === "clip");
@@ -3752,7 +3793,7 @@ export async function renderShort(p, dir, update, opts = {}) {
       const grade = gradeFilter(st);
       const key = {
         code: codeStamp(path.join(ROOT, "server", "shorts5.js"), path.join(ROOT, "server", "graphics5.js")),
-        video: fileStamp(p.videoPath), start: it.seg.start, dur: +(it.t1 - it.t0).toFixed(6), cont: !!it.seg.cont, more: !!it.seg.more,
+        video: fileStamp(p.videoPath), start: it.seg.start, dur: +(it.t1 - it.t0).toFixed(6), hold: it.hold || 0, cont: !!it.seg.cont, more: !!it.seg.more,
         voice: it.voiceWav ? await fileHash(it.voiceWav) : null, voiceDur: it.voiceDur || 0,
         W, H, framing, zoom: look.zoom, underVoice: look.underVoice, track: track || null, grade, gain, voiceGain, audio: info.hasAudio,
       };
@@ -3835,7 +3876,7 @@ export async function renderShort(p, dir, update, opts = {}) {
   f.push(`[${v}]${assF}[v]`);
   // background music, ducked under speech and voice-overs
   let a = "[ja]";
-  const music = look.music && look.musicVolume > 0 ? await musicTrack({ look, st, dir, work, seconds: total }) : "";
+  const music = look.music && look.musicVolume > 0 ? earlyMusic || (await musicTrack({ look, st, dir, work, seconds: total })) : "";
   if (music) {
     update({ step: "Mixing the music", progress: 0.95 });
     const mi = args.filter((x) => x === "-i").length;
@@ -3854,7 +3895,8 @@ export async function renderShort(p, dir, update, opts = {}) {
     f.push(`[ja]asplit[sp][sc]`);
     // start the music where its beats land on the cuts
     let from = 0;
-    if (look.beatSync) {
+    if (beatGrid) from = beatGrid.phase; // the cuts were moved onto the beats: the first beat at 0
+    else if (look.beatSync) {
       const beat = await musicBeat(music.file);
       if (beat) {
         const cuts = cutTimes(plan);

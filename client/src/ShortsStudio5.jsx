@@ -2475,6 +2475,7 @@ function Graphics({ id, p, short, setShort, look, setLook, upload, assetUrl, flu
               <input type="range" min={0.05} max={1} step={0.05} value={look.musicVolume ?? 0.35} onChange={(e) => setLook("musicVolume", Number(e.target.value))} />
             </div>
             <label className="check tight"><input type="checkbox" checked={look.beatSync !== false} onChange={(e) => setLook("beatSync", e.target.checked)} /> Start the music so its beats fall on the cuts</label>
+            <label className="check tight"><input type="checkbox" checked={look.cutOnBeat === true} onChange={(e) => setLook("cutOnBeat", e.target.checked)} /> Every cut on a beat (each part runs up to one beat longer)</label>
           </div>
         )}
       </div>

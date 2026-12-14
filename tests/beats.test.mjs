@@ -40,3 +40,28 @@ test("beats.py finds the tempo and beat of a made music bed", () => {
   assert.ok(d < 0.035, `phase ${r.phase}`);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("every cut moved onto the next beat; pieces of one scene stay together", async () => {
+  const { holdToBeats } = await import("../server/shorts5.js");
+  const head = { kind: "clip", t0: 0, t1: 2.1 };
+  const piece = { kind: "clip", t0: 2.1, t1: 3.3, tightOf: head };
+  const plan = [{ kind: "opener", t0: 0, t1: 1.3 }, head, piece, { kind: "clip", t0: 3.3, t1: 6 }, { kind: "closer", t0: 6, t1: 8 }];
+  // timeline from 0: shift the made-up times so they follow on
+  let t = 0;
+  for (const it of plan) {
+    const len = it.t1 - it.t0;
+    it.t0 = t;
+    it.t1 = t + len;
+    t += len;
+  }
+  const P = 0.5;
+  const r = holdToBeats(plan, P);
+  assert.equal(r.cuts, 3); // opener|scene, scene|clip, clip|closer (not inside the scene)
+  for (const k of [1, 3, 4]) {
+    const d = plan[k].t0 / P - Math.round(plan[k].t0 / P);
+    assert.ok(Math.abs(d * P) < 0.02, `part ${k} starts at ${plan[k].t0}`);
+  }
+  assert.equal(piece.t0, head.t1, "the scene's pieces still follow on");
+  assert.ok(!head.hold && piece.hold > 0, "the last piece of the scene holds");
+  for (let k = 1; k < plan.length; k++) assert.ok(Math.abs(plan[k].t0 - plan[k - 1].t1) < 1e-9);
+});
