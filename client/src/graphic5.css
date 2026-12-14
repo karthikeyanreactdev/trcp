@@ -116,3 +116,31 @@
 
 .g5playing { display: grid; gap: 6px; }
 .g5render.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+
+/* step 3: switches in two groups, the buttons, then the player beside the list of videos */
+.g5opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; margin: 4px 0 14px; }
+.g5optgroup { display: grid; gap: 2px; align-content: start; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--field); }
+.g5optlabel { font: 600 10.5px/1.4 var(--sans); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); padding: 2px 8px 6px; }
+.g5opt { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 10px; align-items: start; padding: 7px 8px; border-radius: 4px; cursor: pointer; font-weight: 400; }
+.g5opt:hover { background: var(--card); }
+.g5opt.dis { opacity: 0.55; cursor: not-allowed; }
+.g5opt input[type="checkbox"] { width: 16px; height: 16px; min-width: 0; flex: none; margin: 1px 0 0; }
+.g5opt b { display: block; font: 600 12.5px/1.35 var(--sans); color: var(--text); }
+.g5opt small { display: block; font-size: 11.5px; line-height: 1.4; color: var(--muted); margin-top: 1px; }
+.g5optgroup > .hint { margin: 4px 8px 2px; }
+.g5actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.g5actions .grow { flex: 1; }
+.g5acthint { margin: 6px 0 0 !important; }
+.g5out { display: grid; grid-template-columns: minmax(200px, 280px) minmax(0, 1fr); gap: 16px; margin-top: 16px; align-items: start; }
+.g5out .g5playing video { width: 100%; aspect-ratio: 9 / 16; background: #000; border-radius: 6px; display: block; }
+.g5list { display: grid; gap: 4px; align-content: start; }
+.g5list .g5optlabel { padding-left: 2px; }
+.g5list .g5optlabel:not(:first-child) { margin-top: 10px; }
+.g5list .g5render { display: grid; grid-template-columns: 30px 62px minmax(0, 1fr) auto 30px 30px; gap: 8px; align-items: center; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--field); }
+.g5list .g5render.on { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.g5list .g5render .iconbtn { justify-self: center; }
+.g5list .g5render .ghost.sm { grid-column: span 2; justify-self: end; }
+.g5tag { justify-self: start; font: 600 10.5px/1 var(--sans); letter-spacing: 0.04em; text-transform: uppercase; padding: 4px 6px; border-radius: 3px; background: var(--card); border: 1px solid var(--line-strong); color: var(--muted); }
+.g5tag.final { color: var(--ok); border-color: var(--ok); background: var(--ok-bg); }
+.g5rname { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 760px) { .g5out { grid-template-columns: 1fr; } }

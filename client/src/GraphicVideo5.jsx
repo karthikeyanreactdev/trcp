@@ -35,6 +35,16 @@ const PIP_PRESETS = {
 // A live picture of "Your own": the phone frame with the speaker's video placed and cropped as
 // it will be in the video (same maths as the server's pipCrop).
 
+// One switch: a checkbox with its name and a short line under it.
+function Opt({ on, onChange, name, desc, disabled }) {
+  return (
+    <label className={`g5opt ${disabled ? "dis" : ""}`}>
+      <input type="checkbox" checked={on} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+      <span><b>{name}</b>{desc && <small>{desc}</small>}</span>
+    </label>
+  );
+}
+
 function PipPreview({ id, pip, cutout = false, src = "" }) {
   const [nat, setNat] = useState(null);
   const PW = 216, PH = 384;
@@ -505,83 +515,82 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           <h3><span className="snum">3</span> Preview, then make it</h3>
           <span className="hint">The preview is quick and small (540p, 15 fps). The final video is 1080×1920 at 30 fps.</span>
         </div>
-        <div className="g5bookends">
-          <label className="row g5fx">
-            <input type="checkbox" checked={!!g.show?.speakers} disabled={locked} onChange={(e) => setShow({ speakers: e.target.checked })} />
-            <span><b>Speakers card</b> <span className="muted">— the speakers' photos and names on the event intro. Off: the intro shows just the event logo, date and session title.</span></span>
-          </label>
-          <label className="row g5fx">
-            <input type="checkbox" checked={g.show?.straps !== false} disabled={locked} onChange={(e) => setShow({ straps: e.target.checked })} />
-            <span><b>Name straps</b> <span className="muted">— who's speaking, at the bottom of a scene.</span></span>
-          </label>
-          {[["opener", "Opener"], ["closer", "Closer"]].map(([k, name]) => {
-            const t = g.bookendText?.[k] || {};
-            return (
-              <label key={k} className="row g5fx">
-                <input type="checkbox" checked={g.bookends?.[k] !== false} disabled={locked} onChange={(e) => setBookends({ [k]: e.target.checked })} />
-                <span>
-                  <b>{name}</b> <span className="muted">— {k === "opener" ? "3.5 s before the video" : "3 s at the end"}, in the graphic style: {[t.logo && (k === "opener" ? "event logo" : "end logo"), t.kicker, t.title && `"${t.title}"`, t.sub].filter(Boolean).join(" · ")}</span>
-                </span>
-              </label>
-            );
-          })}
-          <span className="hint">The words and logos come from the Style step (opener headline, dateline, event, end text, logos). Change them there.</span>
+        <div className="g5opts">
+          <div className="g5optgroup">
+            <div className="g5optlabel">In the video</div>
+            {[["opener", "Opener"], ["closer", "Closer"]].map(([k, name]) => {
+              const t = g.bookendText?.[k] || {};
+              return (
+                <Opt key={k} on={g.bookends?.[k] !== false} disabled={locked} onChange={(v) => setBookends({ [k]: v })} name={name}
+                  desc={`${k === "opener" ? "3.5 s before the video" : "3 s at the end"}: ${[t.logo && (k === "opener" ? "event logo" : "end logo"), t.kicker, t.title && `"${t.title}"`, t.sub].filter(Boolean).join(" · ")}`} />
+              );
+            })}
+            <Opt on={!!g.show?.speakers} disabled={locked} onChange={(v) => setShow({ speakers: v })} name="Speakers card" desc="The speakers' photos and names on the event intro. Off: just the event logo, date and session title." />
+            <Opt on={g.show?.straps !== false} disabled={locked} onChange={(v) => setShow({ straps: v })} name="Name straps" desc="Who's speaking, at the bottom of a scene." />
+            <p className="hint">The opener's and closer's words and logos come from the Style step.</p>
+          </div>
+          <div className="g5optgroup">
+            <div className="g5optlabel">Sound</div>
+            <Opt on={!!g.fx?.voice} disabled={locked || !g.concatInstalled} onChange={(v) => setFx({ voice: v })} name="Clean the voice" desc="Concat takes out background noise, makes the voice clearer and evens out the loudness." />
+            {g.needsConcat && <p className="hint">{g.layout === "cutout" && g.fx?.voice ? "The cut-out and the clean voice" : g.layout === "cutout" ? "The cut-out" : "The clean voice"} need Concat, so Concat makes this video (a little slower).</p>}
+            {!g.concatInstalled && <p className="hint">Install Concat (free, offline) for the clean voice and to fine-tune by hand: concatapp.com.</p>}
+          </div>
         </div>
-        <label className="row g5fx">
-          <input type="checkbox" checked={!!g.fx?.voice} onChange={(e) => setFx({ voice: e.target.checked })} disabled={locked || !g.concatInstalled} />
-          <span>
-            <b>Clean the voice</b> <span className="muted">— Concat takes out background noise, makes the voice clearer and evens out the loudness. (Opened in Concat, its AI voice isolation also separates the speech from the hall.)</span>
-          </span>
-        </label>
-        {g.needsConcat && <p className="hint">{g.layout === "cutout" && g.fx?.voice ? "The cut-out and the clean voice" : g.layout === "cutout" ? "The cut-out" : "The clean voice"} need Concat, so Concat makes this video (a little slower).</p>}
-        <div className="row wrap">
+
+        <div className="g5actions">
           <button className="ghost" onClick={() => make(true)} disabled={g.stale || locked || !scenes.length || !p.videoOk}>
             <Icon name="play" /> {busy === "preview" ? "Making preview…" : "Make a preview"}
           </button>
           <button onClick={() => make(false)} disabled={g.stale || locked || !scenes.length || !p.videoOk}>
             <Icon name="download" /> {busy === "final" ? "Making the video…" : "Make the final video"}
           </button>
-          <button className="ghost" onClick={toConcat} disabled={g.stale || locked || !scenes.length || !p.videoOk || !g.concatInstalled} title={g.concatInstalled ? "Build an editable Concat project (scenes, speaker, captions on their own lanes) and open it" : "Install Concat (free, concatapp.com) to use this"}>
+          <span className="grow" />
+          {(busy === "preview" || busy === "final" || busy === "concat") && <button className="ghost sm danger" onClick={stop}>Stop</button>}
+          <button className="ghost" onClick={toConcat} disabled={g.stale || locked || !scenes.length || !p.videoOk || !g.concatInstalled} title={g.concatInstalled ? "The same layout as an editable Concat project (scenes, speaker and captions on their own lanes), to fine-tune and export there" : "Install Concat (free, concatapp.com) to use this"}>
             <Icon name="film" /> {busy === "concat" ? "Building for Concat…" : "Open in Concat"}
           </button>
-          {(busy === "preview" || busy === "final" || busy === "concat") && <button className="ghost sm danger" onClick={stop}>Stop</button>}
         </div>
-        <p className="hint">
-          {g.concatInstalled
-            ? "Open in Concat: the same layout as an editable project in Concat (free, works offline): the scenes, the speaker's video and every caption on their own lanes, to fine-tune and export there."
-            : "Install Concat (free, open source, offline) to fine-tune the video by hand: concatapp.com."}
-        </p>
+        <p className="hint g5acthint">Open in Concat: the same video as an editable project, to fine-tune by hand.</p>
         {(busy === "preview" || busy === "final" || busy === "concat") && job && <JobStatus job={job} />}
-        {g.concat?.length > 0 && (
-          <div className="g5renders g5concat">
-            {g.concat.slice(0, 5).map((c) => (
-              <div key={c.id} className="g5render">
-                <span className="pill">Concat</span>
-                <span className="grow">{LAYOUT_INFO[c.layout]?.label || c.layout}</span>
-                <span className="muted">{new Date(c.createdAt).toLocaleString()}</span>
-                <button className="ghost sm" onClick={() => api.post(`/api/shorts5/${id}/graphic/concat/${c.id}/open`, {}).catch((e) => setError(e.message))}>Open</button>
+
+        {(latest || g.concat?.length > 0) && (
+          <div className="g5out">
+            {latest ? (
+              <div className="g5playing">
+                <video ref={playerRef} key={shown.file} src={`${g.base}${shown.file}`} controls playsInline />
+                <small className="muted">{shown.preview ? "Preview" : "Final"} · {LAYOUT_INFO[shown.layout]?.label || shown.layout} · {new Date(shown.createdAt).toLocaleString()}</small>
               </div>
-            ))}
-          </div>
-        )}
-        {latest && (
-          <div className="g5player">
-            <div className="g5playing">
-              <video ref={playerRef} key={shown.file} src={`${g.base}${shown.file}`} controls playsInline />
-              <small className="muted">Playing: {shown.preview ? "Preview" : "Final"} · {LAYOUT_INFO[shown.layout]?.label || shown.layout} · {new Date(shown.createdAt).toLocaleString()}</small>
-            </div>
-            <div className="g5renders">
-              {(g.renders || []).map((r) => (
-                <div key={r.id} className={`g5render ${r.id === shown.id ? "on" : ""}`}>
-                  <button className="iconbtn" onClick={() => play(r)} title="Play this video in the player" aria-label="Play this video"><Icon name="play" /></button>
-                  <span className={`pill ${r.preview ? "" : "ok"}`}>{r.preview ? "Preview" : "Final"}</span>
-                  <span>{LAYOUT_INFO[r.layout]?.label || r.layout}</span>
-                  <small className="muted">{new Date(r.createdAt).toLocaleString()}</small>
-                  <span className="grow" />
-                  <a className="btn ghost sm" href={`${g.base}${r.file}`} download><Icon name="download" /></a>
-                  <button className="iconbtn danger" onClick={() => delRender(r)} disabled={locked} title="Delete"><Icon name="trash" /></button>
-                </div>
-              ))}
+            ) : <div />}
+            <div className="g5list">
+              {latest && (
+                <>
+                  <div className="g5optlabel">Your videos ({g.renders.length})</div>
+                  {g.renders.map((r) => (
+                    <div key={r.id} className={`g5render ${r.id === shown.id ? "on" : ""}`}>
+                      <button className="iconbtn" onClick={() => play(r)} title="Play this video in the player" aria-label="Play this video"><Icon name="play" /></button>
+                      <span className={`g5tag ${r.preview ? "" : "final"}`}>{r.preview ? "Preview" : "Final"}</span>
+                      <span className="g5rname">{LAYOUT_INFO[r.layout]?.label || r.layout}</span>
+                      <small className="muted">{new Date(r.createdAt).toLocaleString()}</small>
+                      <a className="iconbtn" href={`${g.base}${r.file}`} download title="Download"><Icon name="download" /></a>
+                      <button className="iconbtn danger" onClick={() => delRender(r)} disabled={locked} title="Delete"><Icon name="trash" /></button>
+                    </div>
+                  ))}
+                </>
+              )}
+              {g.concat?.length > 0 && (
+                <>
+                  <div className="g5optlabel">Concat projects</div>
+                  {g.concat.slice(0, 5).map((c) => (
+                    <div key={c.id} className="g5render">
+                      <span className="iconbtn" aria-hidden="true"><Icon name="film" /></span>
+                      <span className="g5tag">Concat</span>
+                      <span className="g5rname">{LAYOUT_INFO[c.layout]?.label || c.layout}</span>
+                      <small className="muted">{new Date(c.createdAt).toLocaleString()}</small>
+                      <button className="ghost sm" onClick={() => api.post(`/api/shorts5/${id}/graphic/concat/${c.id}/open`, {}).catch((e) => setError(e.message))}>Open</button>
+                    </div>
+                  ))}
+                </>
+              )}
             </div>
           </div>
         )}
