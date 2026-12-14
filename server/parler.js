@@ -241,7 +241,7 @@ export function startHfLogin() {
     file,
     `#!/bin/zsh
 clear
-echo "Hugging Face sign-in for Tamil Recap Studio (realistic Parler voices)"
+echo "Hugging Face sign-in for ClipForge Studio (realistic Parler voices)"
 echo
 echo "1. Open https://huggingface.co/settings/tokens and create a token (type: Read)."
 echo "2. Paste it below when asked (it won't show while you paste), then press Enter."

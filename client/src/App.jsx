@@ -376,9 +376,9 @@ export default function App() {
       <aside className="side">
         <div className="brandrow">
           <div className="brand">
-            <div className="logo" aria-hidden="true">த</div>
+            <div className="logo" aria-hidden="true">C</div>
             <div>
-              <b>Tamil Recap</b>
+              <b>ClipForge</b>
               <span>Studio</span>
             </div>
           </div>

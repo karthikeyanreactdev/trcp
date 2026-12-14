@@ -115,7 +115,7 @@ export function startLogin(engine) {
     file,
     `#!/bin/zsh
 clear
-echo "${def.title} for Tamil Recap Studio"
+echo "${def.title} for ClipForge Studio"
 echo "Finish the sign-in in the browser page that opens."
 echo
 unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SSE_PORT

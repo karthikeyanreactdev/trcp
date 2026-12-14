@@ -1,4 +1,4 @@
-# Tamil Recap Studio
+# ClipForge Studio
 
 Turn a full movie into a **Tamil / Tanglish narrated recap video** of the length you choose (for example 7–10 minutes), plus optional **YouTube Shorts parts**. Everything runs on your own computer: a local AI (or an AI CLI you are signed in to) writes the script, Whisper makes subtitles when you have none, Microsoft Edge voices read it, and ffmpeg cuts the video.
 
