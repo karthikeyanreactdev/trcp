@@ -1212,21 +1212,21 @@ button.qframe { padding: 0; border: 0; cursor: pointer; font: inherit; }
    ===================================================================== */
 :root {
   color-scheme: light;
-  --bg: #dedee1;
-  --side: #d3d3d7;
-  --card: #ececee;
-  --panelhead: #e2e2e5;
+  --bg: #f5f5f7;
+  --side: #eeeef1;
+  --card: #ffffff;
+  --panelhead: #f7f7f9;
   --text: #1c1c1f;
   --muted: #5c5c63;
   --faint: #85858c;
-  --line: #c6c6cb;
-  --line-strong: #b0b0b6;
+  --line: #e3e3e8;
+  --line-strong: #cfcfd6;
   --accent: #d9661f;
-  --accent-soft: #f6e3d6;
+  --accent-soft: #fdf0e6;
   --accent-ink: #ffffff;
-  --btn: #f5f5f7;
-  --btn-hover: #ffffff;
-  --field: #f8f8fa;
+  --btn: #ffffff;
+  --btn-hover: #f2f2f6;
+  --field: #ffffff;
   --ai: #2f6fb6;
   --ai-soft: #dde8f4;
   --r: 4px;
@@ -1352,3 +1352,7 @@ video { background: #000; }
   .s4 > .s4tabs button { width: 100%; justify-content: flex-start; padding: 8px 10px; border-radius: 4px; }
   .s4 > .s4tabs button.on { box-shadow: inset 3px 0 0 var(--accent); }
 }
+
+/* light mode: white panels on an off-white desk, with a soft shadow instead of a hard line */
+:root:not([data-theme="dark"]) .card, :root:not([data-theme="dark"]) .s4 > .s4tabs { box-shadow: 0 1px 2px rgba(20, 20, 40, 0.06); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme]) .card, :root:not([data-theme]) .s4 > .s4tabs { box-shadow: 0 1px 0 rgba(0, 0, 0, 0.35); } }
