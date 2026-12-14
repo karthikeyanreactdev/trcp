@@ -19,7 +19,8 @@ import crypto from "node:crypto";
 import { spawn as spawnRaw, execFileSync } from "node:child_process";
 import { probe, duration, concatCopy, concatAudio } from "./ffmpeg.js";
 import { track, onStop } from "./jobctx.js";
-import { assetRef, parseLooseJson } from "./safe.js";
+import { assetRef, parseLooseJson, num } from "./safe.js";
+import { measure as measureLoudness, gainTo, normalizeFile, DEFAULTS as LOUD } from "./loudness.js";
 // v4: every program a job starts is tracked, so Stop can end it at once
 const spawn = (...a) => track(spawnRaw(...a));
 function run(cmd, args) {
@@ -143,6 +144,11 @@ export const DEFAULT_LOOK = {
   musicMood: "auto", // auto (the style's) | upbeat | news | corporate | calm | file
   musicFile: "", // your own track (assets/…), used when musicMood is "file"
   musicVolume: 0.35, // 0 … 1
+  // final loudness of the Short in LUFS (YouTube plays at about -14); 0 = leave it as mixed
+  loudness: -14,
+  // every speaker (and the voice-over) brought to the same level before mixing, so a quiet
+  // microphone is not lost next to a loud one
+  voiceLevel: true,
 };
 
 // a picture a card uses: a file in the project (never outside it), or a link / data URL as is
@@ -1156,6 +1162,8 @@ export function tidyShort(short = {}, total = Infinity) {
   if (!["auto", "upbeat", "news", "corporate", "calm", "file", "lib"].includes(look.musicMood)) look.musicMood = "auto";
   look.musicFile = assetRef(look.musicFile);
   look.musicVolume = Math.max(0, Math.min(1, Number.isFinite(Number(look.musicVolume)) ? Number(look.musicVolume) : 0.35));
+  look.loudness = look.loudness === 0 || look.loudness === "off" ? 0 : num(look.loudness, -14, -24, -9);
+  look.voiceLevel = look.voiceLevel !== false;
   if (!["speaker", "full", "crop", "split"].includes(look.framing)) look.framing = "speaker";
   if (!["auto", "minimal", "wire", "red", "business", "corporate", "terminal", "exec", "doc", "kinetic"].includes(look.strapStyle)) look.strapStyle = "auto";
   if (!["every", "change"].includes(look.strapWhen)) look.strapWhen = "every";
@@ -2522,7 +2530,9 @@ function clipVideo(inLabel, outLabel, framing, W, H, track, z = 1) {
   );
 }
 
-async function renderClipPiece({ video, info, it, W, H, look, track, out, framing, grade = "" }) {
+// gain: dB for the clip's own sound (its speaker brought to the voice level); voiceGain: dB for
+// the voice-over (null: the old fixed 1.5x)
+async function renderClipPiece({ video, info, it, W, H, look, track, out, framing, grade = "", gain = 0, voiceGain = null }) {
   const s = it.seg;
   const dur = it.t1 - it.t0;
   const args = ["-y", "-v", "error", "-ss", s.start.toFixed(3), "-t", dur.toFixed(3), "-i", video];
@@ -2535,13 +2545,15 @@ async function renderClipPiece({ video, info, it, W, H, look, track, out, framin
   const aout = it.seg.more ? 0.03 : 0.15;
   const fadeV = `[v]${grade ? `${grade},` : ""}${fin}${fout}null[vo]`;
   f.push(fadeV);
-  const clipA = info.hasAudio ? `[0:a]aresample=48000,aformat=channel_layouts=stereo` : `anullsrc=r=48000:cl=stereo`;
+  const lift = gain ? `,volume=${gain.toFixed(2)}dB` : "";
+  const clipA = info.hasAudio ? `[0:a]aresample=48000,aformat=channel_layouts=stereo${lift}` : `anullsrc=r=48000:cl=stereo`;
   if (it.voiceWav) {
     // Duck the clip sound under the voice-over, then let it come back up when the voice ends.
     const v = it.voiceDur + 0.1;
     const lo = look.underVoice;
     f.push(`${clipA},volume='if(lt(t,${v.toFixed(3)}),${lo},min(1,${lo}+(1-${lo})*(t-${v.toFixed(3)})/0.6))':eval=frame,apad[ca]`);
-    f.push(`[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=1.5,adelay=100|100,apad[va]`);
+    const vo = voiceGain === null ? "volume=1.5" : `volume=${voiceGain.toFixed(2)}dB`;
+    f.push(`[1:a]aresample=48000,aformat=channel_layouts=stereo,${vo},adelay=100|100,apad[va]`);
     f.push(`[ca][va]amix=inputs=2:duration=longest:normalize=0,afade=t=in:st=0:d=${ain},afade=t=out:st=${Math.max(0, dur - aout).toFixed(3)}:d=${aout}[ao]`);
   } else {
     f.push(`${clipA},apad,afade=t=in:st=0:d=${ain},afade=t=out:st=${Math.max(0, dur - aout).toFixed(3)}:d=${aout}[ao]`);
@@ -3474,6 +3486,15 @@ export async function renderShort(p, dir, update, opts = {}) {
     }
   }
 
+  // 2b. Every speaker at the same level (and the voice-over too): each scene's speech is
+  //     measured once, as a whole, so the pieces of one scene get the same gain.
+  const levels = new Map();
+  const levelOf = async (key, fn) => {
+    if (!levels.has(key)) levels.set(key, await fn().then((m) => gainTo(m.I, LOUD.voice), () => 0));
+    return levels.get(key);
+  };
+  if (look.voiceLevel) update({ step: "Matching the speakers' levels", progress: 0.34 });
+
   // 3. One piece per card / clip, all with the same format so they join without re-encoding.
   const pieces = [];
   for (let k = 0; k < plan.length; k++) {
@@ -3490,7 +3511,14 @@ export async function renderShort(p, dir, update, opts = {}) {
       const head = it.tightOf || it;
       const tr = tracks[units.indexOf(head)];
       const track = head.tight ? sliceTrack(tr, it.seg.start - head.tight.seg.start, it.seg.end - head.tight.seg.start) : tr?.shots ? sliceTrack(tr, 0, it.t1 - it.t0) : tr;
-      await renderClipPiece({ video: p.videoPath, info, it, W, H, look, track, out: file, framing, grade: gradeFilter(st) });
+      let gain = 0;
+      let voiceGain = null;
+      if (look.voiceLevel) {
+        const whole = head.tight ? head.tight.seg : head.seg;
+        if (info.hasAudio && !it.voiceWav) gain = await levelOf(`clip|${whole.start}|${whole.end}`, () => measureLoudness(p.videoPath, { start: whole.start, dur: whole.end - whole.start }));
+        if (it.voiceWav) voiceGain = await levelOf(`voice|${it.voiceWav}`, () => measureLoudness(it.voiceWav));
+      }
+      await renderClipPiece({ video: p.videoPath, info, it, W, H, look, track, out: file, framing, grade: gradeFilter(st), gain, voiceGain });
     }
     pieces.push(file);
   }
@@ -3570,7 +3598,16 @@ export async function renderShort(p, dir, update, opts = {}) {
     const mi = args.filter((x) => x === "-i").length;
     if (music.loop) args.push("-stream_loop", "-1");
     args.push("-i", music.file);
-    const vol = (0.15 + 0.85 * look.musicVolume) * (music.loop ? 0.35 : 1); // own tracks are usually mastered loud
+    // The bed sits 10 LU under the voices at the default volume (0.35), whatever the track's own
+    // mastering; the slider moves it from about -17 dB to +7 dB around that.
+    let vol = (0.15 + 0.85 * look.musicVolume) * (music.loop ? 0.35 : 1); // own tracks are usually mastered loud
+    if (look.voiceLevel) {
+      const m = await measureLoudness(music.file, { dur: 120 }).catch(() => null);
+      if (m && Number.isFinite(m.I) && m.I > -60) {
+        const want = LOUD.voice - 10 + 20 * Math.log10((0.15 + 0.85 * look.musicVolume) / (0.15 + 0.85 * 0.35));
+        vol = 10 ** (gainTo(m.I, want, 30) / 20);
+      }
+    }
     f.push(`[ja]asplit[sp][sc]`);
     f.push(`[${mi}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:${total.toFixed(3)},volume=${vol.toFixed(3)},afade=t=in:st=0:d=0.8,afade=t=out:st=${Math.max(0, total - 2).toFixed(3)}:d=2[mu]`);
     f.push(`[mu][sc]sidechaincompress=threshold=0.015:ratio=8:attack=40:release=700[md]`);
@@ -3579,6 +3616,11 @@ export async function renderShort(p, dir, update, opts = {}) {
   }
   args.push("-filter_complex", f.join(";"), "-map", "[v]", "-map", a, ...ENCODE, "-movflags", "+faststart", final);
   await run("ffmpeg", args);
+  if (look.loudness) {
+    update({ step: `Bringing the sound to ${look.loudness} LUFS`, progress: 0.97 });
+    const r = await normalizeFile(final, { target: look.loudness });
+    if (r) update({ log: `Loudness: ${r.before.toFixed(1)} → ${look.loudness} LUFS.` });
+  }
   await fsp.writeFile(path.join(out, "short.srt"), srtFile(srt));
   await fsp.writeFile(path.join(out, "edit.json"), JSON.stringify(short, null, 2));
   if (!process.env.KEEP_WORK) await fsp.rm(work, { recursive: true, force: true });

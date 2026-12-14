@@ -839,6 +839,16 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
                 <input type="range" min={0} max={0.6} step={0.05} value={look.underVoice} onChange={(e) => setLook("underVoice", Number(e.target.value))} />
                 <span className="hint">When the voice-over ends, the clip's own sound comes back up.</span>
               </div>
+              <div className="field">
+                <label>Loudness</label>
+                <select value={look.loudness ?? -14} onChange={(e) => setLook("loudness", Number(e.target.value))}>
+                  <option value={-14}>YouTube, Instagram (−14 LUFS)</option>
+                  <option value={-16}>A little quieter (−16 LUFS)</option>
+                  <option value={0}>Leave as mixed</option>
+                </select>
+                <label className="check"><input type="checkbox" checked={look.voiceLevel !== false} onChange={(e) => setLook("voiceLevel", e.target.checked)} /> Same level for every speaker and the voice-over</label>
+                <span className="hint">The finished Short is measured and set to this loudness, so it plays as loud as other videos.</span>
+              </div>
             </div>
           </section>
           <div className="s4next">

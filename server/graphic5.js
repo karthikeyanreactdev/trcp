@@ -16,7 +16,8 @@ import { parseSrt } from "./srt.js";
 import { askAI } from "./shorts5.js";
 import { rosterLine, dateline, toRoster, saveHeadshot } from "./events5.js";
 import { concatSession, concatBin } from "./concat5.js";
-import { parseJsonText } from "./safe.js";
+import { parseJsonText, num as numIn } from "./safe.js";
+import { normalizeFile } from "./loudness.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PY = path.join(ROOT, "tts-env", "bin", "python");
@@ -912,6 +913,8 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   await run("ffmpeg", ["-y", "-v", "error", "-i", tmp, "-i", p.videoPath, ...extra, "-filter_complex", filter, "-map", "[v]", ...audio, ...enc, "-shortest", "-movflags", "+faststart", out]);
   [tmp, ...cleanup].forEach((f) => fs.rmSync(f, { force: true }));
   await addBookends(out, p, dir, g, preview, update);
+  // the finished video at the Short's loudness (YouTube plays at about -14 LUFS)
+  if (!preview && p.short?.look?.loudness !== 0) await normalizeFile(out, { target: numIn(p.short?.look?.loudness, -14, -24, -9) }).catch((e) => update({ log: `Loudness not changed: ${e.message}` }));
 
   const fresh = loadGraphic(dir);
   const aspect = fr.land ? "16:9" : "9:16";
@@ -1092,6 +1095,8 @@ async function renderWithConcat(p, dir, g, { preview }, update) {
   fs.rmSync(folder, { recursive: true, force: true });
   fs.rmSync(gfx, { force: true });
   await addBookends(out, p, dir, g, preview, update);
+  // the finished video at the Short's loudness (YouTube plays at about -14 LUFS)
+  if (!preview && p.short?.look?.loudness !== 0) await normalizeFile(out, { target: numIn(p.short?.look?.loudness, -14, -24, -9) }).catch((e) => update({ log: `Loudness not changed: ${e.message}` }));
   const fresh = loadGraphic(dir);
   const aspect = land ? "16:9" : "9:16";
   const r = { id, layout, aspect, preview, file: path.basename(out), createdAt: new Date().toISOString(), from: sourceLabel(p), concat: true, voice: !!g.fx?.voice };
