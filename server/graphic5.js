@@ -63,7 +63,7 @@ function pipBox(pip, fr) {
 
 // "Speaker cut-out": the speaker without their background, standing in front of the scenes.
 // Same placement knobs as "Your own" (no shape: the person's outline is the shape).
-export const CUT_DEFAULT = { x: 1, y: 1, size: 0.62, shape: "tall", zoom: 1.15, focusX: 0.5, focusY: 0.1, border: false };
+export const CUT_DEFAULT = { x: 1, y: 1, size: 0.62, shape: "tall", zoom: 1.15, focusX: 0.5, focusY: 0.1, border: false, follow: true };
 const tidyCut = (raw) => ({ ...tidyPip({ ...CUT_DEFAULT, ...(raw || {}) }), shape: "tall", border: false });
 
 // "Your own" layout: the speaker's video placed inside the graphics where you want it.
@@ -71,7 +71,8 @@ const tidyCut = (raw) => ({ ...tidyPip({ ...CUT_DEFAULT, ...(raw || {}) }), shap
 // shape: rounded | circle | square | wide (16:9) | tall (3:4); zoom 1-3 into the video, aimed at
 // focusX / focusY (0-1); border: a white edge.
 export const PIP_SHAPES = { rounded: 1, circle: 1, square: 1, wide: 16 / 9, tall: 3 / 4 };
-export const PIP_DEFAULT = { x: 0.92, y: 0.04, size: 0.32, shape: "rounded", zoom: 1, focusX: 0.5, focusY: 0.15, border: true };
+// follow: the crop follows the speaker's face (focusX / focusY are used only when it is off)
+export const PIP_DEFAULT = { x: 0.92, y: 0.04, size: 0.32, shape: "rounded", zoom: 1, focusX: 0.5, focusY: 0.15, border: true, follow: true };
 export function tidyPip(raw = {}) {
   const c = (v, a, b, d) => (Number.isFinite(Number(v)) ? Math.max(a, Math.min(b, Number(v))) : d);
   const d = PIP_DEFAULT;
@@ -80,6 +81,7 @@ export function tidyPip(raw = {}) {
     shape: PIP_SHAPES[raw.shape] ? raw.shape : d.shape,
     zoom: c(raw.zoom, 1, 3, d.zoom), focusX: c(raw.focusX, 0, 1, d.focusX), focusY: c(raw.focusY, 0, 1, d.focusY),
     border: raw.border !== undefined ? !!raw.border : d.border,
+    follow: raw.follow !== undefined ? !!raw.follow : true,
   };
 }
 
@@ -800,19 +802,19 @@ async function faceTrack(p, dir, video, total, update) {
 
 // The crop (of size c.w x c.h in a w x h video) placed on a face: the face a little above the
 // middle, with room above the head, and inside the picture.
-function onFace(c, w, h, face) {
+function onFace(c, w, h, face, at = 0.42) {
   if (!face) return { x: c.x, y: c.y };
   const fh = face.h * h, cy = face.y * h, cx = face.x * w;
   const top = cy - fh / 2 - fh * 0.45; // the top of the head, plus a little room
-  let y = Math.min(cy - c.h * 0.42, top);
+  let y = Math.min(cy - c.h * at, top);
   y = Math.max(0, Math.min(h - c.h, y));
   const x = Math.max(0, Math.min(w - c.w, cx - c.w / 2));
   return { x: evenOff(x), y: evenOff(y) };
 }
 
 // An ffmpeg crop position that follows the face: x / y change at each speaker's stretch.
-function followFace(c, w, h, faces) {
-  const at = faces.map((f) => ({ t: f.t0, ...onFace(c, w, h, f.face) }));
+function followFace(c, w, h, faces, place = 0.42) {
+  const at = faces.map((f) => ({ t: f.t0, ...onFace(c, w, h, f.face, place) }));
   if (!at.length) return { x: String(c.x), y: String(c.y) };
   const expr = (k) => [String(at[0][k]), ...at.slice(1).map((a, i) => (a[k] !== at[i][k] ? `${a[k] - at[i][k]}*gte(t\\,${a.t.toFixed(3)})` : null)).filter(Boolean)].join("+");
   return { x: `'${expr("x")}'`, y: `'${expr("y")}'` };
@@ -890,6 +892,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
     const pip = tidyPip(g.pip);
     const { w: pw, h: ph, x: X, y: Y } = pipBox(pip, fr);
     const c = pipCrop(info.width, info.height, pw / ph, pip.zoom, pip.focusX, pip.focusY);
+    const f = pip.follow ? followFace(c, info.width, info.height, await faceTrack(p, dir, p.videoPath, total, update)) : { x: c.x, y: c.y };
     const b = pip.border ? 6 : 0;
     const mask = path.join(gdir(dir), `tmp-${id}-mask.png`), edge = path.join(gdir(dir), `tmp-${id}-edge.png`);
     onStop(() => [mask, edge].forEach((f) => fs.rmSync(f, { force: true })));
@@ -897,7 +900,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
     extra.push("-loop", "1", "-i", mask, "-loop", "1", "-i", edge);
     cleanup.push(mask, edge);
     filter =
-      `[1:v]crop=${c.w}:${c.h}:${c.x}:${c.y},scale=${pw}:${ph},setsar=1,format=rgba[sp];[2:v]format=gray[m];[sp][m]alphamerge[s];` +
+      `[1:v]crop=${c.w}:${c.h}:${f.x}:${f.y},scale=${pw}:${ph},setsar=1,format=rgba[sp];[2:v]format=gray[m];[sp][m]alphamerge[s];` +
       (b ? `[0:v][3:v]overlay=${X - b}:${Y - b}:shortest=1[b0];[b0][s]` : `[0:v][s]`) +
       `overlay=${X}:${Y}:shortest=1,format=yuv420p${scale}[v]`;
   } else {
@@ -985,9 +988,9 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
     // the speaker, as the layout places them
     let place = null, mask = null;
     // Concat keeps one crop for the whole clip: aimed at the face of the longest stretch
-    const faceCrop = async (c) => {
+    const faceCrop = async (c, at = 0.42) => {
       const tr = (await faceTrack(p, dir, p.videoPath, total, update)).filter((x) => x.face).sort((a, b) => b.t1 - b.t0 - (a.t1 - a.t0));
-      return tr.length ? { ...c, ...onFace(c, info.width, info.height, tr[0].face) } : c;
+      return tr.length ? { ...c, ...onFace(c, info.width, info.height, tr[0].face, at) } : c;
     };
     const boxOf = (pip) => pipBox(pip, fr);
     if (layout === "graphics") {
@@ -998,11 +1001,13 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
       place = placeIn(await faceCrop(speakerCrop(info.width, info.height, fr.speaker.w / fr.speaker.h, 0.12)), info.width, info.height, fr.speaker, FW, FH);
     } else if (layout === "cutout") {
       const cut = tidyCut(g.cut), box = boxOf(cut);
-      place = placeIn(pipCrop(info.width, info.height, box.w / box.h, cut.zoom, cut.focusX, cut.focusY), info.width, info.height, box, FW, FH);
+      const c0 = pipCrop(info.width, info.height, box.w / box.h, cut.zoom, cut.focusX, cut.focusY);
+      place = placeIn(cut.follow ? await faceCrop(c0, 0.2) : c0, info.width, info.height, box, FW, FH); // the cut-out: the head near the top, the body below
       await cc.call("edit_apply", { path: folder, command: { op: "setClipCutout", clipId: cv, cutout: { mode: "auto", subject: "person", feather: 0.01, strokes: [] } } });
     } else {
       const pip = tidyPip(g.pip), box = boxOf(pip);
-      place = placeIn(pipCrop(info.width, info.height, box.w / box.h, pip.zoom, pip.focusX, pip.focusY), info.width, info.height, box, FW, FH);
+      const c0 = pipCrop(info.width, info.height, box.w / box.h, pip.zoom, pip.focusX, pip.focusY);
+      place = placeIn(pip.follow ? await faceCrop(c0) : c0, info.width, info.height, box, FW, FH);
       if (pip.shape === "circle") mask = { shape: "circle", roundness: 0 };
       else if (pip.shape !== "square") mask = { shape: "rectangle", roundness: 0.24 };
     }

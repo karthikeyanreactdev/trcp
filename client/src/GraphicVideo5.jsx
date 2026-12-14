@@ -604,14 +604,18 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                   </select>
                 </label>
               )}
+              <label className="row g5follow">
+                <input type="checkbox" checked={pl.follow !== false} onChange={(e) => setPip({ follow: e.target.checked })} disabled={locked} />
+                <span><b>Follow the speaker's face</b> <small className="hint">The picture finds each speaker's face and keeps their whole head in it. Off: aim it yourself.</small></span>
+              </label>
               {[
-                ["size", "Size", 0.15, 1, (v) => `${Math.round(v * 100)}% of the width`],
+                ["size", "Size", 0.15, 1, (v) => `${Math.round(v * 100)}% of the ${g.aspect === "16:9" ? "height" : "width"}`],
                 ["x", "Left ↔ right", 0, 1, (v) => `${Math.round(v * 100)}%`],
                 ["y", "Top ↕ bottom", 0, 1, (v) => `${Math.round(v * 100)}%`],
                 ["zoom", "Zoom into the video", 1, 3, (v) => `${v.toFixed(1)}×`],
                 ["focusX", "Aim left ↔ right", 0, 1, (v) => `${Math.round(v * 100)}%`],
                 ["focusY", "Aim up ↕ down", 0, 1, (v) => `${Math.round(v * 100)}%`],
-              ].map(([k, label, min, max, show]) => {
+              ].filter(([k]) => !(pl.follow !== false && k.startsWith("focus"))).map(([k, label, min, max, show]) => {
                 const room = aimRoom(vidSize, pl);
                 const stuck = (k === "focusX" && room.x < 0.01) || (k === "focusY" && room.y < 0.01);
                 return (
@@ -627,7 +631,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                   <input type="checkbox" checked={pl.border} onChange={(e) => setPip({ border: e.target.checked })} disabled={locked} /> White edge
                 </label>
               )}
-              <span className="hint">Hover the picture to play the video. Make a preview to see it with the scenes.</span>
+              <span className="hint">Hover the picture to play the video. {pl.follow !== false ? "This picture shows the shape and size; the face-following is in the preview." : ""} Make a preview to see it with the scenes.</span>
             </div>
           </div>
           );
