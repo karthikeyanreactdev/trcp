@@ -853,12 +853,12 @@ const THEMES = [
   { id: "dark", icon: "moon", label: "Dark mode" },
 ];
 function ThemeSwitch() {
-  const [theme, setTheme] = useState(() => load("recap.theme", "system"));
+  const [theme, setTheme] = useState(() => load("clipforge.theme", "dark"));
   useEffect(() => {
     const root = document.documentElement;
     if (theme === "system") delete root.dataset.theme;
     else root.dataset.theme = theme;
-    save("recap.theme", theme);
+    save("clipforge.theme", theme);
   }, [theme]);
   return (
     <div className="themeseg" role="radiogroup" aria-label="Colour theme">

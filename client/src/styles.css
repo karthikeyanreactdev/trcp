@@ -1,8 +1,6 @@
 /*
-  Tamil Recap Studio — "editing desk" look.
-  Paper and ink in light mode, a dim suite with an amber tally light in dark mode.
-  Red ink = things you do. Blue pencil = things the AI changes.
-  Square-ish corners, hairline rules instead of floating cards, mono for numbers and timecodes.
+  ClipForge Studio. The base styles below, with a DaVinci Resolve-style layer at the end of this
+  file (graphite panels, compact system type, orange for what's active). Dark is the default.
 */
 :root {
   color-scheme: light;
@@ -1206,3 +1204,131 @@ button.qframe { padding: 0; border: 0; cursor: pointer; font: inherit; }
 .s4 .s4shape b { font-size: 13px; }
 .s4 .s4shape small { font-size: 10px; color: var(--muted, #888); }
 .s4 .s4ar { font-size: 11px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 99px; margin-right: 4px; }
+
+/* =====================================================================
+   ClipForge — DaVinci Resolve-style look (laid over the styles above).
+   Graphite panels on a near-black desk, compact system type, small grey
+   caps for labels, thin borders, an orange highlight for what's active.
+   ===================================================================== */
+:root {
+  color-scheme: light;
+  --bg: #dedee1;
+  --side: #d3d3d7;
+  --card: #ececee;
+  --panelhead: #e2e2e5;
+  --text: #1c1c1f;
+  --muted: #5c5c63;
+  --faint: #85858c;
+  --line: #c6c6cb;
+  --line-strong: #b0b0b6;
+  --accent: #d9661f;
+  --accent-soft: #f6e3d6;
+  --accent-ink: #ffffff;
+  --btn: #f5f5f7;
+  --btn-hover: #ffffff;
+  --field: #f8f8fa;
+  --ai: #2f6fb6;
+  --ai-soft: #dde8f4;
+  --r: 4px;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", system-ui, sans-serif;
+  --cond: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", system-ui, sans-serif;
+  --mono: "SF Mono", ui-monospace, Menlo, "IBM Plex Mono", monospace;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #161618;
+  --side: #1d1d20;
+  --card: #232326;
+  --panelhead: #2a2a2e;
+  --text: #d2d2d6;
+  --muted: #8e8e95;
+  --faint: #606067;
+  --line: #2f2f33;
+  --line-strong: #3d3d42;
+  --accent: #f08a3c;
+  --accent-soft: #3a2a1d;
+  --accent-ink: #1b1108;
+  --btn: #343438;
+  --btn-hover: #3e3e43;
+  --field: #141416;
+  --ai: #6fa8e8;
+  --ai-soft: #1c2735;
+  --ok: #7cc47a;
+  --ok-bg: #1d2a1d;
+  --warn: #e8b04a;
+  --err: #f0786a;
+  --err-bg: #3a1c19;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #161618; --side: #1d1d20; --card: #232326; --panelhead: #2a2a2e;
+    --text: #d2d2d6; --muted: #8e8e95; --faint: #606067; --line: #2f2f33; --line-strong: #3d3d42;
+    --accent: #f08a3c; --accent-soft: #3a2a1d; --accent-ink: #1b1108; --btn: #343438; --btn-hover: #3e3e43;
+    --field: #141416; --ai: #6fa8e8; --ai-soft: #1c2735; --ok: #7cc47a; --ok-bg: #1d2a1d;
+    --warn: #e8b04a; --err: #f0786a; --err-bg: #3a1c19;
+  }
+}
+
+body { font: 13px/1.5 var(--sans); letter-spacing: 0.005em; }
+
+/* the side bar: a darker media-pool column */
+.side { background: var(--side); border-right: 1px solid #000; box-shadow: inset -1px 0 0 var(--line); }
+:root:not([data-theme="dark"]) .side { border-right-color: var(--line-strong); box-shadow: none; }
+.brand b { font: 600 15px/1.1 var(--cond); }
+.logo { background: var(--accent); color: var(--accent-ink); font: 700 17px/1 var(--cond); border-radius: 6px; padding: 0; }
+.steps { border-top-color: var(--line); }
+.stepbtn { border-bottom-color: var(--line); padding: 9px 16px; }
+.stepbtn.current { background: var(--card); }
+.steplabel { font-size: 13px; }
+
+/* the page: a desk with panels on it */
+.main { padding: 18px 22px 32px; }
+.panelhead { border-bottom: 1px solid var(--line-strong); padding-bottom: 12px; margin-bottom: 16px; }
+.panelhead h1 { font: 600 20px/1.2 var(--cond); letter-spacing: 0; }
+.panelhead p { font-size: 12.5px; }
+
+.card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 6px;
+  padding: 0 14px 14px; margin-bottom: 12px;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+}
+.card > h3:first-child, .card > .chstephead:first-child {
+  margin: 0 -14px 12px; padding: 8px 14px; background: var(--panelhead);
+  border-bottom: 1px solid var(--line); border-radius: 6px 6px 0 0;
+}
+.card h3, .chstephead h3 { font: 600 11px/1.4 var(--sans); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.snum { border-color: var(--line-strong); color: var(--muted); border-radius: 3px; font-size: 11px; }
+
+/* controls: flat graphite buttons; the orange one is the main action */
+button, .btn { font-size: 12.5px; font-weight: 500; padding: 6px 12px; border-radius: var(--r); }
+button:hover:not(:disabled), .btn:hover { filter: brightness(1.08); }
+.ghost { background: var(--btn); border-color: var(--line-strong); color: var(--text); }
+.ghost:hover:not(:disabled) { background: var(--btn-hover); border-color: var(--line-strong); }
+.sm { padding: 3px 9px; font-size: 12px; }
+.big { padding: 8px 18px; font-size: 13.5px; }
+.iconbtn:hover:not(:disabled) { background: var(--btn); border-color: var(--line-strong); }
+button:focus-visible, .btn:focus-visible, summary:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+
+input:not([type]), input[type="text"], input[type="password"], input[type="number"], input[type="url"], select, textarea {
+  background: var(--field); border: 1px solid var(--line-strong); border-radius: var(--r); padding: 5px 8px; font-size: 12.5px;
+}
+input:not([type]):focus, input[type="text"]:focus, input[type="password"]:focus, select:focus, textarea:focus {
+  border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent);
+}
+label { font-size: 12px; }
+.check { font-size: 12.5px; }
+input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color: var(--accent); }
+
+.seg { background: var(--field); border-color: var(--line-strong); }
+.seg button { font-size: 12px; padding: 5px 11px; }
+.seg button.on { background: var(--btn-hover); color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
+
+.hint { font-size: 11.5px; }
+.muted { font-size: 12px; }
+
+/* players and pictures sit on black, like a viewer */
+video { background: #000; }
+
+/* scrollbars: thin and dark */
+* { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
