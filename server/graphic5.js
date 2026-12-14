@@ -263,6 +263,37 @@ function shortTimeline(p, dir, r, cues, dur) {
 const sourceLabel = (p) => (p.graphicSource?.kind === "short" ? p.graphicSource.short.title || "Made Short" : p.graphicSource?.kind === "clips" ? "The Short's clips" : "The whole talk");
 const speakerAt = (spk, t) => (spk || []).find((x) => t >= x.t0 - 0.05 && t < x.t1)?.speaker || "";
 
+// The scenes as drawn. The event intro scene is left out when the opener already shows the event
+// (and the speakers card is off): the first scene then starts at 0, with the voice.
+function drawnScenes(g) {
+  const show = tidyShow(g.show), b = tidyBookends(g.bookends);
+  const list = (g.scenes || []).filter((x) => !(x.type === "session" && b.opener && !show.speakers));
+  if (list.length && list.length < (g.scenes || []).length) list[0] = { ...list[0], start: 0 };
+  return list;
+}
+const wantsIntro = (g) => !(tidyBookends(g.bookends).opener && !tidyShow(g.show).speakers);
+
+// When a word is said: the caption line with the most of its words, and how far into that line the
+// first of them comes (by letters, the closest a caption file gets to word timing).
+function wordTime(cues, text, near, within = 6) {
+  const words = (t) => String(t || "").toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter((w) => w.length > 2);
+  const want = words(text);
+  if (!want.length) return null;
+  let best = null;
+  for (const c of cues) {
+    if (Math.abs(c.start - near) > within) continue;
+    const lw = String(c.text).toLowerCase();
+    const hits = want.filter((w) => lw.includes(w.slice(0, Math.max(4, w.length - 2))));
+    if (!hits.length) continue;
+    const score = hits.length / want.length - Math.abs(c.start - near) / 60;
+    if (!best || score > best.score) {
+      const pos = Math.min(...hits.map((w) => lw.indexOf(w.slice(0, Math.max(4, w.length - 2)))));
+      best = { score, t: c.start + (c.end - c.start) * (pos / Math.max(1, lw.length)) };
+    }
+  }
+  return best ? +best.t.toFixed(2) : null;
+}
+
 // scenes planned for another source (the whole talk, or older clips) don't fit this one
 const staleScenes = (g, src) => !!g.scenes?.length && (g.plannedFor || "whole") !== src.key;
 
@@ -550,9 +581,17 @@ Answer with JSON only: {"scenes": [{"type": "hero", "start": 0, "kicker": "...",
     const name = said || x?.speaker || "";
     return { ...x, start, speaker: name ? toRoster(name, people) || name : "" };
   });
+  // each item pops in when its words are said (not at the start of the line)
+  for (const x of planned) {
+    for (const it of Array.isArray(x.items) ? x.items : []) {
+      const t = wordTime(cues, it.text, Number(it.at) || x.start);
+      if (t != null && t >= x.start - 0.2) it.at = Math.max(x.start + 0.3, t);
+    }
+    if (x.type === "counter" && x.value) { const t = wordTime(cues, String(x.value), Number(x.at) || x.start); if (t != null && t >= x.start) x.at = t; }
+  }
   let scenes = tidyScenes(planned, total);
   if (!scenes.length) throw new Error("The AI didn't plan any scenes. Try again, or another AI.");
-  if (people.length) {
+  if (people.length && wantsIntro(loadGraphic(dir))) {
     update({ step: "Getting the speakers' photos…", progress: 0.85 });
     scenes = tidyScenes([await sessionScene(p, dir), ...withIntroRoom(scenes)], total);
   }
@@ -643,7 +682,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   await runPython(
     {
       out: tmp, duration: total, fps, mode: layout === "split" ? "half" : layout === "inset" ? "inset" : "full",
-      captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: g.scenes.map((s) => forRenderer(s, dir, photos, tidyShow(g.show))),
+      captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))),
       crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
     },
     update, 0.02, 0.85
@@ -738,7 +777,7 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
   const half = layout === "split";
   const photos = await speakerPhotos(p, dir, g.scenes);
   update({ step: `Drawing ${g.scenes.length} scenes for Concat…`, progress: from });
-  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], logos: logosOf(p, dir), scenes: g.scenes.map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
+  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
 
   // 2. the Concat project
   update({ step: "Building the Concat project…", progress: to - (to - from) * 0.1 });
