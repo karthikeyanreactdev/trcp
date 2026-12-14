@@ -155,6 +155,8 @@ export const DEFAULT_LOOK = {
   voiceLevel: true,
   // the speaker crop holds still through small moves and eases to a new place (calm.js)
   calmCamera: true,
+  // the event's speaker photos tell who is who in a panel (SFace face match, Models page)
+  faceId: true,
   // the music starts where its beats fall on the most cuts (beats.py)
   beatSync: true,
 };
@@ -1233,6 +1235,7 @@ export function tidyShort(short = {}, total = Infinity) {
   look.loudness = look.loudness === 0 || look.loudness === "off" ? 0 : num(look.loudness, -14, -24, -9);
   look.voiceLevel = look.voiceLevel !== false;
   look.calmCamera = look.calmCamera !== false;
+  look.faceId = look.faceId !== false;
   look.beatSync = look.beatSync !== false;
   if (!["speaker", "full", "crop", "split"].includes(look.framing)) look.framing = "speaker";
   if (!["auto", "minimal", "wire", "red", "business", "corporate", "terminal", "exec", "doc", "kinetic"].includes(look.strapStyle)) look.strapStyle = "auto";
@@ -2813,22 +2816,41 @@ async function findVoicesSaved(video, clips) {
 
 // v4: the speaker per shot: a clip that cuts from a close-up to the wide stage shot (or a slide)
 // is looked at shot by shot, so each shot gets its own framing instead of one for the whole clip
-async function findFaces4Shots(moviePath, spans, opts = {}) {
+async function findFaces4Shots(moviePath, spans, opts = {}, extra = null) {
   const parts = [];
+  const cutsOf = [];
   for (const [k, s] of spans.entries()) {
     const edges = [0];
-    for (const c of await shotCuts(moviePath, s.start, s.len)) if (c - edges[edges.length - 1] >= 1) edges.push(c); // flashes and wipes: one cut
+    // camera cuts, and (second round) where a PTZ camera zoomed between a close-up and the panel
+    const all = [...(await shotCuts(moviePath, s.start, s.len)), ...(extra?.[k] || [])].sort((x, y) => x - y);
+    for (const c of all) if (c - edges[edges.length - 1] >= 1) edges.push(c); // flashes and wipes: one cut
     if (edges.length > 1 && s.len - edges[edges.length - 1] < 1) edges.pop();
     edges.push(s.len);
+    cutsOf.push(edges);
     for (let i = 0; i + 1 < edges.length; i++) parts.push({ k, a: edges[i], b: edges[i + 1] });
   }
-  if (parts.length === spans.length) return findFaces4(moviePath, spans, opts);
   const sub = parts.map(({ k, a, b }) => {
     const s = spans[k];
     const turns = (s.turns || []).map(([x, y, v]) => [Math.max(0, x - a), Math.min(b - a, y - a), v]).filter(([x, y]) => y - x > 0.05);
     return { ...s, start: s.start + a, len: b - a, turns };
   });
-  const tr = await findFaces4(moviePath, sub, opts);
+  const tr = await findFaces4(moviePath, parts.length === spans.length ? spans : sub, opts);
+  // a layout change with no hard cut (one camera zooming in and out): looked at again in pieces
+  if (!extra) {
+    const more = spans.map(() => []);
+    let any = false;
+    parts.forEach((q, i) => {
+      for (const c of tr[i]?.layoutCuts || []) {
+        const at = q.a + c;
+        if (!cutsOf[q.k].some((e) => Math.abs(e - at) < 1)) (more[q.k].push(at), (any = true));
+      }
+    });
+    if (any) {
+      opts.onLayout?.(more.reduce((a, m) => a + m.length, 0));
+      return findFaces4Shots(moviePath, spans, opts, more);
+    }
+  }
+  if (parts.length === spans.length) return tr;
   return spans.map((s, k) => {
     const mine = parts.map((q, i) => ({ q, t: tr[i] })).filter((o) => o.q.k === k);
     if (mine.length === 1) return mine[0].t;
@@ -2846,10 +2868,24 @@ async function findFaces4Shots(moviePath, spans, opts = {}) {
 // v4: the speaker finder on full-size frames (scripts/faces5.py); v2/v3 keep scripts/faces.py.
 // Saved per video and question (analysis-cache.js): a second shape or a render again reads it back.
 async function findFaces4(moviePath, clips, opts = {}) {
-  const question = { clips: clips.map((c) => ({ start: c.start, len: c.len, speaker: c.speaker || "", turns: c.turns || [] })), opts };
+  const { onLayout, ...o } = opts;
+  const question = { clips: clips.map((c) => ({ start: c.start, len: c.len, speaker: c.speaker || "", turns: c.turns || [] })), opts: o };
   return (await cached("faces5", { video: moviePath, question, code: path.join(ROOT, "scripts", "faces5.py") }, () => findFaces4Raw(moviePath, clips, opts))).value;
 }
 const FACE_MODEL4 = path.join(os.homedir(), ".cache", "recap-faces", "face_detection_yunet_2023mar.onnx");
+const FACE_ID_MODEL = path.join(os.homedir(), ".cache", "recap-faces", "face_recognition_sface_2021dec.onnx");
+// The speakers' photos (event agenda) for the clips' speakers, so faces5.py can tell who is who
+// by face (SFace, Models page); null without the model or photos.
+function faceIdFor(p, dir, spans) {
+  if (!fs.existsSync(FACE_ID_MODEL)) return null;
+  const photos = {};
+  for (const s of spans) {
+    const rel = s.speaker && p.agenda?.photos?.[s.speaker];
+    const file = rel && (path.isAbsolute(rel) ? rel : path.join(dir, rel));
+    if (file && fs.existsSync(file)) photos[s.speaker] = file;
+  }
+  return Object.keys(photos).length ? { model: FACE_ID_MODEL, photos } : null;
+}
 function findFaces4Raw(moviePath, clips, opts = {}) {
   return new Promise((resolve, reject) => {
     const pr = spawn(path.join(ROOT, "tts-env", "bin", "python"), [path.join(ROOT, "scripts", "faces5.py")], { stdio: ["pipe", "pipe", "pipe"] });
@@ -2867,7 +2903,8 @@ function findFaces4Raw(moviePath, clips, opts = {}) {
         reject(new Error(`Finding faces failed (${code}): ${err.split("\n").filter((l) => !/WARN/.test(l)).slice(-3).join(" ")}`));
       }
     });
-    pr.stdin.end(JSON.stringify({ video: moviePath, model: FACE_MODEL4, clips: clips.map((c) => ({ start: c.start, len: c.len, speaker: c.speaker || "", turns: c.turns || [] })), step: 0.5, ...opts }));
+    const { onLayout, ...o } = opts;
+    pr.stdin.end(JSON.stringify({ video: moviePath, model: FACE_MODEL4, clips: clips.map((c) => ({ start: c.start, len: c.len, speaker: c.speaker || "", turns: c.turns || [] })), step: 0.5, ...o }));
   });
 }
 
@@ -3584,7 +3621,12 @@ export async function renderShort(p, dir, update, opts = {}) {
   if (follow) {
     update({ step: "Finding the speaker in each clip", progress: 0.34 });
     try {
-      tracks = await findFaces4Shots(p.videoPath, spans, FACE_OPTS);
+      const faceId = look.faceId ? faceIdFor(p, dir, spans) : null;
+      if (faceId) update({ log: `Telling the speakers apart by face: ${Object.keys(faceId.photos).length} photo(s) from the event data.` });
+      const fopts = { ...FACE_OPTS, ...(faceId ? { faceId } : {}), onLayout: (n) => update({ log: `The camera zooms between a close-up and the panel with no cut: ${n} change(s) looked at as separate shots.` }) };
+      tracks = await findFaces4Shots(p.videoPath, spans, fopts);
+      const byFace = tracks.filter((x) => x?.why === "face" || x?.shots?.some((sh) => sh.why === "face")).length;
+      if (byFace) update({ log: `Found ${byFace} speaker(s) by their photo.` });
       // v4: a clip with no face found (a very wide shot: tiny faces are caught in some frames
       // only): look again over a little more on each side, a few windows at once (the frames
       // checked differ), and keep the first track found, cut to the clip
@@ -3599,7 +3641,7 @@ export async function renderShort(p, dir, update, opts = {}) {
           }),
         );
         try {
-          const again = await findFaces4(p.videoPath, wider, FACE_OPTS);
+          const again = await findFaces4(p.videoPath, wider, { ...fopts, onLayout: undefined });
           // per clip, the place most windows agree on (a tie: seat / voice / still evidence
           // before lip movement, which another person's gestures can fake)
           const mean = (tr) => tr.x.reduce((t, y) => t + y, 0) / tr.x.length;

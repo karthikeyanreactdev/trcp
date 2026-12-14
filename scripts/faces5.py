@@ -21,7 +21,11 @@ import numpy as np
 # v4: the full 1080p picture (v2/v3 shrink it to 1280). In a wide hall shot faces are only 30-40
 # px; shrunk, their mouths are a few pixels and the voice-to-seat match picks the wrong person.
 WORK_W = 1920
-FRONT_Y = 0.75  # face centre below 75% of the height: audience in front of the camera
+FRONT_Y = 0.72  # below this, a face is audience when the panel sits in a row above it
+FRONT_LOW = 0.88  # below this, always audience (cut off by the frame edge)
+SMALL_PX = 60  # faces smaller than this at full size: also looked for on a 2x frame
+SCREEN_RATIO = 1.4  # a row of faces this much bigger, above the panel: photos on the backdrop screen
+CLOSE_W = 0.07  # one face this wide (of the frame): a close-up
 MIN_SCORE = 0.08  # best person scoring under this: nobody clear to follow
 LIVE_MIN = 1.2  # below this, the "face" doesn't change between frames: a photo, not a person
 
@@ -56,8 +60,72 @@ def detect(det, frame):
             int(min(w, x + fw * 0.9)),
             int(min(h, max(f[5], f[7]) + fh * 0.08)),
         )
-        out.append({"cx": float((x + fw / 2) / w), "cy": float((y + fh / 2) / h), "w": float(fw / w), "score": float(score), "mouth": box, "eyes": eyes})
+        out.append({"cx": float((x + fw / 2) / w), "cy": float((y + fh / 2) / h), "w": float(fw / w), "score": float(score), "mouth": box, "eyes": eyes,
+                    "raw": f[:15].copy(), "fw_px": float(fw), "fw_img": w})
     return out
+
+
+def rows_of(faces):
+    """Faces grouped into rows by height in the picture (top first)."""
+    rows = []
+    for f in sorted(faces, key=lambda f: f["cy"]):
+        if rows and abs(f["cy"] - rows[-1][-1]["cy"]) < 0.07:
+            rows[-1].append(f)
+        else:
+            rows.append([f])
+    return rows
+
+
+def off_screen(faces):
+    """Leaves out the photos on a backdrop screen: a row of faces above the panel's row whose faces
+    are clearly bigger than the panel's (a standing person keeps their seat: same face size). On a
+    moving camera these photos move too, so the 'does it change' test can't tell them."""
+    inside = [f for f in faces if f["cy"] <= FRONT_LOW]
+    rows = rows_of(inside)
+    if len(rows) < 2:
+        return faces
+    low = float(np.median([f["w"] for f in rows[-1]]))
+    drop = set()
+    for r in rows[:-1]:
+        if float(np.median([f["w"] for f in r])) >= SCREEN_RATIO * low:
+            drop.update(id(f) for f in r)
+    return [f for f in faces if id(f) not in drop]
+
+
+def layout_of(faces):
+    """close: one clear face (a close-up); group: several people; none: nobody."""
+    inside = sorted((f for f in faces if f["cy"] <= FRONT_LOW), key=lambda f: -f["w"])
+    if not inside:
+        return "none"
+    if inside[0]["w"] >= CLOSE_W and (len(inside) == 1 or inside[0]["w"] >= 1.8 * inside[1]["w"]):
+        return "close"
+    return "group" if len(inside) >= 2 else "one"
+
+
+def layout_cuts(kinds, times, hold=3.0):
+    """Where the picture changes between a close-up and a group shot with no hard cut (a PTZ camera
+    zooming): the times where both sides hold their layout for at least `hold` seconds."""
+    runs = []
+    for i, k in enumerate(kinds):
+        if k == "none":
+            continue
+        if runs and runs[-1][0] == k:
+            runs[-1][2] = i
+        else:
+            runs.append([k, i, i])
+    # short runs (a head turned, a face missed) join their neighbours
+    runs = [r for r in runs if times[r[2]] - times[r[1]] >= 1.0] or runs
+    merged = []
+    for r in runs:
+        if merged and merged[-1][0] == r[0]:
+            merged[-1][2] = r[2]
+        else:
+            merged.append(list(r))
+    cuts = []
+    for a, b in zip(merged, merged[1:]):
+        if {a[0], b[0]} == {"close", "group"} and times[a[2]] - times[a[1]] >= hold - 0.5 and times[b[2]] - times[b[1]] >= hold - 0.5:
+            cuts.append(round((times[a[2]] + times[b[1]]) / 2, 2))
+    return cuts
 
 
 def mouth_motion(a, b, box):
@@ -67,7 +135,10 @@ def mouth_motion(a, b, box):
     return float(np.mean(cv2.absdiff(a[y1:y2, x1:x2], b[y1:y2, x1:x2])))
 
 
-def clip_track(cap, det, start, length, step, fps):
+FACE_MATCH = 0.30  # SFace cosine: the same person (measured: right seat 0.93, others <= 0.31)
+
+
+def clip_track(cap, det, start, length, step, fps, rec=None, rec_want=None):
     times = [min(length, k * step) for k in range(int(math.ceil(length / step)) + 1)]
     gap = max(1, int(round(fps * 0.07)))  # mouth looked at over 4 frames ~0.07 s apart
     cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000)
@@ -78,6 +149,8 @@ def clip_track(cap, det, start, length, step, fps):
     #    much the eyes move (a head turning or someone walking moves both).
     seen = [[] for _ in times]
     open_ = []  # (sample, faces, [mouth stacks], [eye stacks]) still collecting frames
+    up = None  # faces looked for on a 2x frame too (small faces in a wide shot): decided on the first samples
+    tries = []
     for n in range(last + 1):
         if not cap.grab():
             break
@@ -93,10 +166,29 @@ def clip_track(cap, det, start, length, step, fps):
         if n in want:
             small = cv2.resize(frame, (WORK_W, int(h * WORK_W / w)))
             faces = detect(det, small)
+            img = small
+            tiny = not faces or max(f["fw_px"] for f in faces) * k < SMALL_PX
+            # (the face match also needs the bigger faces: a 38 px face matches its photo far less surely)
+            if tiny and (up is not False or rec is not None):
+                big = cv2.resize(small, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+                faces2 = detect(det, big)
+                if up is None:
+                    tries.append(len(faces2) > len(faces))
+                    if len(tries) >= 3:
+                        up = sum(tries) >= 2
+                if len(faces2) > len(faces) or (rec is not None and len(faces2) >= len(faces)):
+                    faces, img = faces2, big
+            faces = off_screen(faces)
+            kk = w / img.shape[1]
             for f in faces:
-                f["mb"] = tuple(int(v * k) for v in f["mouth"])
-                f["eb"] = tuple(int(v * k) for v in f["eyes"])
+                f["mb"] = tuple(int(v * kk) for v in f["mouth"])
+                f["eb"] = tuple(int(v * kk) for v in f["eyes"])
                 f["ms"], f["es"] = [], []
+                if rec is not None and f["fw_px"] >= 24:
+                    try:
+                        f["crop"] = rec.alignCrop(img, f["raw"])
+                    except cv2.error:
+                        pass
             seen[want[n]] = faces
             open_.append((n, faces))
         for o in open_:
@@ -126,8 +218,11 @@ def clip_track(cap, det, start, length, step, fps):
             near = [tr for tr in tracks if abs(tr["last"] - f["cx"]) < max(0.06, f["w"] * 1.2) and i not in tr["xs"]]
             tr = min(near, key=lambda tr: abs(tr["last"] - f["cx"])) if near else None
             if tr is None:
-                tr = {"xs": {}, "talk": {}, "sc": {}, "live": {}, "w": {}, "cy": {}, "last": f["cx"]}
+                tr = {"xs": {}, "talk": {}, "sc": {}, "live": {}, "w": {}, "cy": {}, "crops": [], "last": f["cx"]}
                 tracks.append(tr)
+            if "crop" in f:
+                tr["crops"].append((f["w"] * f["score"], f["crop"]))
+                tr["crops"] = sorted(tr["crops"], key=lambda c: -c[0])[:3]
             tr["xs"][i] = f["cx"]
             tr["talk"][i] = f["talk"]
             tr["sc"][i] = f["score"]
@@ -137,8 +232,12 @@ def clip_track(cap, det, start, length, step, fps):
             tr["last"] = f["cx"]
 
     n = len(times)
+    kinds = [layout_of(faces) for faces in seen]
+    cuts = layout_cuts(kinds, times)
     if not tracks:
-        return {"t": [0.0], "x": [0.5], "wide": True}
+        return {"t": [0.0], "x": [0.5], "wide": True, **({"layoutCuts": cuts} if cuts else {})}
+    mid_cy = {id(tr): float(np.median(list(tr["cy"].values()))) for tr in tracks}
+    seen_much = [tr for tr in tracks if len(tr["xs"]) >= 0.3 * n]
 
     # 3. Pick a person per ~3 s window: someone who stays in the shot, holds still and talks.
     #    People walking past are only there briefly and move a lot, so they score low.
@@ -156,7 +255,9 @@ def clip_track(cap, det, start, length, step, fps):
         alive = 1.0 if float(np.median([tr["live"][k] for k in idx])) >= LIVE_MIN else 0.02
         # Faces low in the picture belong to the audience in front of the camera, cut off by
         # the frame edge; the people on stage or on camera sit higher.
-        front = 0.15 if float(np.median([tr["cy"][k] for k in idx])) > FRONT_Y else 1.0
+        cy = float(np.median([tr["cy"][k] for k in idx]))
+        above = any(mid_cy[id(o)] < FRONT_Y and mid_cy[id(o)] < cy - 0.1 for o in seen_much if o is not tr)
+        front = 0.15 if cy > FRONT_LOW or (cy > FRONT_Y and above) else 1.0
         return front * alive * presence * presence * conf ** 4 * (1.0 + 0.04 * talk) / (1.0 + 25.0 * spread)
 
     # 3. One person per clip: the speaker of a clip is nearly always one person, and a crop that
@@ -202,6 +303,18 @@ def clip_track(cap, det, start, length, step, fps):
         ra = anim_of(by_anim[0]) / max(0.05, anim_of(by_anim[1]))
         if rt >= 1.3 and ra >= 1.3:
             best, why, sure = by_talk[0], "both", min(rt, ra)
+    if rec is not None and rec_want is not None:
+        # the named speaker's photo: the person here whose face matches it (SFace), when clearly
+        sims = []
+        for tr in present:
+            if not tr["crops"]:
+                continue
+            feats = [rec.feature(c) for _, c in tr["crops"]]
+            sims.append((max(float(rec.match(fe, rec_want, cv2.FaceRecognizerSF_FR_COSINE)) for fe in feats), tr))
+        sims.sort(key=lambda x: -x[0])
+        if sims and sims[0][0] >= FACE_MATCH and (len(sims) == 1 or sims[0][0] - sims[1][0] >= 0.08):
+            best, why, sure = sims[0][1], "face", 20.0
+        face_sims = [round(x[0], 3) for x in sims]
     if best is None and len(present) <= 1:
         # nobody visibly talking: only safe when there is just one person in the shot. With
         # several, the speaker may be the one the camera can't see well (turned sideways, behind
@@ -234,6 +347,10 @@ def clip_track(cap, det, start, length, step, fps):
     # everyone in the shot, so a later pass can follow someone else (the named speaker's seat)
     pick["people"] = [{"x": round(float(np.median(list(tr["xs"].values()))), 4), "follow": follow(tr)} for tr in present]
     pick["why"], pick["sure"] = why, round(float(sure), 2)
+    if cuts:
+        pick["layoutCuts"] = cuts
+    if rec is not None and rec_want is not None:
+        pick["faceSims"] = face_sims
     pick["picked"] = round(float(np.median(list(best["xs"].values()))), 4) if best is not None else None
     # v3: everyone's mouth movement at each moment, for the voice-to-seat pass across all clips
     pick["samples"] = {"times": [round(t, 3) for t in times], "people": [
@@ -336,7 +453,7 @@ def by_seat(results, clips, lone=False):
         # lone (v3): a shot where only the talking person's face was found also teaches their seat,
         # when the talking was clear (in wide panel shots the others are often too small to find)
         many = len(r.get("people", [])) >= 2 or (lone and r.get("why") == "talk" and r.get("sure", 0) >= 10)
-        if k and many and r.get("why") in ("talk", "anim", "both") and r.get("picked") is not None:
+        if k and (many or r.get("why") == "face") and r.get("why") in ("talk", "anim", "both", "face") and r.get("picked") is not None:
             votes.setdefault(k, []).append((r["picked"], r["sure"]))
     # a voice and a name are the same person when they share clips: their seats join up
     for c, k in zip(clips, who):
@@ -364,7 +481,7 @@ def by_seat(results, clips, lone=False):
         r.pop("samples", None)
         people = r.pop("people", [])
         picked = r.pop("picked", None)
-        if len(people) < 2 or not seat:
+        if len(people) < 2 or not seat or r.get("why") == "face":
             out.append(r)
             continue
 
@@ -411,7 +528,25 @@ def main():
         return
     fps = cap.get(cv2.CAP_PROP_FPS) or 25
     step = float(req.get("step", 0.5))
-    result = [clip_track(cap, det, float(c["start"]), float(c["len"]), step, fps) for c in req["clips"]]
+    rec, want = None, {}
+    fid = req.get("faceId") or {}
+    if fid.get("model") and fid.get("photos"):
+        rec = cv2.FaceRecognizerSF.create(fid["model"], "")
+        for key, photo in fid["photos"].items():
+            img = cv2.imread(photo)
+            if img is None:
+                continue
+            ph, pw = img.shape[:2]
+            if max(ph, pw) > 1600:
+                img = cv2.resize(img, None, fx=1600 / max(ph, pw), fy=1600 / max(ph, pw))
+            faces = detect(det, img)
+            if faces:
+                f = max(faces, key=lambda f: f["w"])
+                want[name_key(key)] = rec.feature(rec.alignCrop(img, f["raw"]))
+    result = []
+    for c in req["clips"]:
+        w = want.get(name_key(c.get("speaker")))
+        result.append(clip_track(cap, det, float(c["start"]), float(c["len"]), step, fps, rec if w is not None else None, w))
     print(json.dumps(by_seat(result, req["clips"], lone=bool(req.get("loneSeat")))))
 
 

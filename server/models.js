@@ -12,6 +12,7 @@ import { which } from "./cli.js";
 const OLLAMA = process.env.OLLAMA_URL || "http://localhost:11434";
 const WHISPER_DIR = process.env.WHISPER_MODEL_DIR || path.join(os.homedir(), ".cache", "whisper-cpp");
 export const VOICE_DIR = path.join(os.homedir(), ".cache", "recap-voices");
+export const FACE_DIR = path.join(os.homedir(), ".cache", "recap-faces");
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 // the Python package that runs the voice models, in the app's own Python setup
 const hasSherpa = () => fs.readdirSync(path.join(ROOT, "tts-env", "lib"), { withFileTypes: true }).some((d) => fs.existsSync(path.join(ROOT, "tts-env", "lib", d.name, "site-packages", "sherpa_onnx")));
@@ -74,6 +75,30 @@ const MODELS = [
     link: "https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models",
     where: "~/.cache/recap-voices",
     needs: "sherpa",
+  },
+  {
+    id: "face-detect",
+    kind: "file",
+    name: "YuNet face detector",
+    purpose: "Finds faces, so the 9:16 frame follows the speaker",
+    size: 232589,
+    dir: FACE_DIR,
+    file: "face_detection_yunet_2023mar.onnx",
+    url: "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+    link: "https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet",
+    where: "~/.cache/recap-faces",
+  },
+  {
+    id: "face-id",
+    kind: "file",
+    name: "SFace face recognition",
+    purpose: "Matches the event's speaker photos to the faces on stage, so the right person is framed",
+    size: 38696353,
+    dir: FACE_DIR,
+    file: "face_recognition_sface_2021dec.onnx",
+    url: "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+    link: "https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface",
+    where: "~/.cache/recap-faces",
   },
   {
     id: "indic-parler-tts",
