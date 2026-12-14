@@ -24,6 +24,7 @@ import { findOffset, shiftedSrt, vadSegments } from "./sync.js";
 import { cached } from "./analysis-cache.js";
 import { cachedPiece, prunePieces, fileStamp, fileHash, codeStamp } from "./piece-cache.js";
 import { calmTrack } from "./calm.js";
+import { rulePunch, findPunch, keyWord, punchAss, quietCaptions, pushInFilter, sfxCues } from "./flair5.js";
 import { measure as measureLoudness, gainTo, normalizeFile, DEFAULTS as LOUD } from "./loudness.js";
 // v4: every program a job starts is tracked, so Stop can end it at once
 const spawn = (...a) => track(spawnRaw(...a));
@@ -169,6 +170,11 @@ export const DEFAULT_LOOK = {
   beatSync: true,
   // every cut on a beat: the part before a cut runs up to one beat longer
   cutOnBeat: false,
+  // flair (off by default): punch lines in big type, a slow push-in, sound effects
+  punchLines: false,
+  coldOpen: false,
+  pushIn: false,
+  sfx: false,
 };
 
 // a picture a card uses: a file in the project (never outside it), or a link / data URL as is
@@ -1248,6 +1254,10 @@ export function tidyShort(short = {}, total = Infinity) {
   look.faceId = look.faceId !== false;
   look.beatSync = look.beatSync !== false;
   look.cutOnBeat = look.cutOnBeat === true;
+  look.punchLines = look.punchLines === true;
+  look.coldOpen = look.coldOpen === true;
+  look.pushIn = look.pushIn === true;
+  look.sfx = look.sfx === true;
   if (!["speaker", "full", "crop", "split"].includes(look.framing)) look.framing = "speaker";
   if (!["auto", "minimal", "wire", "red", "business", "corporate", "terminal", "exec", "doc", "kinetic"].includes(look.strapStyle)) look.strapStyle = "auto";
   if (!["every", "change"].includes(look.strapWhen)) look.strapWhen = "every";
@@ -2651,7 +2661,8 @@ async function renderClipPiece({ video, info, it, W, H, look, track, out, framin
   const hold = it.hold || 0;
   const aout = hold ? Math.min(0.25, hold) : it.seg.more ? 0.03 : 0.15;
   const aoutAt = Math.max(0, hold ? dur - hold : dur - aout);
-  const fadeV = `[v]${grade ? `${grade},` : ""}${fin}${fout}null[vo]`;
+  const push = look.pushIn ? `${pushInFilter(W, H, { from: it.pushFrom || 0 })},` : "";
+  const fadeV = `[v]${push}${grade ? `${grade},` : ""}${fin}${fout}null[vo]`;
   f.push(fadeV);
   const lift = gain ? `,volume=${gain.toFixed(2)}dB` : "";
   const clipA = info.hasAudio ? `[0:a]aresample=48000,aformat=channel_layouts=stereo${lift}` : `anullsrc=r=48000:cl=stereo`;
@@ -3243,6 +3254,118 @@ async function musicBeat(file) {
   return b && b.period > 0.25 && b.strength >= 0.3 ? b : null;
 }
 
+// The synthesised sound effects (scripts/sfx.py), made once into workspace/sfx; null on failure.
+let fxCache = null;
+async function soundEffects() {
+  if (fxCache) return fxCache;
+  fxCache = await new Promise((resolve) => {
+    const pr = spawn(PY, [path.join(ROOT, "scripts", "sfx.py")], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    pr.stdout.on("data", (d) => (out += d));
+    pr.on("error", () => resolve(null));
+    pr.on("close", () => {
+      try {
+        resolve(JSON.parse(out));
+      } catch {
+        resolve(null);
+      }
+    });
+    pr.stdin.end(JSON.stringify({ dir: path.join(WORKSPACE, "sfx") }));
+  });
+  return fxCache;
+}
+
+// A clip's words in Short time (as the captions place them): timed by the voice, a scene with its
+// pauses out mapped onto its pieces. [] when the clip has no word times.
+function shortWords(it) {
+  const s = it.tight ? it.tight.seg : it.seg;
+  if (!s.sayTimed?.length) return [];
+  const group = it.tight ? it.tight.items : [it];
+  const map = (t) => {
+    for (const g of group) {
+      if (t < g.seg.start) return g.t0;
+      if (t <= g.seg.end) return g.t0 + Math.min(t - g.seg.start, g.t1 - g.t0);
+    }
+    return group[group.length - 1].t1;
+  };
+  return s.sayTimed.map((w) => ({ text: w.text, start: map(w.start), end: Math.max(map(w.start) + 0.06, map(w.end)) })).filter((w) => w.start >= it.t0 - 0.01 && w.start < group[group.length - 1].t1 - 0.3);
+}
+
+const punchSchema = { type: "object", properties: { clips: { type: "array", items: { type: "object", properties: { n: { type: "integer" }, punch: { type: "string" } }, required: ["n", "punch"], additionalProperties: false } } }, required: ["clips"], additionalProperties: false };
+
+// Each clip's punch line (seg.punch: its words in the video's own time): 2-5 words the AI picks
+// from what is said (saved per video and words), else by rule (a number and what it counts, else
+// the strongest word). Clips under 3 s, or without word times, get none.
+async function pickPunches(p, segs, ai, update) {
+  const clips = segs.filter((sg) => sg.audio !== "voice" && sg.sayTimed?.length >= 4 && sg.sayTimed[sg.sayTimed.length - 1].end - sg.sayTimed[0].start >= 3);
+  if (!clips.length) return;
+  let picks = {};
+  if (ai?.engine) {
+    const texts = clips.map((sg) => sg.sayTimed.map((w) => w.text).join(" "));
+    const prompt = `These are the spoken words of the clips in a short video cut from a talk. For each clip, copy EXACTLY 2 to 5 consecutive words from it that hit hardest (a number with what it counts, a striking claim, a memorable phrase): they will be shown in big type as they are said. Copy the words as written, in order, without changing or adding any.
+
+${texts.map((t, k) => `Clip ${k + 1}: ${t}`).join("\n")}
+
+Reply with ONLY JSON: {"clips": [{"n": 1, "punch": "..."}]}`;
+    try {
+      const r = await cached("punch", { video: p.videoPath, question: texts }, async () => {
+        update({ step: "The AI is picking the punch lines" });
+        return parseJson(await askAI(ai, prompt, punchSchema, () => {}));
+      });
+      for (const x of r.value?.clips || []) picks[x.n - 1] = x.punch;
+    } catch (e) {
+      update({ log: `AI punch lines skipped (${e.message}); picked by rule.` });
+      picks = {};
+    }
+  }
+  clips.forEach((sg, k) => {
+    const r = findPunch(sg.sayTimed, picks[k]) || rulePunch(sg.sayTimed);
+    if (r) sg.punch = sg.sayTimed.slice(r[0], r[1] + 1);
+  });
+}
+
+// The punch lines in Short time: a clip's punch words mapped onto where they play (a scene with its
+// pauses out: onto its pieces), at most one every 4 s.
+function punchWindows(plan) {
+  const out = [];
+  let last = -10;
+  for (const it of plan) {
+    if (it.kind !== "clip" || it.tightOf || it.flash) continue;
+    const s = it.tight ? it.tight.seg : it.seg;
+    if (!s.punch?.length) continue;
+    const group = it.tight ? it.tight.items : [it];
+    const map = (t) => {
+      for (const g of group) {
+        if (t < g.seg.start) return g.t0;
+        if (t <= g.seg.end) return g.t0 + Math.min(t - g.seg.start, g.t1 - g.t0);
+      }
+      return group[group.length - 1].t1;
+    };
+    const words = s.punch.map((w) => ({ text: w.text, start: map(w.start), end: Math.max(map(w.start) + 0.06, map(w.end)) })).filter((w) => w.start >= it.t0 - 0.01 && w.start < group[group.length - 1].t1 - 0.3);
+    if (!words.length || words[0].start - last < 4) continue;
+    last = words[words.length - 1].end;
+    out.push({ words, until: group[group.length - 1].t1 - 0.05 });
+  }
+  return out;
+}
+
+// The cold open's flashes: up to three clips with a punch line, different speakers first, each
+// 0.9 s of footage around its key word (the word said 0.45 s in).
+export function coldOpenFlashes(segs, total = Infinity) {
+  const withPunch = segs.filter((sg) => sg.punch?.length);
+  const pick = [];
+  const seen = new Set();
+  for (const sg of withPunch) if (pick.length < 3 && !seen.has(sg.speaker || sg.id)) (pick.push(sg), seen.add(sg.speaker || sg.id));
+  for (const sg of withPunch) if (pick.length < 3 && !pick.includes(sg)) pick.push(sg);
+  if (pick.length < 2) return [];
+  return pick.map((sg) => {
+    const k = keyWord(sg.punch);
+    const t = sg.punch[k].start;
+    const start = Math.max(0, Math.min(total - 0.9, t - 0.45));
+    return { kind: "clip", flash: sg.punch[k].text.replace(/[.,;:!?"]+$/, "").toUpperCase(), text: "", seg: { ...sg, start, end: start + 0.9, parts: [], captionText: "", sayTimed: undefined, punch: undefined, speaker: "", flag: undefined, cont: false, more: false } };
+  });
+}
+
 // Moves every cut later to the next beat (period seconds apart, the first at 0) by holding the
 // part before it; parts of one scene (pauses taken out) play as one. Lengths stay whole frames.
 export function holdToBeats(plan, period, fps = 30) {
@@ -3541,6 +3664,14 @@ export async function renderShort(p, dir, update, opts = {}) {
   if (scenes.length < segs0.length) update({ log: `Left out ${short.segments.length - scenes.length} scene(s) that repeat a line or another scene.` });
   if (trimmed) update({ log: `Cut the repeated part out of ${trimmed} scene(s).` });
   if (!quoteClips.length && !scenes.length) throw new Error("Nothing to show: add lines or scenes.");
+  // flair: each clip's punch line (2-5 words, in the video's own time), picked once
+  if (look.punchLines || look.coldOpen) {
+    try {
+      await pickPunches(p, [...quoteClips, ...scenes], opts.ai, update);
+    } catch (e) {
+      update({ log: `Punch lines skipped (${e.message}).` });
+    }
+  }
 
   // 1. Timeline: the style's opener, cards and clips in order, the closer; voice-overs are
   //    voiced first (they set lengths).
@@ -3562,6 +3693,15 @@ export async function renderShort(p, dir, update, opts = {}) {
     ...(withMontage("closerShow") ? [{ kind: "montage", len: montageLen }] : []),
     ...(reveal("closerShow") && st.closer !== "none" && (look.endLogo || meta.endText) ? [{ kind: "closer", len: st.closerSeconds }] : []),
   ];
+  // flair: a cold open: up to three flashes, each a different speaker just before their punch line's
+  // key word (shown huge), before the opener
+  if (look.coldOpen) {
+    const flashes = coldOpenFlashes([...quoteClips, ...scenes], p.duration);
+    if (flashes.length) {
+      plan = [...flashes, ...plan];
+      update({ log: `Cold open: ${flashes.map((f) => `“${f.flash}”`).join(", ")}.` });
+    }
+  }
   // v4: the pauses out: each clip (or part) becomes its spoken pieces, played back to back with
   // hard cuts. Every piece is cut from the video with its own sound and trimmed to whole frames,
   // so picture and sound stay together however many cuts there are.
@@ -3569,7 +3709,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     const before = plan.filter((it) => it.kind === "clip").reduce((a, it) => a + it.seg.end - it.seg.start, 0);
     let cuts = 0;
     plan = plan.flatMap((it) => {
-      if (it.kind !== "clip" || it.text?.trim() || it.seg.audio === "voice") return [it];
+      if (it.kind !== "clip" || it.flash || it.text?.trim() || it.seg.audio === "voice") return [it];
       const keep = keepPieces(it.seg.start, it.seg.end, silences, look);
       if (keep.length === 1 && keep[0].start === it.seg.start && keep[0].end === it.seg.end) return [it];
       cuts += keep.length - 1;
@@ -3601,7 +3741,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     it.t0 = t;
     it.t1 = t + len;
     t += len;
-    if (it.kind === "clip") it.cues = cues.filter((c) => c.end > it.seg.start && c.start < it.seg.start + len);
+    if (it.kind === "clip") it.cues = it.flash ? [] : cues.filter((c) => c.end > it.seg.start && c.start < it.seg.start + len);
   }
   // Every cut on a beat of the music: the music starts on a beat, and the part before each cut
   // runs up to one beat longer (a clip's picture runs on while its sound fades where it ended)
@@ -3780,6 +3920,8 @@ export async function renderShort(p, dir, update, opts = {}) {
     else if (it.kind === "card") await renderCardPiece({ video: p.videoPath, dir, it, W, H, out: file, accent: look.cardAccent, hasAudio: info.hasAudio });
     else {
       const head = it.tightOf || it;
+      // the push-in carries on through a scene's pieces (pauses taken out)
+      it.pushFrom = head.tight ? it.seg.start - head.tight.seg.start : 0;
       const tr = tracks[units.indexOf(head)];
       const track = head.tight ? sliceTrack(tr, it.seg.start - head.tight.seg.start, it.seg.end - head.tight.seg.start) : tr?.shots ? sliceTrack(tr, 0, it.t1 - it.t0) : tr;
       let gain = 0;
@@ -3795,7 +3937,7 @@ export async function renderShort(p, dir, update, opts = {}) {
         code: codeStamp(path.join(ROOT, "server", "shorts5.js"), path.join(ROOT, "server", "graphics5.js")),
         video: fileStamp(p.videoPath), start: it.seg.start, dur: +(it.t1 - it.t0).toFixed(6), hold: it.hold || 0, cont: !!it.seg.cont, more: !!it.seg.more,
         voice: it.voiceWav ? await fileHash(it.voiceWav) : null, voiceDur: it.voiceDur || 0,
-        W, H, framing, zoom: look.zoom, underVoice: look.underVoice, track: track || null, grade, gain, voiceGain, audio: info.hasAudio,
+        W, H, framing, zoom: look.zoom, underVoice: look.underVoice, track: track || null, grade, gain, voiceGain, audio: info.hasAudio, push: look.pushIn ? it.pushFrom || 0 : null,
       };
       const r = await cachedPiece("clip", key, (o) => renderClipPiece({ video: p.videoPath, info, it, W, H, look, track, out: o, framing, grade, gain, voiceGain }));
       file = r.file;
@@ -3828,8 +3970,26 @@ export async function renderShort(p, dir, update, opts = {}) {
   }
   update({ step: `Adding the ${st.name} graphics`, progress: 0.85 });
   const { ass, srt } = buildOverlay({ W, H, items: plan, look, st, meta, cardText: cardText(W, H, look) });
+  // flair: the hardest-hitting words of a clip in big type as they are said (captions quiet then)
+  let punchFile = "";
+  let shown = [];
+  const flashes = plan.filter((it) => it.flash);
+  if (look.punchLines || flashes.length) {
+    try {
+      const wins = punchWindows(plan);
+      if (wins.length || flashes.length) {
+        const r = punchAss({ W, H, windows: look.punchLines ? wins : [], flashes: flashes.map((it) => ({ word: it.flash, t0: it.t0, t1: it.t1 })), accent: /^#[0-9a-f]{6}$/i.test(look.accent || "") ? look.accent : st.colors.primary || "#E9A80C" });
+        shown = r.shown;
+        punchFile = path.join(work, "punch.ass");
+        await fsp.writeFile(punchFile, r.ass);
+        if (look.punchLines && wins.length) update({ log: `Punch lines in big type: ${wins.length} (${wins.map((w) => `“${w.words.map((x) => x.text).join(" ")}”`).join(", ")}).` });
+      }
+    } catch (e) {
+      update({ log: `Punch lines skipped (${e.message}).` });
+    }
+  }
   const assFile = path.join(work, "overlay.ass");
-  await fsp.writeFile(assFile, ass);
+  await fsp.writeFile(assFile, quietCaptions(ass, shown));
   const final = path.join(out, "short.mp4");
   const esc = (f) => f.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
   const assF = `ass='${esc(assFile)}':fontsdir='${esc(FONTS_DIR)}'`;
@@ -3844,7 +4004,7 @@ export async function renderShort(p, dir, update, opts = {}) {
   for (const file of pieces) args.push("-i", file);
   plan.forEach((it, k) => {
     const d = (it.t1 - it.t0).toFixed(6);
-    f.push(`[${k}:v]trim=duration=${d},setpts=PTS-STARTPTS[pv${k}]`);
+    f.push(`[${k}:v]trim=duration=${d},setpts=PTS-STARTPTS,setsar=1[pv${k}]`);
     f.push(`[${k}:a]aresample=48000,apad,atrim=duration=${d},asetpts=PTS-STARTPTS[pa${k}]`);
   });
   f.push(`${plan.map((_, k) => `[pv${k}][pa${k}]`).join("")}concat=n=${plan.length}:v=1:a=1[jv][ja]`);
@@ -3873,7 +4033,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     f.push(`[${v}][llg]overlay=W-w-${Math.round(u * 40)}:max(${Math.round(u * 20)}\\,${cy}-h/2):shortest=1:enable='between(t,${a0.toFixed(2)},${a1.toFixed(2)})'[ll]`);
     v = "ll";
   }
-  f.push(`[${v}]${assF}[v]`);
+  f.push(punchFile ? `[${v}]${assF},ass='${esc(punchFile)}':fontsdir='${esc(FONTS_DIR)}'[v]` : `[${v}]${assF}[v]`);
   // background music, ducked under speech and voice-overs
   let a = "[ja]";
   const music = look.music && look.musicVolume > 0 ? earlyMusic || (await musicTrack({ look, st, dir, work, seconds: total })) : "";
@@ -3909,6 +4069,19 @@ export async function renderShort(p, dir, update, opts = {}) {
     f.push(`[mu][sc]sidechaincompress=threshold=0.015:ratio=8:attack=40:release=700[md]`);
     f.push(`[sp][md]amix=inputs=2:duration=first:normalize=0[a]`);
     a = "[a]";
+  }
+  // sound effects: whooshes into cards, a swish under each punch line, a boom to open and close
+  if (look.sfx) {
+    const fx = await soundEffects();
+    const list = fx ? sfxCues(plan, shown, fx) : [];
+    if (list.length) {
+      const first = args.filter((x) => x === "-i").length;
+      list.forEach((c) => args.push("-i", c.file));
+      list.forEach((c, k) => f.push(`[${first + k}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${c.gainDb}dB,adelay=${Math.round(c.t * 1000)}|${Math.round(c.t * 1000)}[fx${k}]`));
+      f.push(`${a}${list.map((_, k) => `[fx${k}]`).join("")}amix=inputs=${list.length + 1}:duration=first:normalize=0,alimiter=limit=0.7:attack=2:release=60:level=false[afx]`);
+      a = "[afx]";
+      update({ log: `Sound effects: ${list.length}.` });
+    }
   }
   args.push("-filter_complex", f.join(";"), "-map", "[v]", "-map", a, ...ENCODE, "-movflags", "+faststart", final);
   await run("ffmpeg", args);

@@ -31,7 +31,7 @@ try {
   const put = await s.api("PUT", `/api/shorts5/${p.id}/short`, { short });
   if (put.status !== 200) throw new Error(`short: ${JSON.stringify(put.data)}`);
   const t0 = Date.now();
-  const { data: r } = await s.api("POST", `/api/shorts5/${p.id}/render`, {});
+  const { data: r } = await s.api("POST", `/api/shorts5/${p.id}/render`, process.env.TEST_ENGINE ? { engine: process.env.TEST_ENGINE } : {});
   const job = await s.waitJob(r.jobId);
   if (job.status !== "done") throw new Error(`render failed: ${job.error}\n${job.log.join("\n")}`);
   const proj = (await s.api("GET", `/api/shorts5/${p.id}`)).data;

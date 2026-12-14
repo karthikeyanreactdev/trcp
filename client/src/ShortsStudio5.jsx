@@ -2476,6 +2476,13 @@ function Graphics({ id, p, short, setShort, look, setLook, upload, assetUrl, flu
             </div>
             <label className="check tight"><input type="checkbox" checked={look.beatSync !== false} onChange={(e) => setLook("beatSync", e.target.checked)} /> Start the music so its beats fall on the cuts</label>
             <label className="check tight"><input type="checkbox" checked={look.cutOnBeat === true} onChange={(e) => setLook("cutOnBeat", e.target.checked)} /> Every cut on a beat (each part runs up to one beat longer)</label>
+            <div className="row tightrow">
+              <span className="hint">Flair</span>
+              <label className="check tight"><input type="checkbox" checked={look.punchLines === true} onChange={(e) => setLook("punchLines", e.target.checked)} /> Punch lines in big type</label>
+              <label className="check tight"><input type="checkbox" checked={look.coldOpen === true} onChange={(e) => setLook("coldOpen", e.target.checked)} /> Cold open</label>
+              <label className="check tight"><input type="checkbox" checked={look.pushIn === true} onChange={(e) => setLook("pushIn", e.target.checked)} /> Slow push-in</label>
+              <label className="check tight"><input type="checkbox" checked={look.sfx === true} onChange={(e) => setLook("sfx", e.target.checked)} /> Sound effects</label>
+            </div>
           </div>
         )}
       </div>
