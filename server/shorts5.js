@@ -154,6 +154,8 @@ export const DEFAULT_LOOK = {
   voiceLevel: true,
   // the speaker crop holds still through small moves and eases to a new place (calm.js)
   calmCamera: true,
+  // the music starts where its beats fall on the most cuts (beats.py)
+  beatSync: true,
 };
 
 // a picture a card uses: a file in the project (never outside it), or a link / data URL as is
@@ -1206,6 +1208,7 @@ export function tidyShort(short = {}, total = Infinity) {
   look.loudness = look.loudness === 0 || look.loudness === "off" ? 0 : num(look.loudness, -14, -24, -9);
   look.voiceLevel = look.voiceLevel !== false;
   look.calmCamera = look.calmCamera !== false;
+  look.beatSync = look.beatSync !== false;
   if (!["speaker", "full", "crop", "split"].includes(look.framing)) look.framing = "speaker";
   if (!["auto", "minimal", "wire", "red", "business", "corporate", "terminal", "exec", "doc", "kinetic"].includes(look.strapStyle)) look.strapStyle = "auto";
   if (!["every", "change"].includes(look.strapWhen)) look.strapWhen = "every";
@@ -3135,9 +3138,61 @@ async function musicTrack({ look, st, dir, work, seconds }) {
     pr.stderr.on("data", (d) => (err += d));
     pr.on("error", reject);
     pr.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`Making the music failed: ${err.trim().split("\n").pop()}`))));
-    pr.stdin.end(JSON.stringify({ mood, seconds: seconds + 0.5, out }));
+    pr.stdin.end(JSON.stringify({ mood, seconds: seconds + 2.5, out })); // room to start up to a beat late
   });
   return { file: out, loop: false };
+}
+
+// The beat of a music file (scripts/beats.py), saved per file; null when it has no clear beat.
+async function musicBeat(file) {
+  const r = await cached("beats", { video: file, question: 120, code: path.join(ROOT, "scripts", "beats.py") }, () =>
+    new Promise((resolve) => {
+      const pr = spawn(PY, [path.join(ROOT, "scripts", "beats.py")], { stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      pr.stdout.on("data", (d) => (out += d));
+      pr.on("error", () => resolve(null));
+      pr.on("close", () => {
+        try {
+          const j = JSON.parse(out);
+          resolve(j.error ? null : j);
+        } catch {
+          resolve(null);
+        }
+      });
+      pr.stdin.end(JSON.stringify({ file, seconds: 120 }));
+    }),
+  ).catch(() => ({ value: null }));
+  const b = r.value;
+  return b && b.period > 0.25 && b.strength >= 0.3 ? b : null;
+}
+
+// Where the picture cuts in the finished Short: the starts of its parts, except a scene's own
+// pieces (pauses taken out) which play as one.
+export function cutTimes(plan) {
+  const out = [];
+  plan.forEach((it, k) => {
+    if (k === 0) return;
+    const head = it.tightOf || it;
+    const prev = plan[k - 1].tightOf || plan[k - 1];
+    if (head !== prev) out.push(it.t0);
+  });
+  return out;
+}
+
+// Where in the music to start so its beats (phase + k·period) fall on the most cuts: the offset
+// in [0, period) with the smallest total distance from each cut to its nearest beat.
+export function beatOffset(cuts, { period, phase }) {
+  const dist = (c, off) => {
+    const d = (((c + off - phase) % period) + period) % period;
+    return Math.min(d, period - d);
+  };
+  let best = { offset: 0, cost: Infinity };
+  for (let off = 0; off < period; off += 0.005) {
+    const cost = cuts.reduce((a, c) => a + dist(c, off), 0);
+    if (cost < best.cost - 1e-9) best = { offset: off, cost };
+  }
+  const near = cuts.filter((c) => dist(c, best.offset) <= 0.05).length;
+  return { offset: Math.round(best.offset * 1000) / 1000, near };
 }
 
 // Animate a logo into PNG frames (scripts/logoanim.py); returns the frame pattern.
@@ -3690,7 +3745,18 @@ export async function renderShort(p, dir, update, opts = {}) {
       }
     }
     f.push(`[ja]asplit[sp][sc]`);
-    f.push(`[${mi}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:${total.toFixed(3)},volume=${vol.toFixed(3)},afade=t=in:st=0:d=0.8,afade=t=out:st=${Math.max(0, total - 2).toFixed(3)}:d=2[mu]`);
+    // start the music where its beats land on the cuts
+    let from = 0;
+    if (look.beatSync) {
+      const beat = await musicBeat(music.file);
+      if (beat) {
+        const cuts = cutTimes(plan);
+        const fit = beatOffset(cuts, beat);
+        from = fit.offset;
+        update({ log: `Music lined up with the cuts: ${fit.near} of ${cuts.length} cut(s) within 50 ms of a beat (${Math.round(60 / beat.period)} BPM).` });
+      }
+    }
+    f.push(`[${mi}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=${from.toFixed(3)}:${(from + total).toFixed(3)},asetpts=PTS-STARTPTS,volume=${vol.toFixed(3)},afade=t=in:st=0:d=0.8,afade=t=out:st=${Math.max(0, total - 2).toFixed(3)}:d=2[mu]`);
     f.push(`[mu][sc]sidechaincompress=threshold=0.015:ratio=8:attack=40:release=700[md]`);
     f.push(`[sp][md]amix=inputs=2:duration=first:normalize=0[a]`);
     a = "[a]";
