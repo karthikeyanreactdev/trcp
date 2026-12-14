@@ -20,6 +20,9 @@ import { spawn as spawnRaw, execFileSync } from "node:child_process";
 import { probe, duration, concatCopy, concatAudio } from "./ffmpeg.js";
 import { track, onStop } from "./jobctx.js";
 import { assetRef, parseLooseJson, num } from "./safe.js";
+import { findOffset, shiftedSrt, vadSegments } from "./sync.js";
+import { cached } from "./analysis-cache.js";
+import { calmTrack } from "./calm.js";
 import { measure as measureLoudness, gainTo, normalizeFile, DEFAULTS as LOUD } from "./loudness.js";
 // v4: every program a job starts is tracked, so Stop can end it at once
 const spawn = (...a) => track(spawnRaw(...a));
@@ -149,6 +152,8 @@ export const DEFAULT_LOOK = {
   // every speaker (and the voice-over) brought to the same level before mixing, so a quiet
   // microphone is not lost next to a loud one
   voiceLevel: true,
+  // the speaker crop holds still through small moves and eases to a new place (calm.js)
+  calmCamera: true,
 };
 
 // a picture a card uses: a file in the project (never outside it), or a link / data URL as is
@@ -1032,6 +1037,42 @@ export function matchQuote(text, cues) {
   if (!best || best.f1 < 0.55) return null;
   return { start: Math.max(0, words[best.i].start - 0.12), end: words[best.j].end + 0.25, score: Math.round(best.f1 * 100) / 100 };
 }
+// Are the subtitles in step with the sound? (sync.js) Subtitles made by Whisper from this video
+// are; a file from elsewhere (another release, a cut intro) can be seconds or minutes off, and
+// then every clip lands on the wrong words. Returns { info, text }: `text` is the subtitles
+// moved into step when the check is sure (null otherwise).
+export async function syncTranscript(p, update = () => {}) {
+  if (!p.srtText || /^whisper/i.test(p.subtitlesName || "") || !fs.existsSync(p.videoPath)) return null;
+  const cues = parseSrt(p.srtText);
+  update({ step: "Checking the subtitles' timing against the sound" });
+  const segs = await vadSegments(p.videoPath).catch(() => null);
+  const sound = segs ? { segs, seconds: p.duration } : { db: (await silenceMap(p, {}, update)).db };
+  const r = findOffset(cues, sound);
+  if (!r) return null;
+  const info = { ...r, by: segs ? "vad" : "level", at: new Date().toISOString() };
+  if (!r.trusted || Math.abs(r.offset) < 0.3) {
+    update({ log: r.trusted ? "Subtitles are in step with the sound." : `Couldn't tell for sure whether the subtitles are in step with the sound (lift ${r.lift}); kept as they are.` });
+    return { info: { ...info, applied: 0 }, text: null };
+  }
+  update({ log: `The subtitles were ${Math.abs(r.offset).toFixed(1)} s ${r.offset < 0 ? "late" : "early"} (the same in every third of the video): moved into step.` });
+  return { info: { ...info, applied: r.offset }, text: shiftedSrt(cues, r.offset) };
+}
+
+// Does [start, end] hold the words the AI quoted for it? "ok" when the quote is found there (or
+// there is no quote to check), "moved" with the stretch where the quote is said elsewhere (the
+// same length, starting there), "missing" when the quote is nowhere in the transcript.
+export function checkQuote(quote, start, end, cues) {
+  const words = String(quote || "").split(/\s+/).filter(Boolean);
+  if (words.length < 4 || !cues?.length) return { status: "ok", start, end };
+  const near = cues.filter((c) => c.end > start - 3 && c.start < end + 3);
+  const here = matchQuote(quote, near);
+  if (here && here.start < end && here.end > start - 1) return { status: "ok", start, end };
+  const there = matchQuote(quote, cues);
+  if (!there) return { status: "missing", start, end };
+  const s = Math.max(0, there.start);
+  return { status: "moved", start: s, end: s + Math.max(end - start, there.end - there.start), score: there.score };
+}
+
 // Every line with where it was found, and which ones play: Bold first, then Fresh, then
 // Insightful (each kind in the order given), while they fit in quoteMax seconds.
 export function placeQuotes(quotes, cues, max, look = {}, silences = null) {
@@ -1164,6 +1205,7 @@ export function tidyShort(short = {}, total = Infinity) {
   look.musicVolume = Math.max(0, Math.min(1, Number.isFinite(Number(look.musicVolume)) ? Number(look.musicVolume) : 0.35));
   look.loudness = look.loudness === 0 || look.loudness === "off" ? 0 : num(look.loudness, -14, -24, -9);
   look.voiceLevel = look.voiceLevel !== false;
+  look.calmCamera = look.calmCamera !== false;
   if (!["speaker", "full", "crop", "split"].includes(look.framing)) look.framing = "speaker";
   if (!["auto", "minimal", "wire", "red", "business", "corporate", "terminal", "exec", "doc", "kinetic"].includes(look.strapStyle)) look.strapStyle = "auto";
   if (!["every", "change"].includes(look.strapWhen)) look.strapWhen = "every";
@@ -1360,6 +1402,13 @@ export function createShortsStore(root) {
       if (parseSrt(srtText).length < 2) throw new Error("No subtitle lines with times were found.");
       p.srtText = srtText;
       p.subtitlesName = name;
+      p.syncCheck = null; // new subtitles: their timing is checked again
+      return view(save(p));
+    },
+    // the last timing check of the subtitles against the sound (see syncTranscript)
+    setSync(id, info) {
+      const p = load(id);
+      p.syncCheck = info;
       return view(save(p));
     },
     rename(id, title) {
@@ -1567,8 +1616,8 @@ const draftSchema = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["start", "end", "speaker", "why"],
-        properties: { start: { type: "string" }, end: { type: "string" }, speaker: { type: "string" }, why: { type: "string" } },
+        required: ["start", "end", "speaker", "why", "quote"],
+        properties: { start: { type: "string" }, end: { type: "string" }, speaker: { type: "string" }, why: { type: "string" }, quote: { type: "string" } },
       },
     },
     intro: { type: "object", additionalProperties: false, required: ["title", "text"], properties: { title: { type: "string" }, text: { type: "string" } } },
@@ -1848,7 +1897,9 @@ ${onScreen}<transcript>
 ${compactSrt(cues)}
 </transcript>
 
-Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:SS", "end": "HH:MM:SS", "speaker": "...", "why": "..."${cuts ? `, "parts": [optional, see the rules]` : ""}}], "intro": {"title": "...", "text": "..."}, "outro": {"title": "...", "text": "..."}, "graphics": {"openerTitle": "...", "dateline": "...", "event": "...", "label": "...", "tickerText": "...", "endText": "...", "endSub": "..."}${chosen.length ? "" : `, "topics": [{"title": "...", "category": "...", "start": "HH:MM:SS", "end": "HH:MM:SS", "about": "..."}]`}}`;
+- For every segment also give "quote": its first 8-15 words copied exactly from the transcript (they are used to check the times).
+
+Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:SS", "end": "HH:MM:SS", "speaker": "...", "why": "...", "quote": "..."${cuts ? `, "parts": [optional, see the rules]` : ""}}], "intro": {"title": "...", "text": "..."}, "outro": {"title": "...", "text": "..."}, "graphics": {"openerTitle": "...", "dateline": "...", "event": "...", "label": "...", "tickerText": "...", "endText": "...", "endSub": "..."}${chosen.length ? "" : `, "topics": [{"title": "...", "category": "...", "start": "HH:MM:SS", "end": "HH:MM:SS", "about": "..."}]`}}`;
 
   update({ step: "The AI is watching for the best moments…", progress: 0.15 });
   const t0 = Date.now();
@@ -1888,11 +1939,21 @@ Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:
     unsureNotes.push(`${hms(a)}: the sentence is longer than ${sceneMax} s`);
     return [a, fin.end];
   };
+  let moved = 0;
   const segments = (d.segments || [])
-    .map((x) => {
-      const s = tsToSeconds(x.start);
-      const e = tsToSeconds(x.end);
+    .map((x, n) => {
+      let s = tsToSeconds(x.start);
+      let e = tsToSeconds(x.end);
       if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
+      // The AI's times are checked against its own quote of the words: a time that does not
+      // hold those words is moved to where they are said (or flagged when they are nowhere).
+      const q = checkQuote(x.quote, s, e, all);
+      if (q.status === "moved") {
+        update({ log: `Scene ${n + 1}: the AI's time ${hms(s)} doesn't hold "${String(x.quote).slice(0, 60)}…": moved to ${hms(q.start)}, where it is said.` });
+        [s, e] = [q.start, q.end];
+        moved += 1;
+        if (Array.isArray(x.parts)) x.parts = null; // its parts were timed on the wrong stretch
+      } else if (q.status === "missing") update({ log: `⚠ Scene ${n + 1} (${hms(s)}): the AI's quote is not in the transcript; check this scene.` });
       // v3: cut into parts (when asked): each part on whole subtitle lines, the parts together
       // no longer than the longest scene allowed
       if (cuts && Array.isArray(x.parts) && x.parts.length >= 2) {
@@ -1930,6 +1991,7 @@ Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:
     .slice(0, MAX_SCENES);
   // v4: sentence ends that couldn't be decided for sure, for checking by hand
   for (const n of unsureNotes) update({ log: `⚠ Check the ending at ${n}.` });
+  if (moved) update({ log: `Checked the AI's times against its quotes: ${moved} scene(s) moved to where the words are said.` });
   // v3: whatever still touches a line (or an earlier scene) is cut out
   {
     const taken = [...lineRanges];
@@ -2249,7 +2311,7 @@ async function seatsFromAround(p, spans, tracks, update) {
     if (room > 3) all.push({ start: e, len: Math.min(CTX, room), speaker: "" });
   }
   update({ step: "Finding who sits where in the wide shots" });
-  const v = await findVoices(p.videoPath, all);
+  const v = await findVoicesSaved(p.videoPath, all);
   if (!v?.clips) return 0;
   all.forEach((c, j) => (c.turns = v.clips[j] || []));
   const tr = await findFaces4(p.videoPath, all, FACE_OPTS);
@@ -2271,7 +2333,7 @@ export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   if (!items.length) throw new Error("Add some lines or scenes first.");
   const spans = items.map((it) => ({ start: it.start, len: Math.max(0.5, it.end - it.start), speaker: it.speaker || "" }));
   update({ step: `Listening for who speaks in ${items.length} lines and scenes`, progress: 0.1 });
-  const voices = await findVoices(p.videoPath, spans);
+  const voices = await findVoicesSaved(p.videoPath, spans);
   const main = spans.map((s, k) => {
     s.turns = voices?.clips?.[k] || [];
     const tot = {};
@@ -2698,18 +2760,28 @@ async function ownNameCard(videoPath, t, len, speaker, dir) {
   return false;
 }
 
-// v4: where the picture cuts to another camera inside a clip (seconds into it)
-function shotCuts(videoPath, start, len) {
+// v4: where the picture cuts to another camera inside a clip (seconds into it); saved per video
+async function shotCuts(videoPath, start, len) {
+  return (await cached("cuts", { video: videoPath, question: [+start.toFixed(3), +len.toFixed(3)] }, () => shotCutsRaw(videoPath, start, len))).value || [];
+}
+function shotCutsRaw(videoPath, start, len) {
   return new Promise((resolve) => {
     // frames half a second apart: a slide that animates in changes little from frame to frame
     // (0.05) but a lot over half a second (0.34); a talking close-up stays under 0.08
     const pr = spawn("ffmpeg", ["-hide_banner", "-ss", start.toFixed(3), "-t", len.toFixed(3), "-i", videoPath, "-an", "-vf", "fps=2,scale=320:-2,select='gt(scene,0.25)',showinfo", "-f", "null", "-"], { stdio: ["ignore", "ignore", "pipe"] });
     let err = "";
     pr.stderr.on("data", (d) => (err += d));
-    pr.on("error", () => resolve([]));
-    pr.on("close", () => resolve([...err.matchAll(/pts_time:([\d.]+)/g)].map((m) => +m[1] - 0.25).filter((t) => t > 0.4 && t < len - 0.4)));
+    pr.on("error", () => resolve(null));
+    // null (not saved, read as no cuts) when ffmpeg did not finish, e.g. stopped
+    pr.on("close", (code) => resolve(code !== 0 ? null : [...err.matchAll(/pts_time:([\d.]+)/g)].map((m) => +m[1] - 0.25).filter((t) => t > 0.4 && t < len - 0.4)));
   });
 }
+// who speaks when (scripts/voices.py), saved per video and clips; null (models missing) is not saved
+async function findVoicesSaved(video, clips) {
+  const question = clips.map((c) => ({ start: c.start, len: c.len }));
+  return (await cached("voices", { video, question, code: path.join(ROOT, "scripts", "voices.py") }, () => findVoices(video, clips))).value;
+}
+
 // v4: the speaker per shot: a clip that cuts from a close-up to the wide stage shot (or a slide)
 // is looked at shot by shot, so each shot gets its own framing instead of one for the whole clip
 async function findFaces4Shots(moviePath, spans, opts = {}) {
@@ -2742,9 +2814,14 @@ async function findFaces4Shots(moviePath, spans, opts = {}) {
   });
 }
 
-// v4: the speaker finder on full-size frames (scripts/faces5.py); v2/v3 keep scripts/faces.py
+// v4: the speaker finder on full-size frames (scripts/faces5.py); v2/v3 keep scripts/faces.py.
+// Saved per video and question (analysis-cache.js): a second shape or a render again reads it back.
+async function findFaces4(moviePath, clips, opts = {}) {
+  const question = { clips: clips.map((c) => ({ start: c.start, len: c.len, speaker: c.speaker || "", turns: c.turns || [] })), opts };
+  return (await cached("faces5", { video: moviePath, question, code: path.join(ROOT, "scripts", "faces5.py") }, () => findFaces4Raw(moviePath, clips, opts))).value;
+}
 const FACE_MODEL4 = path.join(os.homedir(), ".cache", "recap-faces", "face_detection_yunet_2023mar.onnx");
-function findFaces4(moviePath, clips, opts = {}) {
+function findFaces4Raw(moviePath, clips, opts = {}) {
   return new Promise((resolve, reject) => {
     const pr = spawn(path.join(ROOT, "tts-env", "bin", "python"), [path.join(ROOT, "scripts", "faces5.py")], { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -3373,7 +3450,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     // listen first: who is heard when (the clips only), so the frame follows the voice
     update({ step: "Listening for who speaks in each clip", progress: 0.3 });
     const t0 = Date.now();
-    const voices = await findVoices(p.videoPath, spans);
+    const voices = await findVoicesSaved(p.videoPath, spans);
     if (voices?.clips) {
       spans.forEach((s, k) => (s.turns = voices.clips[k] || []));
       update({ log: `Heard ${voices.voices} voice${voices.voices === 1 ? "" : "s"} in the clips (${Math.round((Date.now() - t0) / 1000)} s).` });
@@ -3485,6 +3562,10 @@ export async function renderShort(p, dir, update, opts = {}) {
       update({ log: `Couldn't find faces (${e.message}); showing the whole frame instead.` });
     }
   }
+
+  // 2a. A calm camera: the 9:16 crop holds still through small head moves and eases (or cuts,
+  //     for another seat) to where the speaker has settled, instead of following every twitch
+  if (look.calmCamera) tracks = tracks.map((tr) => calmTrack(tr));
 
   // 2b. Every speaker at the same level (and the voice-over too): each scene's speech is
   //     measured once, as a whole, so the pieces of one scene get the same gain.

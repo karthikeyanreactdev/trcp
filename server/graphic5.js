@@ -818,7 +818,16 @@ function onFace(c, w, h, face, at = 0.42) {
 function followFace(c, w, h, faces, place = 0.42) {
   const at = faces.map((f) => ({ t: f.t0, ...onFace(c, w, h, f.face, place) }));
   if (!at.length) return { x: String(c.x), y: String(c.y) };
-  const expr = (k) => [String(at[0][k]), ...at.slice(1).map((a, i) => (a[k] !== at[i][k] ? `${a[k] - at[i][k]}*gte(t\\,${a.t.toFixed(3)})` : null)).filter(Boolean)].join("+");
+  // a small move (the same person shifting in their seat) eases over 0.6 s like a camera
+  // operator would; a big one (another person) is a cut
+  const big = { x: w * 0.15, y: h * 0.15 };
+  const step = (k, a, prev) => {
+    const d = a[k] - prev[k];
+    if (!d) return null;
+    const t0 = a.t.toFixed(3);
+    return Math.abs(d) > big[k] ? `${d}*gte(t\\,${t0})` : `${d}*clip((t-${t0})/0.6\\,0\\,1)`;
+  };
+  const expr = (k) => [String(at[0][k]), ...at.slice(1).map((a, i) => step(k, a, at[i])).filter(Boolean)].join("+");
   return { x: `'${expr("x")}'`, y: `'${expr("y")}'` };
 }
 

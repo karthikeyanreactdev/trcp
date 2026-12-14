@@ -642,6 +642,9 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
                     </select>
                   </span>
                 )}
+                {(look.framing === "speaker" || look.framing === "split") && (
+                  <label className="check tight"><input type="checkbox" checked={look.calmCamera !== false} onChange={(e) => setLook("calmCamera", e.target.checked)} /> Calm camera: hold still, ease to a new place, cut to another seat</label>
+                )}
                 <span className="hint">
                   {look.framing === "speaker"
                     ? "Keeps whoever is talking in the vertical frame; shots with nobody clear show the whole frame."

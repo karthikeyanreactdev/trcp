@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
-import { createShortsStore, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, proposeEdges, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./shorts5.js";
+import { createShortsStore, syncTranscript, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, proposeEdges, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./shorts5.js";
 import { createEventStore } from "./events5.js";
 import { graphicView, setGraphic, planScenes, addSessionScene, exportToConcat, openInConcat, loadGraphic, renderGraphic, removeGraphicRender, LAYOUTS, SCENE_TYPES } from "./graphic5.js";
 import { parseSrt } from "./srt.js";
@@ -108,13 +108,28 @@ export function mountShorts5(app, { root, jobs, startJob, chapterRoute, cardTemp
       return store.setTranscript(p.id, `Whisper (${r.language})`, r.srtText);
     });
   }));
+  // subtitles from a file are checked once against the sound (and moved into step when they are
+  // clearly off) before the AI picks times from them
+  const inStep = async (p, update) => {
+    if (p.syncCheck) return p;
+    const r = await syncTranscript(p, update).catch((e) => (update({ log: `Couldn't check the subtitles' timing (${e.message}).` }), null));
+    if (!r) return p;
+    if (r.text) store.setTranscript(p.id, p.subtitlesName, r.text);
+    store.setSync(p.id, r.info);
+    return store.load(p.id);
+  };
   app.post(`${B}/:id/draft`, chapterRoute((req) => {
     const p = store.load(req.params.id);
-    return start(p.id, "shorts-draft", async (update) => store.setShort(p.id, await draftShort(p, req.body, update)));
+    return start(p.id, "shorts-draft", async (update) => store.setShort(p.id, await draftShort(await inStep(p, update), req.body, update)));
   }));
   app.post(`${B}/:id/topics`, chapterRoute((req) => {
     const p = store.load(req.params.id);
-    return start(p.id, "shorts-topics", async (update) => store.setTopics(p.id, await findTopics(p, req.body, update)));
+    return start(p.id, "shorts-topics", async (update) => store.setTopics(p.id, await findTopics(await inStep(p, update), req.body, update)));
+  }));
+  // the timing check on its own (also re-runs it): { syncCheck } after
+  app.post(`${B}/:id/check-sync`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "shorts-sync", async (update) => (await inStep({ ...p, syncCheck: null }, update)).syncCheck || null);
   }));
   app.post(`${B}/:id/fill-graphics`, chapterRoute((req) => {
     const p = store.load(req.params.id);

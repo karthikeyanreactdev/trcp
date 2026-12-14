@@ -9,7 +9,10 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 
 // Start `node server/index.js` on a free port with a throw-away workspace.
 export async function startServer({ port = 5300 + Math.floor(Math.random() * 400), env = {} } = {}) {
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "clipforge-test-"));
+  // TEST_WORKSPACE: a workspace kept between runs (warm caches), else a throw-away one
+  const keep = process.env.TEST_WORKSPACE;
+  if (keep) fs.mkdirSync(keep, { recursive: true });
+  const workspace = keep || fs.mkdtempSync(path.join(os.tmpdir(), "clipforge-test-"));
   const proc = spawn(process.execPath, [path.join(ROOT, "server", "index.js")], {
     env: { ...process.env, API_PORT: String(port), WORKSPACE_DIR: workspace, ...env },
     stdio: ["ignore", "pipe", "pipe"],
@@ -45,7 +48,7 @@ export async function startServer({ port = 5300 + Math.floor(Math.random() * 400
   };
   const stop = () => {
     proc.kill("SIGTERM");
-    fs.rmSync(workspace, { recursive: true, force: true });
+    if (!keep) fs.rmSync(workspace, { recursive: true, force: true });
   };
   return { base, api, waitJob, stop, workspace, log: () => log };
 }
