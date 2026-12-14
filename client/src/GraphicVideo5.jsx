@@ -9,6 +9,7 @@ import { EnginePicker, JobStatus } from "./App.jsx";
 import "./graphic5.css";
 
 const TYPE_INFO = {
+  slide: { label: "Slide", hint: "A presentation slide: pick its layout below" },
   live: { label: "Live", hint: "Built from what is said: each graphic comes in on its word" },
   session: { label: "Event intro", hint: "The session, its date and its speakers' photos" },
   hero: { label: "Hero", hint: "A big opening idea" },
@@ -74,10 +75,19 @@ function PipPreview({ id, pip, cutout = false, src = "" }) {
   );
 }
 const ITEM_TYPES = { cards: 4, orbit: 6, checklist: 4, features: 2 };
+const SLIDE_LAYOUTS = {
+  hero: "Hero: one big idea", bullets: "List", steps: "Steps (in order)", options: "Choices (radio, one answer)", bar: "Bar chart", donut: "Donut chart",
+  stats: "Number tiles", compare: "This vs that", analysis: "Pros and cons", icons: "Icon grid", quote: "Quote with the speaker's photo",
+};
+// what each layout's items carry
+const SLIDE_ITEMS = { hero: 0, bullets: 5, steps: 5, options: 4, bar: 5, donut: 5, stats: 4, compare: 8, analysis: 8, icons: 6, quote: 1 };
+const usesValue = (l) => ["bar", "donut", "stats"].includes(l);
+const usesIcon = (l) => ["bullets", "stats", "icons"].includes(l);
+const usesSide = (l) => ["compare", "analysis"].includes(l);
 const BEAT_KINDS = { word: "Key word", stat: "Number", list: "List item", quote: "Quote", vs: "This vs that", icon: "Icon" };
 const BEAT_ICONS = ["bulb", "gear", "chart", "box", "star", "shield", "lock", "wallet", "card", "cart", "coin", "globe", "bolt", "person", "people", "chat", "clock", "heart", "check", "warn", "rocket", "target"];
 const blankBeat = (at) => ({ at, kind: "word", text: "", sub: "", value: 0, prefix: "", suffix: "", icon: "star" });
-const blankScene = (start) => ({ type: "live", beats: [blankBeat(start + 0.5)], start, kicker: "", title: "New scene", sub: "", items: [{ text: "First point", sub: "", ok: true, at: null }], count: 5, result: "", center: "", value: 0, prefix: "", suffix: "", label: "", highlight: "", footer: "", at: null });
+const blankScene = (start) => ({ type: "slide", layout: "bullets", left: "", right: "", icon: "", items: [{ text: "First point", sub: "", ok: true, on: false, value: 0, icon: "check", at: +(start + 0.6).toFixed(1) }], start, kicker: "", title: "New scene", sub: "", items: [{ text: "First point", sub: "", ok: true, at: null }], count: 5, result: "", center: "", value: 0, prefix: "", suffix: "", label: "", highlight: "", footer: "", at: null });
 
 function LayoutThumb({ kind }) {
   return (
@@ -352,7 +362,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                     <span className="g5time">{fmt(s.start).slice(3)}–{fmt(end(i)).slice(3)}</span>
                     <span className={`g5type t-${s.type}`}>{info.label}</span>
                     <span className="g5title">{s.title || s.kicker || s.items?.[0]?.text || s.beats?.[0]?.text || "(no text)"}</span>
-                    {s.type === "live" && <span className="g5beatcount">{(s.beats || []).length} graphics</span>}
+                    <span className="g5beatcount">{s.type === "slide" ? SLIDE_LAYOUTS[s.layout]?.split(":")[0].split(" (")[0] : s.type === "live" ? `${(s.beats || []).length} graphics` : ""}</span>
                     <Icon name={isOpen ? "x" : "edit"} size={14} />
                   </button>
                   {isOpen && (
@@ -385,7 +395,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                             </select>
                           </label>
                         )}
-                        {["hero", "merge", "speed", "session"].includes(s.type) && (
+                        {["hero", "merge", "speed", "session", "slide"].includes(s.type) && (
                           <label className="field wide">
                             <span>Line under it</span>
                             <input value={s.sub} maxLength={70} onChange={(e) => upd(i, { sub: e.target.value })} disabled={locked} />
@@ -419,6 +429,50 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                           </label>
                         )}
                       </div>
+                      {s.type === "slide" && (() => {
+                        const lay = s.layout || "bullets", max = SLIDE_ITEMS[lay] ?? 5;
+                        const updIt = (j, patch) => upd(i, { items: s.items.map((x, k) => (k === j ? { ...x, ...patch } : x)) });
+                        return (
+                          <div className="g5items g5beats">
+                            <div className="g5grid">
+                              <label className="field">
+                                <span>Layout</span>
+                                <select value={lay} onChange={(e) => upd(i, { layout: e.target.value })} disabled={locked}>
+                                  {Object.entries(SLIDE_LAYOUTS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                                </select>
+                              </label>
+                              {lay === "hero" && (
+                                <label className="field"><span>Icon</span>
+                                  <select value={s.icon || "bulb"} onChange={(e) => upd(i, { icon: e.target.value })} disabled={locked}>{BEAT_ICONS.map((v) => <option key={v} value={v}>{v}</option>)}</select>
+                                </label>
+                              )}
+                              {usesSide(lay) && <label className="field"><span>Left column</span><input value={s.left || ""} maxLength={30} placeholder={lay === "analysis" ? "Pros" : "This"} onChange={(e) => upd(i, { left: e.target.value })} disabled={locked} /></label>}
+                              {usesSide(lay) && <label className="field"><span>Right column</span><input value={s.right || ""} maxLength={30} placeholder={lay === "analysis" ? "Cons" : "That"} onChange={(e) => upd(i, { right: e.target.value })} disabled={locked} /></label>}
+                              {usesValue(lay) && <label className="field narrow"><span>Before numbers</span><input value={s.prefix || ""} maxLength={4} placeholder="$" onChange={(e) => upd(i, { prefix: e.target.value })} disabled={locked} /></label>}
+                              {usesValue(lay) && <label className="field narrow"><span>After numbers</span><input value={s.suffix || ""} maxLength={6} placeholder="%" onChange={(e) => upd(i, { suffix: e.target.value })} disabled={locked} /></label>}
+                              {lay === "options" && (
+                                <label className="field"><span>Answer shown at (s)</span><input type="number" step="0.1" value={s.at ?? ""} placeholder="after the last choice" onChange={(e) => upd(i, { at: e.target.value === "" ? null : Number(e.target.value) })} disabled={locked} /></label>
+                              )}
+                            </div>
+                            {max > 0 && <span className="g5itemshead">{lay === "quote" ? "The quote (its words appear as they are said)" : "Items, in the order they come in (each at the second it is said)"}</span>}
+                            {max > 0 && s.items.slice(0, max).map((it, j) => (
+                              <div key={j} className="g5beat">
+                                <input className="g5at" type="number" step="0.1" value={it.at ?? ""} placeholder="auto" title="When it comes in (seconds)" onChange={(e) => updIt(j, { at: e.target.value === "" ? null : Number(e.target.value) })} disabled={locked} />
+                                {lay === "options" && <label className="g5radio" title="The answer"><input type="radio" name={`ans-${i}`} checked={!!it.on} onChange={() => upd(i, { items: s.items.map((x, k) => ({ ...x, on: k === j })) })} disabled={locked} /> answer</label>}
+                                {usesSide(lay) && <button className={`g5ok ${it.ok ? "yes" : "no"}`} onClick={() => updIt(j, { ok: !it.ok })} disabled={locked} title="Which column">{it.ok ? "Left" : "Right"}</button>}
+                                {usesValue(lay) && <input className="g5num" type="number" value={it.value ?? 0} onChange={(e) => updIt(j, { value: Number(e.target.value) })} disabled={locked} title="The number" />}
+                                <input value={it.text} maxLength={90} placeholder={lay === "quote" ? "Their words" : "Text"} onChange={(e) => updIt(j, { text: e.target.value })} disabled={locked} />
+                                {lay === "bullets" && <input value={it.sub || ""} maxLength={50} placeholder="Small line (optional)" onChange={(e) => updIt(j, { sub: e.target.value })} disabled={locked} />}
+                                {usesIcon(lay) && <select value={it.icon || "star"} onChange={(e) => updIt(j, { icon: e.target.value })} disabled={locked} title="Icon">{BEAT_ICONS.map((v) => <option key={v} value={v}>{v}</option>)}</select>}
+                                <button className="iconbtn danger" onClick={() => upd(i, { items: s.items.filter((_, k) => k !== j) })} disabled={locked} title="Remove"><Icon name="trash" /></button>
+                              </div>
+                            ))}
+                            {s.items.length < max && (
+                              <button className="ghost sm" onClick={() => { const last = s.items[s.items.length - 1]; upd(i, { items: [...s.items, { text: "", sub: "", ok: true, on: false, value: 0, icon: "star", at: +Math.min(end(i) - 0.5, (last?.at ?? s.start) + 1.5).toFixed(1) }] }); }} disabled={locked}><Icon name="plus" /> Add an item</button>
+                            )}
+                          </div>
+                        );
+                      })()}
                       {s.type === "live" && (
                         <div className="g5items g5beats">
                           <span className="g5itemshead">Graphics, in the order they come in (each at the second its word is said)</span>

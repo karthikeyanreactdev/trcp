@@ -662,13 +662,301 @@ def sc_live(d, t, sc):
         draw_beat(d, t, b, cy, sz, a, i, come)
 
 
+# ---------- slides: a presentation, one slide per point ----------
+# Each slide has a layout (hero, bullets, options, bar, donut, stats, compare, analysis, icons, steps,
+# quote) and items that build in one by one, each at the second its words are said.
+def _bulb(d, x, y, c, s):
+    d.ellipse([x - 26 * s, y - 34 * s, x + 26 * s, y + 16 * s], outline=c, width=int(5 * s)); d.rectangle([x - 12 * s, y + 18 * s, x + 12 * s, y + 30 * s], fill=c)
+def _gear(d, x, y, c, s):
+    for k in range(8):
+        g = k * math.pi / 4; d.line([(x + 20 * s * math.cos(g), y + 20 * s * math.sin(g)), (x + 32 * s * math.cos(g), y + 32 * s * math.sin(g))], fill=c, width=int(8 * s))
+    d.ellipse([x - 22 * s, y - 22 * s, x + 22 * s, y + 22 * s], outline=c, width=int(6 * s))
+def _chart(d, x, y, c, s):
+    for i, hh in enumerate([20, 36, 52]): d.rectangle([x + (-30 + i * 22) * s, y + (28 - hh) * s, x + (-16 + i * 22) * s, y + 28 * s], fill=c)
+def _box(d, x, y, c, s):
+    w = int(5 * s); d.polygon([(x, y - 30 * s), (x + 30 * s, y - 14 * s), (x + 30 * s, y + 20 * s), (x, y + 34 * s), (x - 30 * s, y + 20 * s), (x - 30 * s, y - 14 * s)], outline=c, width=w)
+    d.line([(x - 30 * s, y - 14 * s), (x, y + 2 * s), (x + 30 * s, y - 14 * s)], fill=c, width=w); d.line([(x, y + 2 * s), (x, y + 34 * s)], fill=c, width=w)
+def _star(d, x, y, c, s):
+    pts = []
+    for k in range(10):
+        r = (32 if k % 2 == 0 else 14) * s; g = -math.pi / 2 + k * math.pi / 5; pts.append((x + r * math.cos(g), y + r * math.sin(g)))
+    d.polygon(pts, fill=c)
+def _person(d, x, y, c, s):
+    d.ellipse([x - 16 * s, y - 34 * s, x + 16 * s, y - 2 * s], fill=c); d.pieslice([x - 32 * s, y + 2 * s, x + 32 * s, y + 66 * s], 180, 360, fill=c)
+for _k, _f in {"bulb": _bulb, "gear": _gear, "chart": _chart, "box": _box, "star": _star, "person": _person}.items(): BEAT_ICONS[_k] = _ic(_f)
+
+
+def _slide_bg(k):
+    """A slide background: the gradient with two soft glows of colour, placed differently per slide."""
+    from PIL import ImageFilter
+    img = BASE.copy(); glow = Image.new("RGB", (W // 4, FULL_H // 4), (0, 0, 0)); g = ImageDraw.Draw(glow)
+    spots = [((0.1, 0.12), (0.9, 0.85)), ((0.92, 0.1), (0.05, 0.8)), ((0.5, 0.05), (0.85, 0.9)), ((0.05, 0.45), (0.95, 0.55))][k % 4]
+    cols = [(CYAN, VIOLET), (PINK, SKY), (VIOLET, GOLD), (SKY, PINK)][k % 4]
+    for (fx, fy), col in zip(spots, cols):
+        cx, cy, r = fx * W / 4, fy * FULL_H / 4, 70
+        g.ellipse([cx - r, cy - r, cx + r, cy + r], fill=tuple(int(v * 0.32) for v in col))
+    glow = glow.filter(ImageFilter.GaussianBlur(40)).resize((W, FULL_H), Image.BILINEAR)
+    from PIL import ImageChops
+    return ImageChops.add(img, glow)
+
+
+SLIDE_BG = []
+X0, X1 = 80, 1000
+
+
+def badge(d, x, y, r, col, icon, a, pop=1.0):
+    """A round icon badge: a soft ring, a filled circle, the icon on it."""
+    if a <= 0: return
+    rr = r * pop
+    d.ellipse([x - rr - 10, y - rr - 10, x + rr + 10, y + rr + 10], fill=fade(mix(BG1, col, 0.3), a))
+    d.ellipse([x - rr, y - rr, x + rr, y + rr], fill=fade(col, a))
+    if pop > 0.6: beat_icon(d, icon or "star", x, y, BG1, 1 if a > 0.6 else a, r / 46 * pop)
+
+
+def text_l(d, xy, s, size, maxw, fill, w="bold", lines=1, min_size=24, gap=8):
+    """Left-aligned text, the biggest that fits in `lines` lines; returns its height."""
+    if not s: return 0
+    f, sz = fit(s, size, maxw, lines, w, min_size); ls = wrap(s, f, maxw)[:lines]
+    for i, line in enumerate(ls): d.text((xy[0], xy[1] + i * (sz + gap)), line, font=f, fill=fill, anchor="lm")
+    return len(ls) * (sz + gap)
+
+
+def item_times(sc, n):
+    items = sc.get("items") or []
+    dflt = spread(n, sc["start"], sc["end"])
+    return [at_of(items[i], dflt[i]) if i < len(items) and items[i].get("at") is not None else dflt[i] for i in range(n)]
+
+
+def count_up(v, t, t0, dur=0.9):
+    shown = float(v) * ease((t - t0) / dur)
+    return f"{shown:,.0f}" if abs(float(v)) >= 100 or float(v).is_integer() else f"{shown:.1f}"
+
+
+AVOID = {}
+
+
+def slide_chrome(d, t, sc):
+    """The kicker chip, the slide's number, its title (left, wiped in) and a line under it, kept
+    clear of the speaker's picture when it sits in the top band."""
+    s = sc["start"]
+    x0, x1 = X0, X1
+    if AVOID and AVOID["y"] < 560 and AVOID["y"] + AVOID["h"] > 200:
+        if AVOID["x"] + AVOID["w"] / 2 > W / 2: x1 = min(X1, AVOID["x"] - 30)
+        else: x0 = max(X0, AVOID["x"] + AVOID["w"] + 30)
+    k = (sc.get("kicker") or "").upper()
+    if k:
+        a = prog(t, s, 0.4); f = F(28, "demi", k); w = f.getlength(k) + 44
+        d.rounded_rectangle([x0, 212, x0 + w, 262], radius=25, fill=fade(mix(BG1, PINK, 0.25), a), outline=fade(PINK, a), width=2)
+        d.text((x0 + 22, 237), k, font=f, fill=fade(WHITE, a), anchor="lm")
+    if sc.get("_n"):
+        f = F(28, "demi"); d.text((x1, 237), f'{sc["_i"]:02d} / {sc["_n"]:02d}', font=f, fill=fade(MUTED, prog(t, s, 0.4)), anchor="rm")
+    if sc.get("layout") in ("hero", "quote"): return 560
+    a = prog(t, s + 0.1, 0.55); h = 0
+    if sc.get("title"):
+        h = text_l(d, (x0 - (1 - a) * 50, 330), sc["title"], 76, x1 - x0, fade(WHITE, a), "heavy", 3 if x1 - x0 < 700 else 2, 40, 10)
+        d.rounded_rectangle([x0, 330 + h - 10, x0 + 140 * prog(t, s + 0.35, 0.6), 330 + h - 2], radius=4, fill=CYAN)
+    if sc.get("sub"):
+        text_l(d, (x0, 330 + max(190, h + 20)), sc["sub"], 40, x1 - x0, fade(MUTED, prog(t, s + 0.4, 0.6)), "med", 1); h = max(190, h + 20) + 60
+    return max(560, 330 + h + 50)  # where the slide's content can start
+
+
+def ly_hero(d, t, sc, y0, y1):
+    s, e = sc["start"], sc["end"]; cx, cy = W // 2, 820
+    p = prog(t, s + 0.2, 0.9); pulse = 1 + 0.03 * math.sin((t - s) * 2.5)
+    for k in range(4):
+        ring(d, cx, cy, (210 + k * 95) * p * pulse, fade(mix(CYAN, PINK, k / 3), p * (0.7 - k * 0.15)), 3, -90 + (t - s) * 20 * (1 if k % 2 else -1), 0.75)
+    for k in range(10):
+        g = k * math.pi / 5 + (t - s) * 0.3; rr = 360 * prog(t, s + 0.6 + k * 0.08, 0.7)
+        if rr > 5:
+            x, y = cx + rr * math.cos(g), cy + rr * math.sin(g); r = 9 if k % 2 else 6
+            d.ellipse([x - r, y - r, x + r, y + r], fill=PALETTE[k % len(PALETTE)])
+    badge(d, cx, cy, 150, GOLD, sc.get("icon") or "bulb", p, back(prog(t, s + 0.2, 0.8)))
+    a = prog(t, s + 0.5, 0.6)
+    f, sz = fit(sc.get("title") or "", 96, 940, 3); ls = wrap(sc.get("title") or "", f, 940)[:3]
+    for i, line in enumerate(ls): text_c(d, (cx, 1140 + i * (sz + 12) + (1 - a) * 40), line, f, fade(WHITE, a))
+    if sc.get("sub"):
+        f2, _ = fit(sc["sub"], 46, 900, 2, "med", 26)
+        for i, line in enumerate(wrap(sc["sub"], f2, 900)[:2]): text_c(d, (cx, 1160 + len(ls) * (sz + 12) + 30 + i * 56), line, f2, fade(MUTED, prog(t, s + 1.0, 0.6)))
+
+
+def _rows(sc, t, y0, y1, maxn=5):
+    items = (sc.get("items") or [])[:maxn]; n = max(1, len(items))
+    h = min(200, (y1 - y0) / n); top = y0 + ((y1 - y0) - h * n) / 2
+    return items, item_times(sc, len(items)), h, top
+
+
+def ly_bullets(d, t, sc, y0, y1, steps=False):
+    items, times, h, top = _rows(sc, t, y0, y1)
+    cur = max([i for i, at in enumerate(times) if t >= at] or [-1])
+    if steps and items:  # the line that joins the steps draws as they come
+        ya = top + h / 2; yb = top + h / 2 + (len(items) - 1) * h
+        reach = ya + (yb - ya) * clamp((max(0, cur) + prog(t, times[min(len(times) - 1, cur + 1)], 0.6) * (cur + 1 < len(items))) / max(1, len(items) - 1))
+        d.line([(X0 + 52, ya), (X0 + 52, yb)], fill=fade(CARD, 1), width=6); d.line([(X0 + 52, ya), (X0 + 52, reach if cur >= 0 else ya)], fill=CYAN, width=6)
+    for i, it in enumerate(items):
+        a = prog(t, times[i], 0.45)
+        if a <= 0: continue
+        col = PALETTE[i % len(PALETTE)]; cy = top + i * h + h / 2; dx = (1 - a) * 80
+        focus = 1.0 if i == cur else 0.0
+        if focus: d.rounded_rectangle([X0 - 20 + dx, cy - h / 2 + 12, X1 + 20, cy + h / 2 - 12], radius=26, fill=fade(mix(BG1, col, 0.16), a), outline=fade(col, a), width=3)
+        if steps:
+            r = 40 * back(a); d.ellipse([X0 + 52 - r, cy - r, X0 + 52 + r, cy + r], fill=fade(col, a)); text_c(d, (X0 + 52, cy), str(i + 1), F(40, "heavy"), BG1)
+        else:
+            badge(d, X0 + 52 + dx, cy, 40, col, it.get("icon") or "check", a, back(a))
+        tx = X0 + 130 + dx; fill = fade(WHITE, a if focus or cur < 0 else a * 0.8)
+        if it.get("sub"):
+            text_l(d, (tx, cy - 24), it.get("text") or "", 56, X1 - tx, fill, "bold", 1)
+            text_l(d, (tx, cy + 30), it["sub"], 36, X1 - tx, fade(MUTED, a), "med", 1)
+        else:
+            text_l(d, (tx, cy - (0 if len(it.get("text") or "") < 26 else 30)), it.get("text") or "", 58, X1 - tx, fill, "bold", 2)
+
+
+def ly_options(d, t, sc, y0, y1):
+    items, times, h, top = _rows(sc, t, y0, y1, 4)
+    pick = next((i for i, it in enumerate(items) if it.get("on")), None)
+    t_pick = sc.get("at") if sc.get("at") is not None else (max(times) + 0.8 if times else sc["start"])
+    sel = prog(t, t_pick, 0.5) if pick is not None else 0
+    for i, it in enumerate(items):
+        a = prog(t, times[i], 0.45)
+        if a <= 0: continue
+        cy = top + i * h + h / 2; chosen = i == pick
+        dim = 1 - 0.55 * sel if not chosen else 1
+        col = GREEN if chosen and sel > 0 else CYAN
+        d.rounded_rectangle([X0, cy - h / 2 + 16, X1, cy + h / 2 - 16], radius=30, fill=fade(mix(BG1, col if chosen else CARD, 0.35 if chosen else 1) if sel and chosen else CARD, a * dim),
+                            outline=fade(col if chosen and sel else MUTED, a * dim), width=4 if chosen and sel else 2)
+        rx = X0 + 64; d.ellipse([rx - 30, cy - 30, rx + 30, cy + 30], outline=fade(col if chosen and sel else MUTED, a * dim), width=6)
+        if chosen and sel > 0:
+            r = 17 * back(sel); d.ellipse([rx - r, cy - r, rx + r, cy + r], fill=GREEN)
+        text_l(d, (X0 + 124, cy), it.get("text") or "", 54, X1 - X0 - 160, fade(WHITE, a * dim), "bold", 1)
+
+
+def ly_bar(d, t, sc, y0, y1):
+    items, times, h, top = _rows(sc, t, y0, y1)
+    vals = [abs(float(it.get("value") or 0)) for it in items]; mx = max(vals + [1e-6])
+    pre, suf = sc.get("prefix") or "", sc.get("suffix") or ""
+    for i, it in enumerate(items):
+        a = prog(t, times[i], 0.4)
+        if a <= 0: continue
+        col = PALETTE[i % len(PALETTE)]; cy = top + i * h + h / 2
+        text_l(d, (X0, cy - 38), it.get("text") or "", 42, 760, fade(WHITE, a), "demi", 1)
+        g = ease((t - times[i]) / 1.0); bw = (X1 - X0 - 180) * vals[i] / mx * g
+        d.rounded_rectangle([X0, cy + 2, X1 - 180, cy + 52], radius=25, fill=fade(CARD, a))
+        if bw > 4: d.rounded_rectangle([X0, cy + 2, X0 + max(50, bw), cy + 52], radius=25, fill=col)
+        d.text((X0 + max(50, bw) + 20, cy + 27), f"{pre}{count_up(it.get('value') or 0, t, times[i], 1.0)}{suf}", font=F(48, "heavy"), fill=fade(col, a), anchor="lm")
+
+
+def ly_donut(d, t, sc, y0, y1):
+    items = (sc.get("items") or [])[:5]; times = item_times(sc, len(items)); cx, cy, r = W // 2, 860, 300
+    pre, suf = sc.get("prefix") or "", sc.get("suffix") or "%"
+    d.arc([cx - r, cy - r, cx + r, cy + r], 0, 360, fill=fade(CARD, prog(t, sc["start"], 0.4)), width=70)
+    if len(items) <= 1:  # one share: the ring fills to it, the number in the middle
+        v = float((items[0].get("value") if items else sc.get("value")) or 0); t0 = times[0] if items else (sc.get("at") or sc["start"] + 0.6)
+        frac = clamp(v / 100 if suf.strip() == "%" or v <= 100 else 1) * ease((t - t0) / 1.2)
+        if frac > 0: d.arc([cx - r, cy - r, cx + r, cy + r], -90, -90 + 360 * frac, fill=CYAN, width=70)
+        text_c(d, (cx, cy - 10), f"{pre}{count_up(v, t, t0, 1.2)}{suf}", F(150, "heavy"), fade(WHITE, prog(t, t0, 0.4)))
+        lab = (items[0].get("text") if items else "") or sc.get("sub") or ""
+        if lab: f, _ = fit(lab, 46, 820, 2, "demi", 26); [text_c(d, (cx, cy + r + 110 + i * 56), ln, f, fade(MUTED, prog(t, t0 + 0.4, 0.5))) for i, ln in enumerate(wrap(lab, f, 820)[:2])]
+        return
+    vals = [abs(float(it.get("value") or 0)) for it in items]; tot = sum(vals) or 1; ang = -90
+    for i, it in enumerate(items):
+        col = PALETTE[i % len(PALETTE)]; g = ease((t - times[i]) / 0.8); sweep = 360 * vals[i] / tot
+        if g > 0: d.arc([cx - r, cy - r, cx + r, cy + r], ang, ang + sweep * g, fill=col, width=70)
+        ang += sweep
+        a = prog(t, times[i], 0.4)
+        if a > 0:
+            ly = cy + r + 90 + i * 66; d.rounded_rectangle([X0 + 60, ly - 16, X0 + 92, ly + 16], radius=8, fill=col)
+            text_l(d, (X0 + 116, ly), f'{it.get("text") or ""}  {pre}{count_up(vals[i], t, times[i])}{suf}', 42, 760, fade(WHITE, a), "demi", 1)
+
+
+def ly_stats(d, t, sc, y0, y1):
+    items = (sc.get("items") or [])[:4]; times = item_times(sc, len(items)); n = len(items)
+    cols = 1 if n == 1 else 2; rows = (n + cols - 1) // cols; tw = (X1 - X0 - 40 * (cols - 1)) / cols; th = min(380, (y1 - y0 - 40 * (rows - 1)) / max(1, rows))
+    top = y0 + (y1 - y0 - rows * th - 40 * (rows - 1)) / 2
+    for i, it in enumerate(items):
+        a = prog(t, times[i], 0.45)
+        if a <= 0: continue
+        col = PALETTE[i % len(PALETTE)]; x = X0 + (i % cols) * (tw + 40); y = top + (i // cols) * (th + 40) + (1 - a) * 40
+        d.rounded_rectangle([x, y, x + tw, y + th], radius=30, fill=fade(CARD, a), outline=fade(col, a), width=3)
+        badge(d, x + 70, y + 70, 36, col, it.get("icon") or "chart", a, back(a))
+        num = f'{it.get("prefix") or sc.get("prefix") or ""}{count_up(it.get("value") or 0, t, times[i])}{it.get("suffix") or sc.get("suffix") or ""}'
+        f, _ = fit(num, 130 if cols == 1 else 104, tw - 60, 1, "heavy", 40)
+        d.text((x + 34, y + th * 0.55), num, font=f, fill=fade(col, a), anchor="lm")
+        text_l(d, (x + 36, y + th - 56), it.get("text") or "", 40, tw - 70, fade(WHITE, a), "demi", 1)
+
+
+def ly_compare(d, t, sc, y0, y1, analysis=False):
+    items = (sc.get("items") or [])[:8]; times = item_times(sc, len(items))
+    heads = [(sc.get("left") or ("Pros" if analysis else "This")), (sc.get("right") or ("Cons" if analysis else "That"))]
+    colw = (X1 - X0 - 40) / 2; colors = [GREEN, RED] if analysis else [CYAN, PINK]
+    per = [sum(1 for it in items if bool(it.get("ok", True)) == (side == 0)) for side in (0, 1)]
+    y1 = min(y1, y0 + 170 + max(per + [1]) * 150 + 30)
+    for side in (0, 1):
+        x = X0 + side * (colw + 40); a = prog(t, sc["start"] + 0.3 + side * 0.2, 0.5)
+        d.rounded_rectangle([x, y0, x + colw, y1], radius=30, fill=fade(CARD, a * 0.9), outline=fade(colors[side], a), width=3)
+        d.rounded_rectangle([x, y0, x + colw, y0 + 120], radius=30, fill=fade(mix(BG1, colors[side], 0.4), a))
+        f, _ = fit(heads[side], 52, colw - 60, 1, "heavy", 26); text_c(d, (x + colw / 2, y0 + 60), heads[side], f, fade(WHITE, a))
+    if not analysis:
+        a = back(prog(t, sc["start"] + 0.6, 0.5)); r = 46 * a
+        if r > 1: d.ellipse([W / 2 - r, y0 + 60 - r, W / 2 + r, y0 + 60 + r], fill=GOLD); text_c(d, (W / 2, y0 + 60), "VS", F(int(34 * a) + 1, "heavy"), BG1)
+    rows = [0, 0]
+    for i, it in enumerate(items):
+        side = 0 if it.get("ok", True) else 1; a = prog(t, times[i], 0.45)
+        y = y0 + 170 + rows[side] * 150; rows[side] += 1
+        if a <= 0: continue
+        x = X0 + side * (colw + 40) + 30 + (1 - a) * (40 if side else -40)
+        (check if side == 0 else cross)(d, x + 24, y + 4, colors[side], a, 0.9) if analysis else d.ellipse([x + 12, y - 8, x + 34, y + 14], fill=fade(colors[side], a))
+        f, sz = fit(it.get("text") or "", 44, colw - 110, 2, "bold", 24)
+        for j, ln in enumerate(wrap(it.get("text") or "", f, colw - 110)[:2]): d.text((x + 64, y + j * (sz + 6)), ln, font=f, fill=fade(WHITE, a), anchor="lm")
+
+
+def ly_icons(d, t, sc, y0, y1):
+    items = (sc.get("items") or [])[:6]; times = item_times(sc, len(items)); n = len(items)
+    cols = 2 if n <= 4 else 3; rows = (n + cols - 1) // cols; cw = (X1 - X0) / cols; ch = min(420, (y1 - y0) / max(1, rows))
+    top = y0 + (y1 - y0 - rows * ch) / 2
+    for i, it in enumerate(items):
+        a = prog(t, times[i], 0.45)
+        if a <= 0: continue
+        col = PALETTE[i % len(PALETTE)]; cx = X0 + (i % cols) * cw + cw / 2; cy = top + (i // cols) * ch + ch * 0.38
+        badge(d, cx, cy, 86 if cols == 2 else 66, col, it.get("icon") or "star", a, back(a))
+        f, sz = fit(it.get("text") or "", 46 if cols == 2 else 38, cw - 30, 2, "bold", 22)
+        for j, ln in enumerate(wrap(it.get("text") or "", f, cw - 30)[:2]): text_c(d, (cx, cy + (130 if cols == 2 else 104) + j * (sz + 6)), ln, f, fade(WHITE, a))
+
+
+def ly_quote(d, t, sc, y0, y1):
+    s = sc["start"]; cur = next((x for x in STRAPS if x["t0"] - 0.05 <= t < x["t1"]), None) or (sc.get("speaker") or {})
+    a = prog(t, s + 0.1, 0.5); cx = W // 2
+    if cur.get("name"):
+        face(d, cx, 620, 120, cur.get("photo"), cur["name"], CYAN, a)
+        text_c(d, (cx, 790), cur["name"], F(44, "demi"), fade(WHITE, a))
+        if cur.get("org"): text_c(d, (cx, 842), cur["org"], F(34, "med"), fade(CYAN, a))
+    q = (sc.get("items") or [{}])[0].get("text") or sc.get("sub") or ""
+    t0 = item_times(sc, 1)[0] if sc.get("items") else s + 0.6
+    words = q.split(); shown = int(len(words) * clamp((t - t0) / max(1.2, len(words) * 0.28)))  # word by word, as it is said
+    f, sz = fit(q, 70, 900, 4, "demi", 34); ls = wrap(q, f, 900)[:4]
+    text_c(d, (cx, 965), "“", F(200, "heavy"), fade(PINK, prog(t, t0, 0.4)))
+    k = 0
+    for i, ln in enumerate(ls):
+        lw = ln.split(); vis = " ".join(lw[:max(0, shown - k)]); k += len(lw)
+        if vis:
+            x = cx - f.getlength(ln) / 2; d.text((x, 1060 + i * (sz + 14)), vis, font=f, fill=WHITE, anchor="lm")
+
+
+LAYOUTS = {"hero": ly_hero, "bullets": ly_bullets, "steps": lambda d, t, sc, a, b: ly_bullets(d, t, sc, a, b, True), "options": ly_options, "bar": ly_bar,
+           "donut": ly_donut, "stats": ly_stats, "compare": ly_compare, "analysis": lambda d, t, sc, a, b: ly_compare(d, t, sc, a, b, True), "icons": ly_icons, "quote": ly_quote}
+
+
+def sc_slide(d, t, sc):
+    y0 = slide_chrome(d, t, sc)
+    lay = sc.get("layout") or "bullets"
+    LAYOUTS.get(lay, ly_bullets)(d, t, sc, y0, 1500)
+
+
 def scene_at(t, scenes):
     for sc in scenes:
         if sc["start"] <= t < sc["end"]: return sc
     return None
 
 
-TEMPLATES = {"live": sc_live, "session": sc_session, "hero": sc_hero, "cards": sc_cards, "merge": sc_merge, "orbit": sc_orbit, "checklist": sc_checklist,
+TEMPLATES = {"slide": sc_slide, "live": sc_live, "session": sc_session, "hero": sc_hero, "cards": sc_cards, "merge": sc_merge, "orbit": sc_orbit, "checklist": sc_checklist,
              "counter": sc_counter, "speed": sc_speed, "features": sc_features}
 
 
@@ -677,12 +965,16 @@ def scene_frame(t, scenes, strap=True):
     img = BASE.copy(); d = ImageDraw.Draw(img)
     for i, sc in enumerate(scenes):
         if sc["start"] <= t < sc["end"]:
+            bg = BASE
+            if sc.get("type") == "slide":
+                if not SLIDE_BG: SLIDE_BG.extend(_slide_bg(k) for k in range(4))
+                bg = SLIDE_BG[sc.get("_i", 0) % 4]; img = bg.copy(); d = ImageDraw.Draw(img)
             TEMPLATES.get(sc.get("type"), sc_hero)(d, t, sc)
             if strap: name_strap(d, t, sc)
             fo = clamp((t - (sc["end"] - 0.35)) / 0.35) if i < len(scenes) - 1 else 0
             fi = 1 - clamp((t - sc["start"]) / 0.25) if i > 0 else 0
             a = max(fo, fi)
-            if a > 0: img = Image.blend(img, BASE, a)
+            if a > 0: img = Image.blend(img, bg, a)
             break
     return img
 
@@ -800,6 +1092,9 @@ def main():
     job["scenes"] = sorted(job.get("scenes") or [], key=lambda s: s["start"])
     LOGOS.update({k: v for k, v in (job.get("logos") or {}).items() if v and os.path.exists(v)})
     STRAPS[:] = sorted(job.get("straps") or [], key=lambda x: x["t0"])
+    AVOID.clear(); AVOID.update(job.get("avoid") or {})
+    slides = [sc for sc in job["scenes"] if sc.get("type") == "slide"]
+    for k, sc in enumerate(slides): sc["_i"], sc["_n"] = k + 1, len(slides)
     size = (W, 960) if half else (W, FULL_H)
     cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(job.get("crf", 18)), "-preset", job.get("preset", "medium"), job["out"]]

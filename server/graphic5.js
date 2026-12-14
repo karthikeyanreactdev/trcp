@@ -21,7 +21,10 @@ const PY = path.join(ROOT, "tts-env", "bin", "python");
 // the templates the AI picks from; "session" (the event intro: the session's title, date, stage and
 // people with their headshots) is added from the event data, not by the AI
 const AI_TYPES = ["hero", "cards", "merge", "orbit", "checklist", "counter", "speed", "features"];
-export const SCENE_TYPES = ["session", "live", ...AI_TYPES];
+export const SCENE_TYPES = ["session", "slide", "live", ...AI_TYPES];
+// "slide" scenes: a presentation, one slide per point, in the layout that fits it; its items build
+// in one by one, each at the second its words are said.
+export const SLIDE_LAYOUTS = ["hero", "bullets", "steps", "options", "bar", "donut", "stats", "compare", "analysis", "icons", "quote"];
 // "live" scenes: no fixed template. The graphics are built from what is said, line by line: each
 // beat (a key word, a number, a list item, a quote, a comparison, an icon) comes in on the word
 // it is said on, and the layout re-flows around it.
@@ -384,7 +387,7 @@ export function tidyScenes(raw, total) {
       kicker: str(s.kicker, 40),
       title: str(s.title, s.type === "session" ? 110 : 70),
       sub: str(s.sub, 70),
-      items: (Array.isArray(s.items) ? s.items : []).slice(0, 6).map((it) => (typeof it === "string" ? { text: str(it, 40) } : { text: str(it.text, 50), sub: str(it.sub, 50), ok: it.ok !== false, at: it.at == null || it.at === "" ? null : num(it.at), ...(it.photo ? { photo: str(it.photo, 120) } : {}) })).filter((it) => it.text),
+      items: (Array.isArray(s.items) ? s.items : []).slice(0, s.type === "slide" ? 8 : 6).map((it) => (typeof it === "string" ? { text: str(it, 40) } : { text: str(it.text, 90), sub: str(it.sub, 50), ok: it.ok !== false, at: it.at == null || it.at === "" ? null : num(it.at), ...(it.photo ? { photo: str(it.photo, 120) } : {}), ...(s.type === "slide" ? { value: num(it.value), icon: BEAT_ICONS.includes(it.icon) ? it.icon : "", on: !!it.on } : {}) })).filter((it) => it.text || (s.type === "slide" && it.value)),
       speaker: str(s.speaker, 160),
       count: Math.round(Math.max(2, Math.min(7, num(s.count, 5)))),
       result: str(s.result, 50),
@@ -397,6 +400,7 @@ export function tidyScenes(raw, total) {
       footer: str(s.footer, 40),
       at: s.at == null || s.at === "" ? null : num(s.at),
       ...(s.type === "live" ? { beats: tidyBeats(s.beats) } : {}),
+      ...(s.type === "slide" ? { layout: SLIDE_LAYOUTS.includes(s.layout) ? s.layout : "bullets", left: str(s.left, 30), right: str(s.right, 30), icon: BEAT_ICONS.includes(s.icon) ? s.icon : "" } : {}),
     }))
     .sort((a, b) => a.start - b.start);
   list = list.filter((s, i) => i === 0 || s.start - list[i - 1].start >= 2.5);
@@ -423,6 +427,10 @@ function forRenderer(s, dir, photos, show = tidyShow()) {
   const items = s.items.map((it) => ({ text: it.text, title: it.text, sub: it.sub, note: it.sub, done: it.sub ? undefined : "Done", ok: it.ok, at: inside(it.at) }));
   const o = { type: s.type, start: s.start, end: s.end, kicker: s.kicker, title: s.title, sub: s.sub, items, count: s.count, result: s.result, center: s.center, value: s.value, prefix: s.prefix, suffix: s.suffix, label: s.label, highlight: s.highlight, footer: s.footer };
   if (s.type === "features") o.items = s.items.map((it) => ({ title: it.text, sub: it.sub, done: "Done", at: inside(it.at) }));
+  if (s.type === "slide") {
+    Object.assign(o, { layout: s.layout, left: s.left, right: s.right, icon: s.icon });
+    o.items = s.items.map((it) => ({ text: it.text, sub: it.sub, ok: it.ok, value: it.value, icon: it.icon, on: it.on, at: inside(it.at) }));
+  }
   if (s.type === "live") o.beats = (s.beats || []).map((b) => ({ ...b, at: Math.max(s.start + 0.15, Math.min(s.end - 0.4, b.at)) }));
   if (s.type === "orbit") o.items = s.items.map((it) => it.text);
   if (s.type === "session") o.items = !show.speakers ? [] : s.items.map((it) => ({ text: it.text, sub: it.sub, photo: it.photo && fs.existsSync(path.join(dir, it.photo)) ? path.join(dir, it.photo) : "", at: inside(it.at) }));
@@ -489,6 +497,21 @@ const beatSchema = {
   type: "object",
   properties: { line: { type: "integer" }, word: { type: "string" }, kind: { type: "string", enum: BEAT_KINDS }, text: { type: "string" }, sub: { type: "string" }, value: { type: "number" }, prefix: { type: "string" }, suffix: { type: "string" }, icon: { type: "string", enum: BEAT_ICONS } },
   required: ["line", "word", "kind", "text", "sub", "value", "prefix", "suffix", "icon"],
+  additionalProperties: false,
+};
+const slideItemSchema = {
+  type: "object",
+  properties: { line: { type: "integer" }, word: { type: "string" }, text: { type: "string" }, sub: { type: "string" }, value: { type: "number" }, icon: { type: "string", enum: BEAT_ICONS }, ok: { type: "boolean" }, on: { type: "boolean" } },
+  required: ["line", "word", "text", "sub", "value", "icon", "ok", "on"],
+  additionalProperties: false,
+};
+const slideSchema = {
+  type: "object",
+  properties: { scenes: { type: "array", items: { type: "object", properties: {
+    line: { type: "integer" }, layout: { type: "string", enum: SLIDE_LAYOUTS }, kicker: { type: "string" }, title: { type: "string" }, sub: { type: "string" }, icon: { type: "string", enum: BEAT_ICONS },
+    left: { type: "string" }, right: { type: "string" }, prefix: { type: "string" }, suffix: { type: "string" }, answer_line: { type: "integer" }, answer_word: { type: "string" }, speaker: { type: "string" }, items: { type: "array", items: slideItemSchema },
+  }, required: ["line", "layout", "kicker", "title", "sub", "icon", "left", "right", "prefix", "suffix", "answer_line", "answer_word", "speaker", "items"], additionalProperties: false } } },
+  required: ["scenes"],
   additionalProperties: false,
 };
 const liveSchema = {
@@ -578,6 +601,15 @@ async function strapsFor(p, dir, g) {
   });
 }
 
+// Where the speaker's picture sits over the graphics ("Your own" and the cut-out), so the slides
+// keep their titles clear of it.
+function avoidBox(g, layout) {
+  const pip = layout === "custom" ? tidyPip(g.pip) : layout === "cutout" ? tidyCut(g.cut) : null;
+  if (!pip) return null;
+  const pw = even(1080 * pip.size), ph = even(pw / PIP_SHAPES[pip.shape]);
+  return { x: Math.round((1080 - pw) * pip.x), y: Math.round((1920 - ph) * pip.y), w: pw, h: ph };
+}
+
 // Puts the event intro first (or refreshes it) from the event data, keeping the other scenes.
 export async function addSessionScene(p, dir) {
   p = { ...p, duration: sourceInfo(p, loadGraphic(dir), dir).duration };
@@ -597,30 +629,34 @@ export async function planScenes(p, dir, ai, update) {
   const total = num(p.duration, cues[cues.length - 1].end);
   const want = Math.max(3, Math.min(14, Math.round(total / 7)));
   const numbered = cues.map((c, i) => `${i} [${c.start.toFixed(1)}-${c.end.toFixed(1)}]${who(c) ? ` ${who(c)}:` : ""} ${c.text.replace(/\s+/g, " ")}`).join("\n");
-  const prompt = `You design the on-screen motion graphics for a spoken talk (${total.toFixed(1)} seconds), shown under / next to the speaker. There are no templates: the graphics are built from exactly what is being said, as it is said. Below are the caption lines, numbered, with times in seconds${spk.some((x) => x.speaker) ? " and who is speaking" : ""} (speech-to-text: fix obvious mishearings in what you show).
+  const prompt = `You turn a spoken talk (${total.toFixed(1)} seconds) into an animated presentation that plays with the speaker's voice: one slide per point, like a well-designed keynote deck, each slide building up while the point is said. Below are the caption lines, numbered, with times in seconds${spk.some((x) => x.speaker) ? " and who is speaking" : ""} (speech-to-text: fix obvious mishearings in what you show).
 
-Split the talk into about ${want} scenes, in order, covering all of it. A scene is one point or one turn of a speaker (4-14 seconds).${spk.some((x) => x.speaker) ? " A scene never runs across a change of speaker: when the speaker changes, a new scene starts on that line." : ""}
-- "line": the number of the line the scene starts on (the first scene starts on line 0).
-- "kicker": 1-3 words naming the topic (or ""); "title": the point in 2-6 words, in the speaker's words where possible.
-- "beats": 1-5 graphics that come in one after another WHILE the point is said. Each beat is tied to the exact word it appears on:
-  - "line": the line number the word is in (inside this scene), "word": that word copied exactly from the line (the first word of the phrase).
-  - "kind" — pick what fits what is said:
-    word  = a key word or short phrase said with weight ("Trust", "No reinventing"). text, sub ("" or 2-5 words).
-    stat  = a number that is said. value (the number), prefix ("$" or ""), suffix ("%", "x", "M", "B", "+" or ""), text (2-4 word label).
-    list  = one item of something listed or counted out ("first… second…"); give each item its own beat. text (1-4 words), icon.
-    quote = a striking line worth showing in quotes. text (at most 9 words, the speaker's words).
-    vs    = a contrast or choice ("coffee, not a house"). text (left, 1-3 words), sub (right, 1-3 words).
-    icon  = a concept or thing that is named. text (1-3 words), icon.
-  - "icon": one of ${BEAT_ICONS.join(", ")} (for every kind; the one that fits best).
-- Beats are at least 1.2 seconds apart. Show short words, never whole sentences (except a quote).
-- Write in the language the speaker uses.
+Make about ${want} slides, in order, covering the whole talk. A slide is one point (4-14 seconds).${spk.some((x) => x.speaker) ? " A slide never runs across a change of speaker: when the speaker changes, a new slide starts on that line." : ""}
+- "line": the number of the line the slide starts on (the first slide starts on line 0).
+- "layout": pick the one that shows the point best, and vary them across the deck:
+    hero     = an opening idea or big statement. title (3-7 words), sub (one short line), icon. No items.
+    bullets  = a list of points or things. items: text (2-5 words), sub (2-6 words or ""), icon.
+    steps    = a sequence or process, in order. items: text (2-6 words).
+    options  = a question with possible answers, one of which is the answer given. title = the question; items: text (the options); "on": true for the answer the speaker lands on.
+    bar      = 2-5 numbers said and compared. items: text (label), value (the number); prefix / suffix for all of them.
+    donut    = a share or percentage said (one item: value and what it is the share of), or parts of a whole (2-5 items with values).
+    stats    = 1-4 key numbers said. items: value, text (2-4 word label), icon; prefix / suffix.
+    compare  = this vs that. left / right: the two sides (1-4 words); items: text, ok true = left side, false = right side.
+    analysis = for and against, pros and cons, what works and what doesn't. left / right: the column names ("" for Pros / Cons); items: text, ok true = for, false = against.
+    icons    = 2-6 named things, concepts or players. items: text (1-3 words), icon.
+    quote    = a striking line worth showing in the speaker's words (with their photo). One item: text (at most 14 words, their exact words).
+  Use bar, donut and stats ONLY with numbers really said in the talk; never invent numbers.
+- "kicker": the topic in 1-3 words; "title": the slide's headline, 2-7 words; "sub": "" or a short line under it.
+- Each item is tied to the word it is said on: "line" = the number of the line the word is in (inside this slide), "word" = that word copied exactly from the line. The item appears at that moment. For options, the slide's "answer_line"/"answer_word" is where the answer is given.
+- "icon" (slide and items): one of ${BEAT_ICONS.join(", ")}.
+- Short on-screen words, never whole sentences (except a quote). Write in the language the speaker uses.
 
 ${eventBrief(p)}Caption lines:
 ${numbered}
 
-Answer with JSON only: {"scenes": [{"line": 0, "kicker": "", "title": "...", "speaker": "", "beats": [{"line": 0, "word": "...", "kind": "word", "text": "...", "sub": "", "value": 0, "prefix": "", "suffix": "", "icon": "bulb"}]}]}`;
-  update({ step: "The AI is building the graphics from what is said…", progress: 0.1 });
-  const reply = await askAI(ai, prompt, liveSchema, (log) => update({ log }));
+Answer with JSON only: {"scenes": [{"line": 0, "layout": "bullets", "kicker": "", "title": "...", "sub": "", "icon": "bulb", "left": "", "right": "", "prefix": "", "suffix": "", "answer_line": 0, "answer_word": "", "speaker": "", "items": [{"line": 0, "word": "...", "text": "...", "sub": "", "value": 0, "icon": "star", "ok": true, "on": false}]}]}`;
+  update({ step: "The AI is designing the slides from what is said…", progress: 0.1 });
+  const reply = await askAI(ai, prompt, slideSchema, (log) => update({ log }));
   const people = p.agenda?.session?.people || [];
   const lineAt = (n) => cues[Math.max(0, Math.min(cues.length - 1, Math.round(Number(n) || 0)))];
   // when a word is said: where it falls in its caption line, by letters
@@ -633,8 +669,9 @@ Answer with JSON only: {"scenes": [{"line": 0, "kicker": "", "title": "...", "sp
   };
   let planned = (parseJson(reply).scenes || []).map((x) => {
     const start = Math.round(Number(x?.line) || 0) <= 0 ? 0 : +lineAt(x.line).start.toFixed(2);
-    const beats = (Array.isArray(x?.beats) ? x.beats : []).map((b) => ({ ...b, at: wordAt(lineAt(b.line), b.word) }));
-    return { type: "live", start, kicker: x?.kicker || "", title: x?.title || "", beats, speaker: x?.speaker || "" };
+    const items = (Array.isArray(x?.items) ? x.items : []).map((it) => ({ ...it, at: Math.max(start + 0.3, wordAt(lineAt(it.line), it.word)) }));
+    return { type: "slide", start, layout: x?.layout, kicker: x?.kicker || "", title: x?.title || "", sub: x?.sub || "", icon: x?.icon || "", left: x?.left || "", right: x?.right || "",
+      prefix: x?.prefix || "", suffix: x?.suffix || "", at: x?.layout === "options" && x?.answer_word ? Math.max(start + 0.5, wordAt(lineAt(x.answer_line), x.answer_word)) : null, beats: items, speaker: x?.speaker || "" }; // "beats" until the end (split / merge below)
   }).sort((a, b) => a.start - b.start);
   // a scene that runs across a change of speaker is split there (each part keeps its beats)
   const changes = cues.map((c, i) => (i && who(c) && who(cues[i - 1]) && who(c) !== who(cues[i - 1]) ? c.start : null)).filter((t) => t != null);
@@ -651,7 +688,7 @@ Answer with JSON only: {"scenes": [{"line": 0, "kicker": "", "title": "...", "sp
     else out.push(x);
     return out;
   }, []);
-  planned = planned.map((x) => {
+  planned = planned.map(({ beats, ...x }) => ({ ...x, items: beats })).map((x) => {
     const said = speakerAt(spk, x.start + 0.3);
     const name = said || x.speaker || "";
     return { ...x, speaker: name ? toRoster(name, people) || name : "" };
@@ -689,15 +726,16 @@ function runPython(job, update, from, to) {
 }
 
 const even = (n) => Math.max(2, Math.floor(n / 2) * 2);
+const evenOff = (n) => Math.max(0, Math.floor(n / 2) * 2); // an offset: may be 0
 
 // The speaker's picture for the top half of a split screen (1080x960) or the corner inset (square).
 function speakerCrop(w, h, aspect, topShare) {
   if (w / h > aspect) {
     const cw = even(h * aspect);
-    return { w: cw, h: even(h), x: even((w - cw) / 2), y: 0 };
+    return { w: cw, h: even(h), x: evenOff((w - cw) / 2), y: 0 };
   }
   const ch = even(w / aspect);
-  return { w: even(w), h: ch, x: 0, y: even(Math.min(h * topShare, h - ch)) };
+  return { w: even(w), h: ch, x: 0, y: evenOff(Math.min(h * topShare, h - ch)) };
 }
 
 // The speaker crop for "Your own": the biggest box of that shape, zoomed in, aimed at the focus.
@@ -705,7 +743,7 @@ function pipCrop(w, h, aspect, zoom, fx, fy) {
   let bw = w, bh = w / aspect;
   if (bh > h) { bh = h; bw = h * aspect; }
   const cw = even(bw / zoom), ch = even(bh / zoom);
-  return { w: cw, h: ch, x: even((w - cw) * fx), y: even((h - ch) * fy) };
+  return { w: cw, h: ch, x: evenOff((w - cw) * fx), y: evenOff((h - ch) * fy) };
 }
 
 // The shape's mask (white = shown) and its border, drawn as PNGs with the app's Python.
@@ -749,7 +787,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   await runPython(
     {
       out: tmp, duration: total, fps, mode: layout === "split" ? "half" : layout === "inset" ? "inset" : "full",
-      captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g),
+      captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g), avoid: avoidBox(g, layout),
       crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
     },
     update, 0.02, 0.85
@@ -844,7 +882,7 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
   const half = layout === "split";
   const photos = await speakerPhotos(p, dir, g.scenes);
   update({ step: `Drawing ${g.scenes.length} scenes for Concat…`, progress: from });
-  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
+  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g), avoid: avoidBox(g, layout), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
 
   // 2. the Concat project
   update({ step: "Building the Concat project…", progress: to - (to - from) * 0.1 });
