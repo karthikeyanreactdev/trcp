@@ -459,6 +459,7 @@ Answer with JSON only: {"scenes": [{"type": "hero", "start": 0, "kicker": "...",
   const g = loadGraphic(dir);
   g.scenes = scenes;
   g.plannedFor = p.graphicSource.key;
+  if (p.graphicSource.kind === "short") g.shortId = p.graphicSource.short.id; // keep this Short even when newer ones are made
   saveGraphic(dir, g);
   update({ step: `${scenes.length} scenes planned`, progress: 1 });
   return graphicView(p, dir);

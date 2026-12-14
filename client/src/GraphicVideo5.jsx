@@ -79,6 +79,8 @@ function LayoutThumb({ kind }) {
 
 export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, setNotice, outerBusy }) {
   const [g, setG] = useState(null);
+  const [playing, setPlaying] = useState(null);
+  const playerRef = useRef(null);
   const [busy, setBusy] = useState("");
   const [job, setJob] = useState(null);
   const [open, setOpen] = useState(0);
@@ -218,6 +220,12 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
   if (!g) return <section className="card"><p className="muted">Loading…</p></section>;
   const scenes = g.scenes || [];
   const latest = (g.renders || [])[0];
+  // the video in the player: the one you pressed Play on, else the newest
+  const shown = (g.renders || []).find((r) => r.id === playing) || latest;
+  const play = (r) => {
+    setPlaying(r.id);
+    setTimeout(() => { const v = playerRef.current; if (v) { v.currentTime = 0; v.play().catch(() => {}); v.scrollIntoView({ behavior: "smooth", block: "nearest" }); } }, 50);
+  };
   const locked = !!busy || !!outerBusy;
   const upd = (i, patch) => setScenes(scenes.map((s, k) => (k === i ? { ...s, ...patch } : s)));
   const updItem = (i, j, patch) => upd(i, { items: scenes[i].items.map((it, k) => (k === j ? { ...it, ...patch } : it)) });
@@ -558,10 +566,14 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
         )}
         {latest && (
           <div className="g5player">
-            <video key={latest.file} src={`${g.base}${latest.file}`} controls playsInline />
+            <div className="g5playing">
+              <video ref={playerRef} key={shown.file} src={`${g.base}${shown.file}`} controls playsInline />
+              <small className="muted">Playing: {shown.preview ? "Preview" : "Final"} · {LAYOUT_INFO[shown.layout]?.label || shown.layout} · {new Date(shown.createdAt).toLocaleString()}</small>
+            </div>
             <div className="g5renders">
               {(g.renders || []).map((r) => (
-                <div key={r.id} className="g5render">
+                <div key={r.id} className={`g5render ${r.id === shown.id ? "on" : ""}`}>
+                  <button className="iconbtn" onClick={() => play(r)} title="Play this video in the player" aria-label="Play this video"><Icon name="play" /></button>
                   <span className={`pill ${r.preview ? "" : "ok"}`}>{r.preview ? "Preview" : "Final"}</span>
                   <span>{LAYOUT_INFO[r.layout]?.label || r.layout}</span>
                   <small className="muted">{new Date(r.createdAt).toLocaleString()}</small>
