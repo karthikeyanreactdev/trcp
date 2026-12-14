@@ -89,6 +89,8 @@ export const DEFAULT_LOOK = {
   linesLogo: "", // v3: a logo / GIF in the top-right corner while the Lines-first clips play
   linesLogoSize: "m", // v3: s / m / l
   sceneMax: 12, // v3: the longest a scene may be (seconds), for the AI's picks
+  pickMode: "insights", // v5 Moments: "insights" (bold statements) or "summary" (the key points in order)
+  pickSeconds: 45, // v5 Moments: about how long the Short should be
   quoteMax: 20, // v3: the Bold / Fresh / Insightful lines before the key-point scenes, at most this many seconds
   wholeSentences: true, // v4: a line or scene always ends after the last word of a complete sentence
   tighten: true, // v4: remove the pauses between words and sentences (jump cuts)
@@ -1153,6 +1155,8 @@ export function tidyShort(short = {}, total = Infinity) {
   look.linesLogo = String(look.linesLogo || "").replace(/\.\.+/g, "").slice(0, 200);
   if (!["s", "m", "l"].includes(look.linesLogoSize)) look.linesLogoSize = "m";
   look.sceneMax = Math.max(4, Math.min(30, Number(look.sceneMax) || 12));
+  if (!["insights", "summary"].includes(look.pickMode)) look.pickMode = "insights";
+  look.pickSeconds = Math.max(15, Math.min(180, Number(look.pickSeconds) || 45));
   look.quoteMax = Math.max(5, Math.min(30, Math.round((Number(look.quoteMax) || 20) / 5) * 5));
   look.wholeSentences = look.wholeSentences !== false;
   look.tighten = look.tighten !== false;

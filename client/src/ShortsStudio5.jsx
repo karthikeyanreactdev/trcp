@@ -126,9 +126,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const [tab, setTab] = useState(null); // v4: the page's step: source / moments / style / make
   const [linesInfo, setLinesInfo] = useState({ seconds: 0, ranges: [] }); // v3: what the lines first use
   const [lang, setLang] = useState("");
-  const [seconds, setSeconds] = useState(45);
   const [focus, setFocus] = useState("");
-  const [mode, setMode] = useState("insights"); // "insights": bold, fresh statements; "summary": the key points in order
   const [topicIds, setTopicIds] = useState([]); // chosen topics to cut from (none = the whole video)
   const [title, setTitle] = useState("");
   const [voices, setVoices] = useState({});
@@ -366,6 +364,11 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const whisperOk = whisper.installed && whisper.model;
   const look = short.look;
   const setLook = (k, v) => setShort({ ...short, look: { ...look, [k]: v } });
+  // Moments: the kind of Short and its length are kept with the Style (and so in your defaults)
+  const mode = look.pickMode || "insights"; // "insights": bold, fresh statements; "summary": the key points in order
+  const seconds = look.pickSeconds || 45;
+  const setMode = (m) => setShort({ ...short, look: { ...look, pickMode: m, ...(m === "summary" && seconds < 60 ? { pickSeconds: 60 } : {}) } });
+  const setSeconds = (n) => setLook("pickSeconds", n);
   const assetUrl = (a) => (!a ? "" : a.startsWith("tpl/") ? `/shorts-tpl/${a.slice(4)}` : `${p.base}${a}`);
   const frameUrl = (t) => `/api/shorts5/${id}/frame?t=${(Number(t) || 0).toFixed(1)}`;
   // Use a design: its pictures are copied into this project first.
@@ -499,7 +502,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
             {busy === "topics" && job && <JobStatus job={job} />}
             <div className="seg sm shmode">
               <button className={mode !== "summary" ? "on" : ""} onClick={() => setMode("insights")} disabled={!!busy} title="Bold, fresh, insightful statements that work on their own">Bold insights</button>
-              <button className={mode === "summary" ? "on" : ""} onClick={() => { setMode("summary"); if (seconds < 60) setSeconds(60); }} disabled={!!busy} title="The key points in order, as a highlight reel">Summarize</button>
+              <button className={mode === "summary" ? "on" : ""} onClick={() => setMode("summary")} disabled={!!busy} title="The key points in order, as a highlight reel">Summarize</button>
             </div>
             <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={{}} exclude={["chat"]} />
             <div className="row wrap chgo">

@@ -579,8 +579,53 @@ def half_frame(t, job, y0=170, y1=1650):
     return out
 
 
+def bookend_frame(t, job):
+    """The opener or closer, in the graphic style: full screen, with the Style's words and logos."""
+    img = BASE.copy(); d = ImageDraw.Draw(img); dur = float(job["duration"])
+    out = clamp((dur - t) / 0.35) if job["kind"] == "opener" else 1.0  # the opener fades out
+    glow = prog(t, 0, 1.2)
+    for k, col in enumerate([CYAN, PINK, GOLD]):  # rings that open up behind the words
+        r = int(260 + k * 120 + glow * 60)
+        ring(d, W // 2, 960, r, fade(col, 0.25 * glow * out), 3, -90, glow)
+    y = 620
+    logo = job.get("logo")
+    if logo and os.path.exists(logo):
+        lg = logo_img(logo, 520, 170)
+        if lg:
+            paste_logo(img, logo, W // 2, y, 520, 170, prog(t, 0.05, 0.6) * out); y += lg.height // 2 + 90
+    if job.get("kicker"):
+        kicker(d, t, 0.25, job["kicker"], y, GOLD); y += 110
+    words = job.get("title") or ""
+    if words:
+        f, sz = fit(words, 92 if job["kind"] == "opener" else 84, 940, 3, "heavy", 44); lines = wrap(words, f, 940)[:3]
+        p = prog(t, 0.4, 0.7) * out
+        for i, line in enumerate(lines):
+            text_c(d, (W // 2, y + i * (sz + 14) + (1 - p) * 40), line, f, fade(WHITE, p))
+        y += len(lines) * (sz + 14) + 50
+    if job.get("sub"):
+        f, _ = fit(job["sub"], 44, 900, 2, "demi", 26)
+        text_c(d, (W // 2, y), job["sub"], f, fade(CYAN, prog(t, 0.7, 0.6) * out))
+    bar = prog(t, 0.2, max(0.5, dur - 0.4))  # a progress line along the bottom
+    d.rectangle([0, FULL_H - 10, int(W * bar), FULL_H], fill=fade(CYAN, out))
+    return img
+
+
+def bookend_main(job):
+    LOGOS.clear()
+    fps = int(job.get("fps", 30)); dur = float(job["duration"]); w = int(job.get("width", W)); h = int(job.get("height", FULL_H))
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{FULL_H}", "-r", str(fps), "-i", "-",
+           "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{dur:.3f}", "-vf", f"scale={w}:{h}", "-map", "0:v", "-map", "1:a",
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(job.get("crf", 18)), "-preset", job.get("preset", "medium"), "-c:a", "aac", job["out"]]
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    for i in range(int(dur * fps)):
+        p.stdin.write(bookend_frame(i / fps, job).tobytes())
+    p.stdin.close()
+    if p.wait() != 0: sys.exit("ffmpeg failed")
+
+
 def main():
     job = json.load(sys.stdin)
+    if job.get("mode") == "bookend": return bookend_main(job)
     fps = int(job.get("fps", 30)); dur = float(job["duration"]); mode = job.get("mode", "full"); half = mode == "half"
     job["scenes"] = sorted(job.get("scenes") or [], key=lambda s: s["start"])
     LOGOS.update({k: v for k, v in (job.get("logos") or {}).items() if v and os.path.exists(v)})

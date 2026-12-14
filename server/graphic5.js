@@ -67,19 +67,36 @@ function saveGraphic(dir, g) {
 // Which video the Graphic video is made from. "clips" (the default when the Short has clips): the
 // Short's lines and clips, cut clean from the talk (no cards, captions or straps of the Short) and
 // played back to back, with the transcript moved to match. "whole": the whole talk.
-function clipRanges(p) {
+function shortClips(p) {
   const sh = p.short || {};
-  return [...(sh.quotes || []), ...(sh.segments || [])]
+  return [...(sh.quotes || []), ...(sh.segments || [])].filter((x) => x.id && Number.isFinite(Number(x.start)) && Number(x.end) > Number(x.start));
+}
+// the clips picked for the Graphic video (all of them unless some were left out)
+function clipRanges(p, g = {}) {
+  const off = new Set(Array.isArray(g.clipsOff) ? g.clipsOff : []);
+  return shortClips(p).filter((x) => !off.has(x.id))
     .flatMap((x) => (x.parts?.length >= 2 ? x.parts : [{ start: x.start, end: x.end }]))
     .map((r) => ({ start: Number(r.start), end: Number(r.end) }))
     .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start + 0.2);
 }
-export function sourceInfo(p, g) {
-  const ranges = clipRanges(p);
-  const kind = g.source !== "whole" && ranges.length ? "clips" : "whole";
-  if (kind === "whole") return { kind, key: "whole", duration: p.duration, clips: ranges.length };
+// the Shorts made in this project (Make step), newest first
+function madeShorts(p, dir) {
+  return (p.renders || []).filter((r) => r.file && fs.existsSync(path.join(dir, r.file)));
+}
+function pickedShort(p, dir, g) {
+  const all = madeShorts(p, dir);
+  return all.find((r) => r.id === g.shortId) || all[0] || null;
+}
+export function sourceInfo(p, g, dir) {
+  if (g.source === "short" && dir) {
+    const r = pickedShort(p, dir, g);
+    if (r) return { kind: "short", key: `short-${r.id}`, duration: Number(r.duration) || p.duration, clips: shortClips(p).length, short: r };
+  }
+  const ranges = clipRanges(p, g);
+  const kind = g.source !== "whole" && g.source !== "short" && ranges.length ? "clips" : "whole";
+  if (kind === "whole") return { kind, key: "whole", duration: p.duration, clips: shortClips(p).length };
   const key = `clips-${crypto.createHash("sha1").update(JSON.stringify(ranges)).digest("hex").slice(0, 10)}`;
-  return { kind, key, ranges, duration: +ranges.reduce((a, r) => a + r.end - r.start, 0).toFixed(3), clips: ranges.length };
+  return { kind, key, ranges, duration: +ranges.reduce((a, r) => a + r.end - r.start, 0).toFixed(3), clips: shortClips(p).length };
 }
 const srtTime = (t) => {
   const ms = Math.max(0, Math.round(t * 1000));
@@ -88,8 +105,15 @@ const srtTime = (t) => {
 };
 // The project as seen from the chosen source: videoPath, srtText and duration of the clips video.
 export async function withSource(p, dir, update = () => {}) {
-  const src = sourceInfo(p, loadGraphic(dir));
+  const src = sourceInfo(p, loadGraphic(dir), dir);
   if (src.kind === "whole") return { ...p, graphicSource: src };
+  if (src.kind === "short") {
+    // the finished Short as it is (its cards, captions and straps are in the picture already)
+    const r = src.short;
+    const srt = r.captions && fs.existsSync(path.join(dir, r.captions)) ? fs.readFileSync(path.join(dir, r.captions), "utf8") : "";
+    const info = await probe(path.join(dir, r.file));
+    return { ...p, videoPath: path.join(dir, r.file), srtText: srt, duration: info.duration || src.duration, graphicSource: { ...src, duration: info.duration || src.duration } };
+  }
   if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
   const out = path.join(gdir(dir), `source-${src.key}.mp4`);
   if (!fs.existsSync(out)) {
@@ -120,27 +144,79 @@ export async function withSource(p, dir, update = () => {}) {
   const srtText = moved.map((c, i) => `${i + 1}\n${srtTime(c.start)} --> ${srtTime(c.end)}\n${c.text}\n`).join("\n");
   return { ...p, videoPath: out, srtText, duration: src.duration, graphicSource: src };
 }
+// The opener and closer from the Short's Style (its headline, dateline, event, end text, logos),
+// drawn in the graphic look and put before / after the video.
+export function tidyBookends(b = {}) {
+  return { opener: b.opener !== false, closer: b.closer !== false };
+}
+function bookendJobs(p, dir, g) {
+  const look = p.short?.look || {};
+  const abs = (rel) => (rel && fs.existsSync(path.join(dir, rel)) ? path.join(dir, rel) : "");
+  const b = tidyBookends(g.bookends);
+  return {
+    opener: b.opener ? { kind: "opener", duration: 3.5, title: look.openerTitle || p.short?.title || p.title, kicker: look.dateline || "", sub: look.event || "", logo: abs(look.eventLogo) } : null,
+    closer: b.closer ? { kind: "closer", duration: 3, title: look.endText || "Follow for more", kicker: "", sub: look.endSub || "", logo: abs(look.endLogo) || abs(look.eventLogo) } : null,
+  };
+}
+export function bookendView(p, dir, g) {
+  const j = bookendJobs(p, dir, { bookends: { opener: true, closer: true } });
+  return { opener: { title: j.opener.title, kicker: j.opener.kicker, sub: j.opener.sub, logo: !!j.opener.logo }, closer: { title: j.closer.title, sub: j.closer.sub, logo: !!j.closer.logo } };
+}
+async function addBookends(out, p, dir, g, preview, update) {
+  const jobs = bookendJobs(p, dir, g);
+  if (!jobs.opener && !jobs.closer) return;
+  update({ step: "Adding the opener and closer…" });
+  const info = await probe(out);
+  const fps = preview ? 15 : 30;
+  const parts = [];
+  for (const k of ["opener", "closer"]) {
+    if (!jobs[k]) continue;
+    const f = out.replace(/\.mp4$/, `-${k}.mp4`);
+    await runPython({ ...jobs[k], mode: "bookend", out: f, fps, width: info.width, height: info.height, crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium" }, update, 0.95, 0.97);
+    parts.push([k, f]);
+  }
+  const list = [...parts.filter(([k]) => k === "opener").map(([, f]) => f), out, ...parts.filter(([k]) => k === "closer").map(([, f]) => f)];
+  const a = info.hasAudio;
+  const filter = list.map((_, i) => `[${i}:v]fps=${fps},scale=${info.width}:${info.height},setsar=1,format=yuv420p[v${i}];` + (a ? `[${i}:a]aresample=48000,aformat=channel_layouts=stereo[a${i}];` : "")).join("") +
+    list.map((_, i) => `[v${i}]` + (a ? `[a${i}]` : "")).join("") + `concat=n=${list.length}:v=1:a=${a ? 1 : 0}[v]` + (a ? "[a]" : "");
+  const tmp = out.replace(/\.mp4$/, "-all.mp4");
+  await run("ffmpeg", ["-y", "-v", "error", ...list.flatMap((f) => ["-i", f]), "-filter_complex", filter, "-map", "[v]", ...(a ? ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] : []), "-c:v", "libx264", "-crf", preview ? "28" : "18", "-preset", preview ? "ultrafast" : "medium", "-movflags", "+faststart", tmp]);
+  parts.forEach(([, f]) => fs.rmSync(f, { force: true }));
+  fs.renameSync(tmp, out);
+}
+
 // scenes planned for another source (the whole talk, or older clips) don't fit this one
 const staleScenes = (g, src) => !!g.scenes?.length && (g.plannedFor || "whole") !== src.key;
 
 export function graphicView(p, dir) {
   const g = loadGraphic(dir);
-  const src = sourceInfo(p, g);
+  const src = sourceInfo(p, g, dir);
   const srcFile = `source-${src.key}.mp4`;
   const ag = p.agenda;
   const event = ag?.session
     ? { title: ag.event?.title || "", session: ag.session.title, dateline: dateline(ag), stage: [ag.session.stage, ag.session.hall].filter(Boolean).join(", "), people: (ag.session.people || []).map(rosterLine) }
     : null;
   return { ...g, pip: tidyPip(g.pip), cut: tidyCut(g.cut), fx: { voice: !!g.fx?.voice }, needsConcat: needsConcat(g), concatModels: concatModels(), event, concatInstalled: !!concatBin(), concat: (g.concat || []).filter((c) => fs.existsSync(c.folder)), renders: (g.renders || []).filter((r) => fs.existsSync(path.join(gdir(dir), r.file))), base: `/shorts5-files/${p.id}/graphic/`,
-    source: { kind: src.kind, choice: g.source === "whole" ? "whole" : "clips", clips: src.clips, duration: src.duration, file: src.kind === "clips" && fs.existsSync(path.join(gdir(dir), srcFile)) ? srcFile : "" }, stale: staleScenes(g, src) };
+    source: { kind: src.kind, choice: ["whole", "short"].includes(g.source) ? g.source : "clips", clips: src.clips, duration: src.duration,
+      items: shortClips(p).map((x, i) => ({ id: x.id, n: i + 1, start: Number(x.start), end: Number(x.end), length: +(x.parts?.length >= 2 ? x.parts.reduce((a, q) => a + q.end - q.start, 0) : x.end - x.start).toFixed(1), speaker: String(x.speaker || "").split(",")[0], note: x.note || x.text || "", on: !(g.clipsOff || []).includes(x.id) })),
+      shorts: madeShorts(p, dir).map((r) => ({ id: r.id, title: r.title || "Short", duration: r.duration, aspect: r.aspect, createdAt: r.createdAt })), shortId: pickedShort(p, dir, g)?.id || "",
+      url: src.kind === "short" ? `/shorts5-files/${p.id}/${src.short.file}` : src.kind === "clips" && fs.existsSync(path.join(gdir(dir), srcFile)) ? `/shorts5-files/${p.id}/graphic/${srcFile}` : "" },
+    bookends: tidyBookends(g.bookends), bookendText: bookendView(p, dir, g), stale: staleScenes(g, src) };
 }
-export function setGraphic(p, dir, { scenes, layout, pip, cut, fx, source }) {
+export function setGraphic(p, dir, { scenes, layout, pip, cut, fx, source, shortId, bookends, clipsOff }) {
   const g = loadGraphic(dir);
-  if (source === "whole" || source === "clips") g.source = source;
+  if (["whole", "clips", "short"].includes(source)) g.source = source;
+  if (typeof shortId === "string") g.shortId = shortId;
+  if (Array.isArray(clipsOff)) {
+    const ids = new Set(shortClips(p).map((x) => x.id));
+    const off = clipsOff.filter((id) => ids.has(id));
+    if (off.length < ids.size) g.clipsOff = off; // at least one clip stays in
+  }
+  if (bookends && typeof bookends === "object") g.bookends = tidyBookends({ ...g.bookends, ...bookends });
   if (pip && typeof pip === "object") g.pip = tidyPip(pip);
   if (cut && typeof cut === "object") g.cut = tidyCut(cut);
   if (fx && typeof fx === "object") g.fx = { voice: !!fx.voice };
-  if (Array.isArray(scenes)) g.scenes = tidyScenes(scenes, sourceInfo(p, g).duration);
+  if (Array.isArray(scenes)) g.scenes = tidyScenes(scenes, sourceInfo(p, g, dir).duration);
   if (layout && LAYOUTS[layout]) g.layout = layout;
   saveGraphic(dir, g);
   return graphicView(p, dir);
@@ -327,7 +403,7 @@ async function speakerPhotos(p, dir, scenes) {
 
 // Puts the event intro first (or refreshes it) from the event data, keeping the other scenes.
 export async function addSessionScene(p, dir) {
-  p = { ...p, duration: sourceInfo(p, loadGraphic(dir)).duration };
+  p = { ...p, duration: sourceInfo(p, loadGraphic(dir), dir).duration };
   if (!p.agenda?.session?.people?.length) throw new Error("Pick this video's session from the event data first (Source tab).");
   const g = loadGraphic(dir);
   g.scenes = tidyScenes([await sessionScene(p, dir), ...withIntroRoom(g.scenes || [])], p.duration);
@@ -441,7 +517,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   if (!LAYOUTS[layout]) throw new Error("Pick a layout.");
   const g = loadGraphic(dir);
   if (!g.scenes?.length) throw new Error("Plan the scenes first.");
-  checkFresh(p, g);
+  checkFresh(p, g, dir);
   p = await withSource(p, dir, update);
   if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
   g.layout = layout;
@@ -460,7 +536,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   await runPython(
     {
       out: tmp, duration: total, fps, mode: layout === "split" ? "half" : layout === "inset" ? "inset" : "full",
-      captions: captionChunks(p.srtText), logos: logosOf(p, dir), scenes: g.scenes.map((s) => forRenderer(s, dir, photos)),
+      captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: g.scenes.map((s) => forRenderer(s, dir, photos)),
       crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
     },
     update, 0.02, 0.85
@@ -498,6 +574,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   }
   await run("ffmpeg", ["-y", "-v", "error", "-i", tmp, "-i", p.videoPath, ...extra, "-filter_complex", filter, "-map", "[v]", ...audio, ...enc, "-shortest", "-movflags", "+faststart", out]);
   [tmp, ...cleanup].forEach((f) => fs.rmSync(f, { force: true }));
+  await addBookends(out, p, dir, g, preview, update);
 
   const fresh = loadGraphic(dir);
   const r = { id, layout, preview, file: path.basename(out), createdAt: new Date().toISOString() };
@@ -607,7 +684,7 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
     }
 
     // 3. captions, editable in Concat
-    const caps = captionChunks(p.srtText).filter(([a, b]) => b > a).map(([start, end, text]) => ({ start, end, text }));
+    const caps = (p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText)).filter(([a, b]) => b > a).map(([start, end, text]) => ({ start, end, text }));
     if (caps.length) await cc.call("captions_add", { path: folder, captions: caps, offsetY: half ? 0.47 : 0.4 });
     await cc.call("project_close", { path: folder, save: true });
   } finally {
@@ -616,14 +693,15 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
   return { id, layout, folder, gfx };
 }
 
-function checkFresh(p, g) {
-  const src = sourceInfo(p, g);
-  if (staleScenes(g, src)) throw new Error(src.kind === "clips" ? "The scenes were planned for the whole talk (or other clips). Plan the scenes again for the Short's clips." : "The scenes were planned for the Short's clips. Plan the scenes again for the whole talk.");
+function checkFresh(p, g, dir) {
+  const src = sourceInfo(p, g, dir);
+  const what = { clips: "the Short's clips", whole: "the whole talk", short: "the made Short" }[src.kind];
+  if (staleScenes(g, src)) throw new Error(`The scenes were planned for another video. Plan the scenes again for ${what}.`);
 }
 export async function exportToConcat(p, dir, update) {
   const g = loadGraphic(dir);
   if (!g.scenes?.length) throw new Error("Plan the scenes first.");
-  checkFresh(p, g);
+  checkFresh(p, g, dir);
   p = await withSource(p, dir, update);
   const { id, layout, folder } = await buildConcatProject(p, dir, g, update);
   const fresh = loadGraphic(dir);
@@ -661,6 +739,7 @@ async function renderWithConcat(p, dir, g, { preview }, update) {
   }
   fs.rmSync(folder, { recursive: true, force: true });
   fs.rmSync(gfx, { force: true });
+  await addBookends(out, p, dir, g, preview, update);
   const fresh = loadGraphic(dir);
   const r = { id, layout, preview, file: path.basename(out), createdAt: new Date().toISOString(), concat: true, voice: !!g.fx?.voice };
   if (preview) for (const old of (fresh.renders || []).filter((x) => x.preview && x.layout === layout)) fs.rmSync(path.join(gdir(dir), old.file), { force: true });

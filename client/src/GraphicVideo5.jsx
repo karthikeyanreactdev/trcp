@@ -34,6 +34,7 @@ const PIP_PRESETS = {
 
 // A live picture of "Your own": the phone frame with the speaker's video placed and cropped as
 // it will be in the video (same maths as the server's pipCrop).
+
 function PipPreview({ id, pip, cutout = false, src = "" }) {
   const [nat, setNat] = useState(null);
   const PW = 216, PH = 384;
@@ -132,16 +133,28 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
     setG((cur) => ({ ...cur, fx }));
     save({ fx });
   };
-  const setSource = async (source) => {
-    if (source === (g.source?.choice || "clips")) return;
-    if (g.scenes?.length && !confirm("The scenes are timed to the video they were planned for. Switch, and plan the scenes again?")) return;
+  const setSource = async (source, shortId) => {
+    if (source === (g.source?.choice || "clips") && (!shortId || shortId === g.source?.shortId)) return;
+    if (g.scenes?.length && !confirm("The scenes are timed to the video they were planned for. Switch, and let the AI plan the scenes again?")) return;
     try {
       setError("");
-      const r = await api.put(`/api/shorts5/${id}/graphic`, { source });
+      const r = await api.put(`/api/shorts5/${id}/graphic`, shortId ? { source, shortId } : { source });
       setG((cur) => ({ ...cur, ...r }));
+      if (r.stale && p.transcript) plan(false); // the scenes are re-planned for the new video
     } catch (e) {
       setError(e.message);
     }
+  };
+  const toggleClip = (cid, on) => {
+    const off = (g.source?.items || []).filter((x) => (x.id === cid ? !on : !x.on)).map((x) => x.id);
+    if (off.length >= (g.source?.items || []).length) return; // keep at least one
+    setG((cur) => ({ ...cur, source: { ...cur.source, items: cur.source.items.map((x) => (x.id === cid ? { ...x, on } : x)) } }));
+    api.put(`/api/shorts5/${id}/graphic`, { clipsOff: off }).then((r) => setG((cur) => ({ ...cur, ...r, scenes: cur.scenes }))).catch((e) => setError(e.message));
+  };
+  const setBookends = (patch) => {
+    const bookends = { ...g.bookends, ...patch };
+    setG((cur) => ({ ...cur, bookends }));
+    save({ bookends });
   };
   const setLayout = (layout) => {
     setG((cur) => ({ ...cur, layout }));
@@ -166,8 +179,8 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
       setJob(null);
     }
   }
-  const plan = () => {
-    if (g?.scenes?.length && !confirm("Replace your scenes with a new plan from the AI?")) return;
+  const plan = (ask = true) => {
+    if (ask && g?.scenes?.length && !g.stale && !confirm("Replace your scenes with a new plan from the AI?")) return;
     run("plan", `/api/shorts5/${id}/graphic/plan`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel }, (r) => {
       setOpen(0);
       setNotice(`The AI planned ${r?.scenes?.length || 0} scenes. Check the words, then make a preview.`);
@@ -214,18 +227,53 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
         </div>
         {!p.transcript && <p className="hint warn">Add the transcript in step 1 (Source) first.</p>}
         <div className="g5source">
-          <span className="lbl">Made from</span>
-          <div className="seg">
-            <button className={g.source?.choice !== "whole" ? "on" : ""} disabled={locked || !g.source?.clips} onClick={() => setSource("clips")}>
-              Your Short's clips{g.source?.clips ? ` (${g.source.clips} · ${Math.round(g.source.kind === "clips" ? g.source.duration : 0)} s)` : ""}
+          <span className="lbl">Make it from</span>
+          <div className="g5flows">
+            <button className={`g5flow ${g.source?.choice !== "short" ? "on" : ""}`} disabled={locked} onClick={() => setSource(g.source?.clips ? "clips" : "whole")}>
+              <b>Graphic flow</b>
+              <span>The talk itself, cut clean: animated scenes with captions and name straps drawn here.</span>
             </button>
-            <button className={g.source?.choice === "whole" ? "on" : ""} disabled={locked} onClick={() => setSource("whole")}>The whole talk</button>
+            <button className={`g5flow ${g.source?.choice === "short" ? "on" : ""}`} disabled={locked || !g.source?.shorts?.length} onClick={() => setSource("short")}>
+              <b>From a made Short</b>
+              <span>{g.source?.shorts?.length ? "Your finished Short as it is (its cards, captions and straps), with the animated scenes added." : "Make a Short first (Make step)."}</span>
+            </button>
           </div>
-          <span className="hint">{g.source?.clips
-            ? g.source.kind === "clips" ? "The clips you picked for the Short, cut clean from the talk (without the Short's cards and captions) and played back to back." : "Every minute of the talk."
-            : "Make the Short's clips first (Clips step) to make a Graphic video of just those; until then it uses the whole talk."}</span>
+          {g.source?.choice !== "short" ? (
+            <div className="seg">
+              <button className={g.source?.choice === "clips" ? "on" : ""} disabled={locked || !g.source?.clips} onClick={() => setSource("clips")}>
+                The Short's clips{g.source?.clips ? ` (${g.source.clips}${g.source.kind === "clips" ? ` · ${Math.round(g.source.duration)} s` : ""})` : ""}
+              </button>
+              <button className={g.source?.choice === "whole" ? "on" : ""} disabled={locked} onClick={() => setSource("whole")}>The whole talk</button>
+            </div>
+          ) : g.source.shorts.length > 1 ? (
+            <select value={g.source.shortId} disabled={locked} onChange={(e) => setSource("short", e.target.value)}>
+              {g.source.shorts.map((r) => <option key={r.id} value={r.id}>{r.title} · {Math.round(r.duration)} s · {new Date(r.createdAt).toLocaleString()}</option>)}
+            </select>
+          ) : (
+            <span className="muted">{g.source.shorts[0].title} · {Math.round(g.source.shorts[0].duration)} s</span>
+          )}
+          <span className="hint">{g.source?.kind === "short"
+            ? "The Short already has captions, so the Graphic video adds none of its own."
+            : g.source?.kind === "clips" ? "The clips picked for the Short, cut clean from the talk and played back to back." : g.source?.clips ? "Every minute of the talk." : "Pick the Short's clips (Moments step) to make it from just those; until then it uses the whole talk."}</span>
         </div>
-        {g.stale && <p className="hint warn">These scenes were planned for {g.source?.kind === "clips" ? "the whole talk (or other clips)" : "the Short's clips"}. Plan the scenes again.</p>}
+        {g.source?.choice === "clips" && g.source?.items?.length > 0 && (
+          <div className="g5clips">
+            <span className="hint">Which clips go in ({g.source.items.filter((x) => x.on).length} of {g.source.items.length} · {Math.round(g.source.duration)} s):</span>
+            {g.source.items.map((x) => (
+              <label key={x.id} className={`g5clip ${x.on ? "" : "off"}`}>
+                <input type="checkbox" checked={x.on} disabled={locked || (x.on && g.source.items.filter((y) => y.on).length === 1)} onChange={(e) => toggleClip(x.id, e.target.checked)} />
+                <span className="n">{x.n}</span>
+                <span className="grow"><b>{x.speaker || "Clip"}</b> <span className="muted">{fmt(x.start)} · {x.length} s</span>{x.note && <span className="hint">{x.note}</span>}</span>
+              </label>
+            ))}
+          </div>
+        )}
+        {g.stale && scenes.length > 0 && busy !== "plan" && (
+          <div className="g5stale">
+            <span>The scenes were planned for another video ({g.source?.kind === "short" ? "now: the made Short" : g.source?.kind === "clips" ? "now: the picked clips" : "now: the whole talk"}), so their times don't fit.</span>
+            <button onClick={() => plan(false)} disabled={locked || !p.transcript}><Icon name="wand" /> Plan again for this video</button>
+          </div>
+        )}
         {g.event ? (
           <div className="g5event">
             <Icon name="check" size={14} />
@@ -390,7 +438,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           if (!pl) return null;
           return (
           <div className="g5pip">
-            <PipPreview id={id} pip={pl} cutout={key === "cut"} src={g.source?.file ? g.base + g.source.file : ""} />
+            <PipPreview id={id} pip={pl} cutout={key === "cut"} src={g.source?.url || ""} />
             <div className="g5pipctl">
               {key === "cut" && (
                 <p className={`hint${g.concatInstalled && g.concatModels?.cutout ? "" : " warn"}`}>
@@ -444,6 +492,20 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           <h3><span className="snum">3</span> Preview, then make it</h3>
           <span className="hint">The preview is quick and small (540p, 15 fps). The final video is 1080×1920 at 30 fps.</span>
         </div>
+        <div className="g5bookends">
+          {[["opener", "Opener"], ["closer", "Closer"]].map(([k, name]) => {
+            const t = g.bookendText?.[k] || {};
+            return (
+              <label key={k} className="row g5fx">
+                <input type="checkbox" checked={g.bookends?.[k] !== false} disabled={locked} onChange={(e) => setBookends({ [k]: e.target.checked })} />
+                <span>
+                  <b>{name}</b> <span className="muted">— {k === "opener" ? "3.5 s before the video" : "3 s at the end"}, in the graphic style: {[t.logo && (k === "opener" ? "event logo" : "end logo"), t.kicker, t.title && `"${t.title}"`, t.sub].filter(Boolean).join(" · ")}</span>
+                </span>
+              </label>
+            );
+          })}
+          <span className="hint">The words and logos come from the Style step (opener headline, dateline, event, end text, logos). Change them there.</span>
+        </div>
         <label className="row g5fx">
           <input type="checkbox" checked={!!g.fx?.voice} onChange={(e) => setFx({ voice: e.target.checked })} disabled={locked || !g.concatInstalled} />
           <span>
@@ -452,13 +514,13 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
         </label>
         {g.needsConcat && <p className="hint">{g.layout === "cutout" && g.fx?.voice ? "The cut-out and the clean voice" : g.layout === "cutout" ? "The cut-out" : "The clean voice"} need Concat, so Concat makes this video (a little slower).</p>}
         <div className="row wrap">
-          <button className="ghost" onClick={() => make(true)} disabled={locked || !scenes.length || !p.videoOk}>
+          <button className="ghost" onClick={() => make(true)} disabled={g.stale || locked || !scenes.length || !p.videoOk}>
             <Icon name="play" /> {busy === "preview" ? "Making preview…" : "Make a preview"}
           </button>
-          <button onClick={() => make(false)} disabled={locked || !scenes.length || !p.videoOk}>
+          <button onClick={() => make(false)} disabled={g.stale || locked || !scenes.length || !p.videoOk}>
             <Icon name="download" /> {busy === "final" ? "Making the video…" : "Make the final video"}
           </button>
-          <button className="ghost" onClick={toConcat} disabled={locked || !scenes.length || !p.videoOk || !g.concatInstalled} title={g.concatInstalled ? "Build an editable Concat project (scenes, speaker, captions on their own lanes) and open it" : "Install Concat (free, concatapp.com) to use this"}>
+          <button className="ghost" onClick={toConcat} disabled={g.stale || locked || !scenes.length || !p.videoOk || !g.concatInstalled} title={g.concatInstalled ? "Build an editable Concat project (scenes, speaker, captions on their own lanes) and open it" : "Install Concat (free, concatapp.com) to use this"}>
             <Icon name="film" /> {busy === "concat" ? "Building for Concat…" : "Open in Concat"}
           </button>
           {(busy === "preview" || busy === "final" || busy === "concat") && <button className="ghost sm danger" onClick={stop}>Stop</button>}
