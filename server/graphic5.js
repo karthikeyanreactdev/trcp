@@ -21,7 +21,12 @@ const PY = path.join(ROOT, "tts-env", "bin", "python");
 // the templates the AI picks from; "session" (the event intro: the session's title, date, stage and
 // people with their headshots) is added from the event data, not by the AI
 const AI_TYPES = ["hero", "cards", "merge", "orbit", "checklist", "counter", "speed", "features"];
-export const SCENE_TYPES = ["session", ...AI_TYPES];
+export const SCENE_TYPES = ["session", "live", ...AI_TYPES];
+// "live" scenes: no fixed template. The graphics are built from what is said, line by line: each
+// beat (a key word, a number, a list item, a quote, a comparison, an icon) comes in on the word
+// it is said on, and the layout re-flows around it.
+export const BEAT_KINDS = ["word", "stat", "list", "quote", "vs", "icon"];
+export const BEAT_ICONS = ["bulb", "gear", "chart", "box", "star", "shield", "lock", "wallet", "card", "cart", "coin", "globe", "bolt", "person", "people", "chat", "clock", "heart", "check", "warn", "rocket", "target"];
 export const LAYOUTS = { graphics: "Graphics only", inset: "Corner inset", split: "Split screen", custom: "Your own", cutout: "Speaker cut-out" };
 // layouts and options only Concat can make (its AI cuts the speaker out / cleans the voice)
 const needsConcat = (g) => g.layout === "cutout" || !!g.fx?.voice;
@@ -132,7 +137,7 @@ export async function withSource(p, dir, update = () => {}) {
     const duration = +(tl.end - tl.start).toFixed(3);
     const g = loadGraphic(dir);
     if (g.shortLens?.[r.id] !== duration) saveGraphic(dir, { ...g, shortLens: { ...(g.shortLens || {}), [r.id]: duration } }); // its length without the cards
-    return { ...p, videoPath: out, srtText, duration, graphicSource: { ...src, duration, speakers: tl.speakers } };
+    return { ...p, videoPath: out, srtText, duration, graphicSource: { ...src, duration, speakers: tl.speakers, cards: { file, start: tl.start, end: tl.end, total: info.duration || tl.end } } };
   }
   if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
   const out = path.join(gdir(dir), `source-${src.key}.mp4`);
@@ -198,6 +203,21 @@ async function addBookends(out, p, dir, g, preview, update) {
   const info = await probe(out);
   const fps = preview ? 15 : 30;
   const parts = [];
+  const cards = p.graphicSource?.kind === "short" ? p.graphicSource.cards : null;
+  if (cards) {
+    // a made Short already has its intro and outro cards: those are used, as they are
+    const cut = [["opener", 0, cards.start], ["closer", cards.end, cards.total]];
+    for (const [k, a, b] of cut) {
+      if (!jobs[k] || b - a < 0.3) continue;
+      const f = out.replace(/\.mp4$/, `-${k}.mp4`);
+      const ci = await probe(cards.file);
+      await run("ffmpeg", ["-y", "-v", "error", "-ss", a.toFixed(3), "-t", (b - a).toFixed(3), "-i", cards.file, ...(ci.hasAudio ? [] : ["-f", "lavfi", "-t", (b - a).toFixed(3), "-i", "anullsrc=r=48000:cl=stereo"]),
+        "-vf", `scale=${info.width}:${info.height}:force_original_aspect_ratio=decrease,pad=${info.width}:${info.height}:(ow-iw)/2:(oh-ih)/2,fps=${fps}`, "-map", "0:v", "-map", ci.hasAudio ? "0:a" : "1:a",
+        "-c:v", "libx264", "-crf", preview ? "28" : "18", "-preset", preview ? "ultrafast" : "medium", "-c:a", "aac", "-shortest", f]);
+      parts.push([k, f]);
+    }
+    jobs.opener = jobs.closer = null;
+  }
   for (const k of ["opener", "closer"]) {
     if (!jobs[k]) continue;
     const f = out.replace(/\.mp4$/, `-${k}.mp4`);
@@ -267,11 +287,11 @@ const speakerAt = (spk, t) => (spk || []).find((x) => t >= x.t0 - 0.05 && t < x.
 // (and the speakers card is off): the first scene then starts at 0, with the voice.
 function drawnScenes(g) {
   const show = tidyShow(g.show), b = tidyBookends(g.bookends);
-  const list = (g.scenes || []).filter((x) => !(x.type === "session" && b.opener && !show.speakers));
+  const list = (g.scenes || []).filter((x) => !(x.type === "session" && ((b.opener && !show.speakers) || g.source === "short")));
   if (list.length && list.length < (g.scenes || []).length) list[0] = { ...list[0], start: 0 };
   return list;
 }
-const wantsIntro = (g) => !(tidyBookends(g.bookends).opener && !tidyShow(g.show).speakers);
+const wantsIntro = (g) => g.source !== "short" && !(tidyBookends(g.bookends).opener && !tidyShow(g.show).speakers);
 
 // When a word is said: the caption line with the most of its words, and how far into that line the
 // first of them comes (by letters, the closest a caption file gets to word timing).
@@ -376,12 +396,20 @@ export function tidyScenes(raw, total) {
       highlight: str(s.highlight, 40),
       footer: str(s.footer, 40),
       at: s.at == null || s.at === "" ? null : num(s.at),
+      ...(s.type === "live" ? { beats: tidyBeats(s.beats) } : {}),
     }))
     .sort((a, b) => a.start - b.start);
   list = list.filter((s, i) => i === 0 || s.start - list[i - 1].start >= 2.5);
   if (list.length) list[0].start = 0;
   list.forEach((s, i) => (s.end = i < list.length - 1 ? list[i + 1].start : T));
   return list;
+}
+
+function tidyBeats(raw) {
+  return (Array.isArray(raw) ? raw : []).slice(0, 8).map((b) => ({
+    at: num(b?.at), kind: BEAT_KINDS.includes(b?.kind) ? b.kind : "word", text: str(b?.text, 60), sub: str(b?.sub, 60),
+    value: num(b?.value), prefix: str(b?.prefix, 4), suffix: str(b?.suffix, 8), icon: BEAT_ICONS.includes(b?.icon) ? b.icon : "",
+  })).filter((b) => b.text || b.kind === "stat").sort((a, b) => a.at - b.at);
 }
 
 // What the renderer gets: only the fields a template uses, times inside the scene.
@@ -395,6 +423,7 @@ function forRenderer(s, dir, photos, show = tidyShow()) {
   const items = s.items.map((it) => ({ text: it.text, title: it.text, sub: it.sub, note: it.sub, done: it.sub ? undefined : "Done", ok: it.ok, at: inside(it.at) }));
   const o = { type: s.type, start: s.start, end: s.end, kicker: s.kicker, title: s.title, sub: s.sub, items, count: s.count, result: s.result, center: s.center, value: s.value, prefix: s.prefix, suffix: s.suffix, label: s.label, highlight: s.highlight, footer: s.footer };
   if (s.type === "features") o.items = s.items.map((it) => ({ title: it.text, sub: it.sub, done: "Done", at: inside(it.at) }));
+  if (s.type === "live") o.beats = (s.beats || []).map((b) => ({ ...b, at: Math.max(s.start + 0.15, Math.min(s.end - 0.4, b.at)) }));
   if (s.type === "orbit") o.items = s.items.map((it) => it.text);
   if (s.type === "session") o.items = !show.speakers ? [] : s.items.map((it) => ({ text: it.text, sub: it.sub, photo: it.photo && fs.existsSync(path.join(dir, it.photo)) ? path.join(dir, it.photo) : "", at: inside(it.at) }));
   if (s.speaker && show.straps) {
@@ -454,6 +483,18 @@ const sceneSchema = {
     speaker: { type: "string" },
   },
   required: ["type", "start", "kicker", "title", "sub", "items", "count", "result", "center", "value", "prefix", "suffix", "label", "highlight", "footer", "at", "speaker"],
+  additionalProperties: false,
+};
+const beatSchema = {
+  type: "object",
+  properties: { line: { type: "integer" }, word: { type: "string" }, kind: { type: "string", enum: BEAT_KINDS }, text: { type: "string" }, sub: { type: "string" }, value: { type: "number" }, prefix: { type: "string" }, suffix: { type: "string" }, icon: { type: "string", enum: BEAT_ICONS } },
+  required: ["line", "word", "kind", "text", "sub", "value", "prefix", "suffix", "icon"],
+  additionalProperties: false,
+};
+const liveSchema = {
+  type: "object",
+  properties: { scenes: { type: "array", items: { type: "object", properties: { line: { type: "integer" }, kicker: { type: "string" }, title: { type: "string" }, speaker: { type: "string" }, beats: { type: "array", items: beatSchema } }, required: ["line", "kicker", "title", "speaker", "beats"], additionalProperties: false } } },
+  required: ["scenes"],
   additionalProperties: false,
 };
 const planSchema = { type: "object", properties: { scenes: { type: "array", items: sceneSchema } }, required: ["scenes"], additionalProperties: false };
@@ -523,6 +564,20 @@ async function speakerPhotos(p, dir, scenes) {
   return out;
 }
 
+// The name straps from who is really speaking when (the source's speaker timeline), so the strap
+// changes with the voice, not with the scenes. Empty when that is not known (the whole talk).
+async function strapsFor(p, dir, g) {
+  if (!tidyShow(g.show).straps) return [];
+  const people = p.agenda?.session?.people || [];
+  const spk = (p.graphicSource?.speakers || []).filter((x) => x.speaker).map((x) => ({ ...x, speaker: toRoster(x.speaker, people) || x.speaker }));
+  if (!spk.length) return [];
+  const photos = await speakerPhotos(p, dir, spk);
+  return spk.map((x) => {
+    const [name, ...rest] = x.speaker.split(",").map((v) => v.trim());
+    return { t0: x.t0, t1: x.t1, name, org: rest.length ? rest[rest.length - 1] : "", photo: photos[x.speaker] || "" };
+  });
+}
+
 // Puts the event intro first (or refreshes it) from the event data, keeping the other scenes.
 export async function addSessionScene(p, dir) {
   p = { ...p, duration: sourceInfo(p, loadGraphic(dir), dir).duration };
@@ -539,56 +594,68 @@ export async function planScenes(p, dir, ai, update) {
   if (cues.length < 2) throw new Error("This project has no transcript yet. Add or make one in Source first.");
   const spk = p.graphicSource?.speakers || [];
   const who = (c) => speakerAt(spk, (c.start + c.end) / 2).split(",")[0];
-  const lines = cues.map((c) => `[${c.start.toFixed(1)}-${c.end.toFixed(1)}]${who(c) ? ` ${who(c)}:` : ""} ${c.text}`).join("\n");
   const total = num(p.duration, cues[cues.length - 1].end);
-  const want = Math.max(3, Math.min(10, Math.round(total / 8)));
-  const prompt = `You turn a spoken talk into an animated explainer video. The talk is ${total.toFixed(1)} seconds long. Below is its transcript with times in seconds (speech-to-text: fix obvious mishearings, e.g. "pot rod" that should be "spot fraud").
+  const want = Math.max(3, Math.min(14, Math.round(total / 7)));
+  const numbered = cues.map((c, i) => `${i} [${c.start.toFixed(1)}-${c.end.toFixed(1)}]${who(c) ? ` ${who(c)}:` : ""} ${c.text.replace(/\s+/g, " ")}`).join("\n");
+  const prompt = `You design the on-screen motion graphics for a spoken talk (${total.toFixed(1)} seconds), shown under / next to the speaker. There are no templates: the graphics are built from exactly what is being said, as it is said. Below are the caption lines, numbered, with times in seconds${spk.some((x) => x.speaker) ? " and who is speaking" : ""} (speech-to-text: fix obvious mishearings in what you show).
 
-Plan about ${want} scenes that together cover the whole talk, in order. Each scene shows the key point being said at that moment, as short on-screen text (never full sentences from the transcript). Set "type" to the template that fits the point (one of: ${AI_TYPES.join(", ")}):
-- hero: an opening idea or big statement. kicker (2-4 words), title (3-6 words), sub (a short line).
-- cards: a list of 2-4 things (benefits, new things, steps). title, items[].text (2-5 words each).
-- merge: many versions or pieces becoming one. title, count (2-7), result (the one thing, 2-5 words), sub.
-- orbit: one thing with others around it. title, center (one word), items[].text (4-6 single words).
-- checklist: what something does / doesn't do, pros and cons. title, items[].text with ok true/false, items[].sub a 1-3 word note.
-- counter: a number that is said (a percentage, money, a count). title, value (the number), prefix ("$" or ""), suffix ("%", "x", "M" or ""), label (2-4 words under the number), highlight (a short takeaway).
-- speed: speed, real time, moving fast. title, sub.
-- features: two concrete capabilities and what they rest on. items (exactly 2): text (2-4 words) and sub (a short line); footer (what it's all built on, 2-5 words).
+Split the talk into about ${want} scenes, in order, covering all of it. A scene is one point or one turn of a speaker (4-14 seconds).${spk.some((x) => x.speaker) ? " A scene never runs across a change of speaker: when the speaker changes, a new scene starts on that line." : ""}
+- "line": the number of the line the scene starts on (the first scene starts on line 0).
+- "kicker": 1-3 words naming the topic (or ""); "title": the point in 2-6 words, in the speaker's words where possible.
+- "beats": 1-5 graphics that come in one after another WHILE the point is said. Each beat is tied to the exact word it appears on:
+  - "line": the line number the word is in (inside this scene), "word": that word copied exactly from the line (the first word of the phrase).
+  - "kind" — pick what fits what is said:
+    word  = a key word or short phrase said with weight ("Trust", "No reinventing"). text, sub ("" or 2-5 words).
+    stat  = a number that is said. value (the number), prefix ("$" or ""), suffix ("%", "x", "M", "B", "+" or ""), text (2-4 word label).
+    list  = one item of something listed or counted out ("first… second…"); give each item its own beat. text (1-4 words), icon.
+    quote = a striking line worth showing in quotes. text (at most 9 words, the speaker's words).
+    vs    = a contrast or choice ("coffee, not a house"). text (left, 1-3 words), sub (right, 1-3 words).
+    icon  = a concept or thing that is named. text (1-3 words), icon.
+  - "icon": one of ${BEAT_ICONS.join(", ")} (for every kind; the one that fits best).
+- Beats are at least 1.2 seconds apart. Show short words, never whole sentences (except a quote).
+- Write in the language the speaker uses.
 
-Rules:
-- "start": when the scene begins (seconds). The first scene starts at 0. A scene lasts until the next one starts; make each 4-14 seconds.
-- "at": the time the scene's main moment is said (a counter's number, a merge's coming together, a features footer). Each item's "at": when that item is said. Use times from the transcript.
-- Keep in sync with the voice: start each scene exactly at the start time of a transcript line (the line where its point begins), never in the middle of a line.${spk.some((x) => x.speaker) ? `
-- Each line says who is speaking ("Name:"). When the speaker changes, start a new scene there; "speaker" is the person speaking during the scene.` : ""}
-- Write the on-screen text in the language the speaker uses. Every kicker is 2-4 words, every title at most 7 words.
-- Fields a template doesn't use: "" for text, 0 for numbers, [] for items, true for ok.
+${eventBrief(p)}Caption lines:
+${numbered}
 
-${eventBrief(p)}Transcript:
-${lines}
-
-Answer with JSON only: {"scenes": [{"type": "hero", "start": 0, "kicker": "...", "title": "...", "sub": "...", "items": [], "count": 0, "result": "", "center": "", "value": 0, "prefix": "", "suffix": "", "label": "", "highlight": "", "footer": "", "at": 0, "speaker": ""}, ...]}`;
-  update({ step: "The AI is planning the scenes…", progress: 0.1 });
-  const reply = await askAI(ai, prompt, planSchema, (log) => update({ log }));
+Answer with JSON only: {"scenes": [{"line": 0, "kicker": "", "title": "...", "speaker": "", "beats": [{"line": 0, "word": "...", "kind": "word", "text": "...", "sub": "", "value": 0, "prefix": "", "suffix": "", "icon": "bulb"}]}]}`;
+  update({ step: "The AI is building the graphics from what is said…", progress: 0.1 });
+  const reply = await askAI(ai, prompt, liveSchema, (log) => update({ log }));
   const people = p.agenda?.session?.people || [];
-  // each scene starts on the line it begins in (in sync with the voice), and its name strap is
-  // whoever really speaks there when that is known
-  const snap = (t) => {
-    const c = cues.find((q) => t >= q.start - 0.05 && t < q.end) || cues.reduce((b, q) => (Math.abs(q.start - t) < Math.abs(b.start - t) ? q : b), cues[0]);
-    return Math.abs(c.start - t) <= 2 ? +c.start.toFixed(2) : t;
+  const lineAt = (n) => cues[Math.max(0, Math.min(cues.length - 1, Math.round(Number(n) || 0)))];
+  // when a word is said: where it falls in its caption line, by letters
+  const wordAt = (c, word) => {
+    const lw = c.text.toLowerCase().replace(/\s+/g, " ");
+    const w = String(word || "").toLowerCase().trim();
+    let k = w ? lw.indexOf(w) : -1;
+    if (k < 0 && w.length > 4) k = lw.indexOf(w.slice(0, 4));
+    return +(c.start + (c.end - c.start) * (k < 0 ? 0.15 : k / Math.max(1, lw.length))).toFixed(2);
   };
-  const planned = (parseJson(reply).scenes || []).map((x) => {
-    const start = Number(x?.start) > 0 ? snap(Number(x.start)) : 0;
-    const said = speakerAt(spk, start + 0.3);
-    const name = said || x?.speaker || "";
-    return { ...x, start, speaker: name ? toRoster(name, people) || name : "" };
-  });
-  // each item pops in when its words are said (not at the start of the line)
-  for (const x of planned) {
-    for (const it of Array.isArray(x.items) ? x.items : []) {
-      const t = wordTime(cues, it.text, Number(it.at) || x.start);
-      if (t != null && t >= x.start - 0.2) it.at = Math.max(x.start + 0.3, t);
-    }
-    if (x.type === "counter" && x.value) { const t = wordTime(cues, String(x.value), Number(x.at) || x.start); if (t != null && t >= x.start) x.at = t; }
+  let planned = (parseJson(reply).scenes || []).map((x) => {
+    const start = Math.round(Number(x?.line) || 0) <= 0 ? 0 : +lineAt(x.line).start.toFixed(2);
+    const beats = (Array.isArray(x?.beats) ? x.beats : []).map((b) => ({ ...b, at: wordAt(lineAt(b.line), b.word) }));
+    return { type: "live", start, kicker: x?.kicker || "", title: x?.title || "", beats, speaker: x?.speaker || "" };
+  }).sort((a, b) => a.start - b.start);
+  // a scene that runs across a change of speaker is split there (each part keeps its beats)
+  const changes = cues.map((c, i) => (i && who(c) && who(cues[i - 1]) && who(c) !== who(cues[i - 1]) ? c.start : null)).filter((t) => t != null);
+  for (const t of changes) {
+    const k = planned.findIndex((x, i) => x.start < t - 0.1 && (i === planned.length - 1 || planned[i + 1].start > t + 0.1));
+    if (k < 0 || t - planned[k].start < 2.5 || (planned[k + 1]?.start ?? total) - t < 2.5) continue;
+    const a = planned[k];
+    planned.splice(k, 1, { ...a, beats: a.beats.filter((b) => b.at < t) }, { ...a, start: +t.toFixed(2), kicker: "", beats: a.beats.filter((b) => b.at >= t) });
   }
+  // scenes too close together are merged (their beats kept)
+  planned = planned.reduce((out, x) => {
+    const last = out[out.length - 1];
+    if (last && x.start - last.start < 2.5) last.beats.push(...x.beats);
+    else out.push(x);
+    return out;
+  }, []);
+  planned = planned.map((x) => {
+    const said = speakerAt(spk, x.start + 0.3);
+    const name = said || x.speaker || "";
+    return { ...x, speaker: name ? toRoster(name, people) || name : "" };
+  });
   let scenes = tidyScenes(planned, total);
   if (!scenes.length) throw new Error("The AI didn't plan any scenes. Try again, or another AI.");
   if (people.length && wantsIntro(loadGraphic(dir))) {
@@ -682,7 +749,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   await runPython(
     {
       out: tmp, duration: total, fps, mode: layout === "split" ? "half" : layout === "inset" ? "inset" : "full",
-      captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))),
+      captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g),
       crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
     },
     update, 0.02, 0.85
@@ -777,7 +844,7 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
   const half = layout === "split";
   const photos = await speakerPhotos(p, dir, g.scenes);
   update({ step: `Drawing ${g.scenes.length} scenes for Concat…`, progress: from });
-  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
+  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
 
   // 2. the Concat project
   update({ step: "Building the Concat project…", progress: to - (to - from) * 0.1 });

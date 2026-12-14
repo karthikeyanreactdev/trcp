@@ -488,8 +488,16 @@ def session_people(d, t, sc, people, top, gap):
         text_c(d, (W // 2, 1560), sc["sub"], fs, fade(MUTED, p2))
 
 
+STRAPS = []
+
+
 def name_strap(d, t, sc, cy=1600, k=1.0):
-    """Who is talking: a headshot, their name and organisation (k scales it), centred on cy."""
+    """Who is talking: a headshot, their name and organisation (k scales it), centred on cy.
+    With the job's "straps" (who speaks when) it follows the voice; else the scene's speaker."""
+    if STRAPS:
+        cur = next((x for x in STRAPS if x["t0"] - 0.05 <= t < x["t1"]), None)
+        if not cur or not cur.get("name") or (sc or {}).get("type") == "session": return
+        sc = {"start": cur["t0"] - 0.6 if cur["t0"] < 0.3 else cur["t0"] - 0.3, "speaker": cur}
     sp = (sc or {}).get("speaker") or {}
     if not sp.get("name"): return
     a = prog(t, sc["start"] + 0.6, 0.5)
@@ -505,13 +513,162 @@ def name_strap(d, t, sc, cy=1600, k=1.0):
     if sp.get("org"): text_fit(d, (tx, cy + 22 * k), sp["org"], int(30 * k), int(760 * k), fade(CYAN, a), "med")
 
 
+# ---------- live scenes: built from what is said ----------
+# More icons, drawn at any size (s = 1 is about 70 px across).
+def _ic(fn):
+    def draw(d, x, y, c, a, s=1.0): fn(d, x, y, fade(c, a), s)
+    return draw
+def _shield(d, x, y, c, s):
+    d.polygon([(x, y - 34 * s), (x + 30 * s, y - 22 * s), (x + 26 * s, y + 12 * s), (x, y + 36 * s), (x - 26 * s, y + 12 * s), (x - 30 * s, y - 22 * s)], outline=c, width=int(6 * s))
+def _lock(d, x, y, c, s):
+    d.rounded_rectangle([x - 26 * s, y - 6 * s, x + 26 * s, y + 32 * s], radius=int(6 * s), fill=c); d.arc([x - 17 * s, y - 36 * s, x + 17 * s, y + 4 * s], 180, 360, fill=c, width=int(7 * s))
+def _wallet(d, x, y, c, s):
+    d.rounded_rectangle([x - 32 * s, y - 22 * s, x + 32 * s, y + 26 * s], radius=int(8 * s), outline=c, width=int(6 * s)); d.ellipse([x + 10 * s, y - 2 * s, x + 22 * s, y + 10 * s], fill=c)
+def _card(d, x, y, c, s):
+    d.rounded_rectangle([x - 34 * s, y - 22 * s, x + 34 * s, y + 22 * s], radius=int(6 * s), outline=c, width=int(5 * s)); d.rectangle([x - 34 * s, y - 10 * s, x + 34 * s, y - 2 * s], fill=c)
+def _cart(d, x, y, c, s):
+    d.line([(x - 36 * s, y - 26 * s), (x - 24 * s, y - 26 * s), (x - 14 * s, y + 14 * s), (x + 26 * s, y + 14 * s), (x + 32 * s, y - 14 * s), (x - 20 * s, y - 14 * s)], fill=c, width=int(6 * s), joint="curve")
+    for k in (-8, 20): d.ellipse([x + (k - 6) * s, y + 22 * s, x + (k + 6) * s, y + 34 * s], fill=c)
+def _coin(d, x, y, c, s):
+    d.ellipse([x - 30 * s, y - 30 * s, x + 30 * s, y + 30 * s], outline=c, width=int(6 * s)); text_c(d, (x, y), "$", F(int(40 * s), "heavy"), c)
+def _globe(d, x, y, c, s):
+    r = 32 * s; w = int(5 * s); d.ellipse([x - r, y - r, x + r, y + r], outline=c, width=w); d.ellipse([x - r * 0.45, y - r, x + r * 0.45, y + r], outline=c, width=w); d.line([(x - r, y), (x + r, y)], fill=c, width=w)
+def _bolt(d, x, y, c, s):
+    d.polygon([(x + 6 * s, y - 36 * s), (x - 22 * s, y + 6 * s), (x - 2 * s, y + 6 * s), (x - 8 * s, y + 36 * s), (x + 22 * s, y - 6 * s), (x + 2 * s, y - 6 * s)], fill=c)
+def _people(d, x, y, c, s):
+    for dx, k in ((-20, 0.8), (20, 0.8), (0, 1.0)): person(d, x + dx * s, y + 6 * s, c, 1, 0.45 * s * k)
+def _chat(d, x, y, c, s):
+    d.rounded_rectangle([x - 34 * s, y - 26 * s, x + 34 * s, y + 16 * s], radius=int(12 * s), outline=c, width=int(6 * s)); d.polygon([(x - 14 * s, y + 14 * s), (x - 22 * s, y + 32 * s), (x + 2 * s, y + 14 * s)], fill=c)
+def _clock(d, x, y, c, s):
+    r = 32 * s; d.ellipse([x - r, y - r, x + r, y + r], outline=c, width=int(6 * s)); d.line([(x, y), (x, y - 20 * s)], fill=c, width=int(6 * s)); d.line([(x, y), (x + 14 * s, y + 8 * s)], fill=c, width=int(6 * s))
+def _heart(d, x, y, c, s):
+    d.ellipse([x - 32 * s, y - 26 * s, x + 2 * s, y + 6 * s], fill=c); d.ellipse([x - 2 * s, y - 26 * s, x + 32 * s, y + 6 * s], fill=c); d.polygon([(x - 31 * s, y - 4 * s), (x + 31 * s, y - 4 * s), (x, y + 32 * s)], fill=c)
+def _check(d, x, y, c, s):
+    d.line([(x - 26 * s, y), (x - 6 * s, y + 20 * s), (x + 28 * s, y - 22 * s)], fill=c, width=int(10 * s), joint="curve")
+def _warn(d, x, y, c, s):
+    d.polygon([(x, y - 34 * s), (x + 36 * s, y + 28 * s), (x - 36 * s, y + 28 * s)], outline=c, width=int(6 * s)); d.line([(x, y - 10 * s), (x, y + 8 * s)], fill=c, width=int(6 * s)); d.ellipse([x - 4 * s, y + 14 * s, x + 4 * s, y + 22 * s], fill=c)
+def _rocket(d, x, y, c, s):
+    d.ellipse([x - 14 * s, y - 36 * s, x + 14 * s, y + 22 * s], fill=c); d.polygon([(x - 14 * s, y + 4 * s), (x - 28 * s, y + 28 * s), (x - 8 * s, y + 20 * s)], fill=c); d.polygon([(x + 14 * s, y + 4 * s), (x + 28 * s, y + 28 * s), (x + 8 * s, y + 20 * s)], fill=c)
+def _target(d, x, y, c, s):
+    for r in (32, 20, 8): d.ellipse([x - r * s, y - r * s, x + r * s, y + r * s], outline=c, width=int(5 * s))
+BEAT_ICONS = {"bulb": lambda d, x, y, c, a, s=1: ic_bulb(d, x, y, c, a), "gear": lambda d, x, y, c, a, s=1: ic_gear(d, x, y, c, a),
+              "chart": lambda d, x, y, c, a, s=1: ic_chart(d, x, y, c, a), "box": lambda d, x, y, c, a, s=1: ic_box(d, x, y, c, a),
+              "star": lambda d, x, y, c, a, s=1: ic_star(d, x, y, c, a), "person": lambda d, x, y, c, a, s=1: person(d, x, y + 8 * s, c, a, 0.6 * s),
+              "shield": _ic(_shield), "lock": _ic(_lock), "wallet": _ic(_wallet), "card": _ic(_card), "cart": _ic(_cart), "coin": _ic(_coin),
+              "globe": _ic(_globe), "bolt": _ic(_bolt), "people": _ic(_people), "chat": _ic(_chat), "clock": _ic(_clock), "heart": _ic(_heart),
+              "check": _ic(_check), "warn": _ic(_warn), "rocket": _ic(_rocket), "target": _ic(_target)}
+
+
+def beat_icon(d, name, x, y, col, a, s=1.0):
+    BEAT_ICONS.get(name or "", BEAT_ICONS["star"])(d, x, y, col, a, s)
+
+
+# how tall each kind of beat is (at full size)
+BEAT_H = {"word": 190, "stat": 300, "list": 140, "quote": 250, "vs": 230, "icon": 250}
+
+
+def live_layout(sc, t, top=470, bottom=1500, gap=46):
+    """Where each beat is at time t: they come in on their word, push the others up and make room
+    (the newest is big, the older ones shrink), and the oldest leave when there is no more room."""
+    beats = sc.get("beats") or []
+    n = len(beats)
+    # which beat pushes which out: for each new beat, the oldest that no longer fit
+    gone_at = [None] * n; first = 0
+    for k in range(n):
+        while True:
+            h = sum(BEAT_H[beats[i]["kind"]] * (1.0 if i == k else 0.72) + gap for i in range(first, k + 1)) - gap
+            if h <= bottom - top or first >= k: break
+            gone_at[first] = beats[k]["at"]; first += 1
+    rows = []
+    for i, b in enumerate(beats):
+        come = prog(t, b["at"], 0.45)
+        if come <= 0: continue
+        go = prog(t, gone_at[i], 0.45) if gone_at[i] is not None else 0
+        w = come * (1 - go)
+        if w <= 0.01: continue
+        nxt = beats[i + 1]["at"] if i + 1 < n else None
+        sz = 1 - 0.28 * (prog(t, nxt, 0.5) if nxt is not None else 0)
+        rows.append((b, w, sz, i, come))
+    total = sum(BEAT_H[b["kind"]] * sz * w + gap * w for b, w, sz, _, _ in rows) - gap
+    y = top + max(0, (bottom - top - total) / 2)  # the block stays centred as it grows
+    out = []
+    for b, w, sz, i, come in rows:
+        h = BEAT_H[b["kind"]] * sz
+        out.append((b, y + h * w / 2, sz, w, i, come))
+        y += h * w + gap * w
+    return out
+
+
+def draw_beat(d, t, b, cy, sz, a, i, come):
+    col = PALETTE[i % len(PALETTE)]; kind = b.get("kind"); txt = b.get("text") or ""
+    pop = back(come) if come < 1 else 1.0
+    k = sz * (0.85 + 0.15 * pop)
+    if kind == "stat":
+        v = float(b.get("value") or 0); shown = v * ease((t - b["at"]) / 0.9)
+        num = (f"{shown:,.0f}" if abs(v) >= 100 or float(v).is_integer() else f"{shown:.1f}")
+        s = f'{b.get("prefix") or ""}{num}{b.get("suffix") or ""}'
+        f, _ = fit(s, int(180 * k), 960, 1, "heavy", 60); text_c(d, (W // 2, cy - 30 * k), s, f, fade(GOLD, a))
+        if txt: f2, _ = fit(txt.upper(), int(44 * k), 900, 1, "demi", 22); text_c(d, (W // 2, cy + 88 * k), txt.upper(), f2, fade(WHITE, a))
+    elif kind == "list":
+        w = 880 * k; h = 118 * k; x0 = W // 2 - w / 2
+        d.rounded_rectangle([x0, cy - h / 2, x0 + w, cy + h / 2], radius=int(26 * k), fill=fade(CARD, a), outline=fade(col, a), width=4)
+        d.ellipse([x0 + 22 * k, cy - 38 * k, x0 + 98 * k, cy + 38 * k], fill=fade(col, a * 0.25))
+        beat_icon(d, b.get("icon") or "check", x0 + 60 * k, cy, col, a, 0.7 * k)
+        f, _ = fit(txt, int(56 * k), w - 160 * k, 1, "bold", 24); d.text((x0 + 128 * k, cy), txt, font=f, fill=fade(WHITE, a), anchor="lm")
+    elif kind == "quote":
+        f, sz2 = fit(txt, int(64 * k), 900, 3, "demi", 30); lines = wrap(txt, f, 900)[:3]
+        hh = len(lines) * (sz2 + 10); y0 = cy - hh / 2 + sz2 / 2
+        text_c(d, (W // 2 - 470 * k, cy - hh / 2 - 10), "“", F(int(150 * k), "heavy"), fade(col, a))
+        for j, line in enumerate(lines): text_c(d, (W // 2, y0 + j * (sz2 + 10)), line, f, fade(WHITE, a))
+        d.line([(W // 2 - 120 * k * a, cy + hh / 2 + 18), (W // 2 + 120 * k * a, cy + hh / 2 + 18)], fill=fade(col, a), width=4)
+    elif kind == "vs":
+        bw = 400 * k; h = 170 * k; gapx = 70 * k
+        for side, (s, c) in enumerate(((txt, CYAN), (b.get("sub") or "", PINK))):
+            x0 = W // 2 - gapx / 2 - bw if side == 0 else W // 2 + gapx / 2
+            p2 = prog(t, b["at"] + side * 0.35, 0.45) * a
+            if p2 <= 0: continue
+            d.rounded_rectangle([x0, cy - h / 2, x0 + bw, cy + h / 2], radius=int(28 * k), fill=fade(CARD, p2), outline=fade(c, p2), width=5)
+            f, _ = fit(s, int(58 * k), bw - 40, 2, "heavy", 26)
+            for j, line in enumerate(wrap(s, f, bw - 40)[:2]):
+                n = len(wrap(s, f, bw - 40)[:2]); text_c(d, (x0 + bw / 2, cy + (j - (n - 1) / 2) * f.size * 1.1), line, f, fade(WHITE, p2))
+        d.ellipse([W // 2 - 44 * k, cy - 44 * k, W // 2 + 44 * k, cy + 44 * k], fill=fade(GOLD, a)); text_c(d, (W // 2, cy), "VS", F(int(34 * k), "heavy"), BG1)
+    elif kind == "icon":
+        r = 92 * k; cyc = cy - 40 * k; pulse = 1 + 0.04 * math.sin((t - b["at"]) * 4)
+        d.ellipse([W // 2 - r * pulse, cyc - r * pulse, W // 2 + r * pulse, cyc + r * pulse], fill=fade(col, a))
+        beat_icon(d, b.get("icon"), W // 2, cyc, BG1, 1 if a > 0.5 else a, 1.25 * k)
+        f, _ = fit(txt, int(54 * k), 900, 1, "heavy", 24); text_c(d, (W // 2, cy + 92 * k), txt, f, fade(WHITE, a))
+    else:  # word: the key word, big, with a line drawn under it as it is said
+        f, sz2 = fit(txt, int(110 * k), 960, 2, "heavy", 40); lines = wrap(txt, f, 960)[:2]
+        sub = b.get("sub") or ""
+        hh = len(lines) * (sz2 + 8); y0 = cy - (hh + (50 if sub else 0)) / 2 + sz2 / 2
+        for j, line in enumerate(lines): text_c(d, (W // 2, y0 + j * (sz2 + 8)), line, f, fade(col if j == 0 and i % 2 == 0 else WHITE, a))
+        wl = min(f.getlength(lines[0] if lines else ""), 960) / 2 * ease((t - b["at"]) / 0.6)
+        d.line([(W // 2 - wl, y0 + hh - sz2 / 2 + 6), (W // 2 + wl, y0 + hh - sz2 / 2 + 6)], fill=fade(col, a), width=6)
+        if sub:
+            f2, _ = fit(sub, int(42 * k), 900, 1, "med", 22); text_c(d, (W // 2, y0 + hh - sz2 / 2 + 48), sub, f2, fade(MUTED, a))
+
+
+def sc_live(d, t, sc):
+    s = sc["start"]
+    # a few dots drifting behind, a different pattern in every scene
+    seed = int(s * 7) % 97
+    for k in range(14):
+        g = (seed * 0.37 + k * 2.39); x = (W / 2 + math.cos(g) * (300 + (k * 53) % 260) + math.sin(t * 0.3 + k) * 30)
+        y = 960 + math.sin(g * 1.3) * 640 + math.cos(t * 0.25 + k) * 26
+        r = 3 + (k % 3) * 2; d.ellipse([x - r, y - r, x + r, y + r], fill=fade(PALETTE[(k + seed) % len(PALETTE)], 0.35 * prog(t, s + k * 0.05, 0.8)))
+    kicker(d, t, s + 0.1, sc.get("kicker"), 230, PINK)
+    title(d, t, s + 0.2, sc.get("title"), 330 if sc.get("kicker") else 290, WHITE, 78)
+    for b, cy, sz, a, i, come in live_layout(sc, t):
+        draw_beat(d, t, b, cy, sz, a, i, come)
+
+
 def scene_at(t, scenes):
     for sc in scenes:
         if sc["start"] <= t < sc["end"]: return sc
     return None
 
 
-TEMPLATES = {"session": sc_session, "hero": sc_hero, "cards": sc_cards, "merge": sc_merge, "orbit": sc_orbit, "checklist": sc_checklist,
+TEMPLATES = {"live": sc_live, "session": sc_session, "hero": sc_hero, "cards": sc_cards, "merge": sc_merge, "orbit": sc_orbit, "checklist": sc_checklist,
              "counter": sc_counter, "speed": sc_speed, "features": sc_features}
 
 
@@ -642,6 +799,7 @@ def main():
     fps = int(job.get("fps", 30)); dur = float(job["duration"]); mode = job.get("mode", "full"); half = mode == "half"
     job["scenes"] = sorted(job.get("scenes") or [], key=lambda s: s["start"])
     LOGOS.update({k: v for k, v in (job.get("logos") or {}).items() if v and os.path.exists(v)})
+    STRAPS[:] = sorted(job.get("straps") or [], key=lambda x: x["t0"])
     size = (W, 960) if half else (W, FULL_H)
     cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(job.get("crf", 18)), "-preset", job.get("preset", "medium"), job["out"]]

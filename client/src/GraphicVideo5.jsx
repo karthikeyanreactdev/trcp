@@ -9,6 +9,7 @@ import { EnginePicker, JobStatus } from "./App.jsx";
 import "./graphic5.css";
 
 const TYPE_INFO = {
+  live: { label: "Live", hint: "Built from what is said: each graphic comes in on its word" },
   session: { label: "Event intro", hint: "The session, its date and its speakers' photos" },
   hero: { label: "Hero", hint: "A big opening idea" },
   cards: { label: "Cards", hint: "2-4 things, one card each" },
@@ -73,7 +74,10 @@ function PipPreview({ id, pip, cutout = false, src = "" }) {
   );
 }
 const ITEM_TYPES = { cards: 4, orbit: 6, checklist: 4, features: 2 };
-const blankScene = (start) => ({ type: "cards", start, kicker: "", title: "New scene", sub: "", items: [{ text: "First point", sub: "", ok: true, at: null }], count: 5, result: "", center: "", value: 0, prefix: "", suffix: "", label: "", highlight: "", footer: "", at: null });
+const BEAT_KINDS = { word: "Key word", stat: "Number", list: "List item", quote: "Quote", vs: "This vs that", icon: "Icon" };
+const BEAT_ICONS = ["bulb", "gear", "chart", "box", "star", "shield", "lock", "wallet", "card", "cart", "coin", "globe", "bolt", "person", "people", "chat", "clock", "heart", "check", "warn", "rocket", "target"];
+const blankBeat = (at) => ({ at, kind: "word", text: "", sub: "", value: 0, prefix: "", suffix: "", icon: "star" });
+const blankScene = (start) => ({ type: "live", beats: [blankBeat(start + 0.5)], start, kicker: "", title: "New scene", sub: "", items: [{ text: "First point", sub: "", ok: true, at: null }], count: 5, result: "", center: "", value: 0, prefix: "", suffix: "", label: "", highlight: "", footer: "", at: null });
 
 function LayoutThumb({ kind }) {
   return (
@@ -347,7 +351,8 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                   <button className="g5scenehead" onClick={() => setOpen(isOpen ? -1 : i)} aria-expanded={isOpen}>
                     <span className="g5time">{fmt(s.start).slice(3)}–{fmt(end(i)).slice(3)}</span>
                     <span className={`g5type t-${s.type}`}>{info.label}</span>
-                    <span className="g5title">{s.title || s.kicker || s.items?.[0]?.text || "(no text)"}</span>
+                    <span className="g5title">{s.title || s.kicker || s.items?.[0]?.text || s.beats?.[0]?.text || "(no text)"}</span>
+                    {s.type === "live" && <span className="g5beatcount">{(s.beats || []).length} graphics</span>}
                     <Icon name={isOpen ? "x" : "edit"} size={14} />
                   </button>
                   {isOpen && (
@@ -414,6 +419,36 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                           </label>
                         )}
                       </div>
+                      {s.type === "live" && (
+                        <div className="g5items g5beats">
+                          <span className="g5itemshead">Graphics, in the order they come in (each at the second its word is said)</span>
+                          {(s.beats || []).map((b, j) => {
+                            const updBeat = (patch) => upd(i, { beats: s.beats.map((x, k) => (k === j ? { ...x, ...patch } : x)) });
+                            return (
+                              <div key={j} className="g5beat">
+                                <input className="g5at" type="number" step="0.1" value={b.at} title="When it comes in (seconds)" onChange={(e) => updBeat({ at: Number(e.target.value) })} disabled={locked} />
+                                <select value={b.kind} onChange={(e) => updBeat({ kind: e.target.value })} disabled={locked} title="What it is">
+                                  {Object.entries(BEAT_KINDS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                                </select>
+                                {b.kind === "stat" && <input className="g5num" type="number" value={b.value} onChange={(e) => updBeat({ value: Number(e.target.value) })} disabled={locked} title="The number" />}
+                                {b.kind === "stat" && <input className="g5fix" value={b.prefix} maxLength={4} placeholder="$" onChange={(e) => updBeat({ prefix: e.target.value })} disabled={locked} title="Before the number" />}
+                                {b.kind === "stat" && <input className="g5fix" value={b.suffix} maxLength={8} placeholder="%" onChange={(e) => updBeat({ suffix: e.target.value })} disabled={locked} title="After the number" />}
+                                <input value={b.text} maxLength={60} placeholder={b.kind === "stat" ? "Label" : b.kind === "vs" ? "This" : "Text"} onChange={(e) => updBeat({ text: e.target.value })} disabled={locked} />
+                                {["word", "vs"].includes(b.kind) && <input value={b.sub} maxLength={60} placeholder={b.kind === "vs" ? "That" : "Small line (optional)"} onChange={(e) => updBeat({ sub: e.target.value })} disabled={locked} />}
+                                {["list", "icon"].includes(b.kind) && (
+                                  <select value={b.icon || "star"} onChange={(e) => updBeat({ icon: e.target.value })} disabled={locked} title="Icon">
+                                    {BEAT_ICONS.map((v) => <option key={v} value={v}>{v}</option>)}
+                                  </select>
+                                )}
+                                <button className="iconbtn danger" onClick={() => upd(i, { beats: s.beats.filter((_, k) => k !== j) })} disabled={locked} title="Remove"><Icon name="trash" /></button>
+                              </div>
+                            );
+                          })}
+                          {(s.beats || []).length < 8 && (
+                            <button className="ghost sm" onClick={() => { const last = s.beats?.[s.beats.length - 1]; upd(i, { beats: [...(s.beats || []), blankBeat(+(Math.min(end(i) - 0.5, (last?.at ?? s.start) + 1.5)).toFixed(1))] }); }} disabled={locked}><Icon name="plus" /> Add a graphic</button>
+                          )}
+                        </div>
+                      )}
                       {ITEM_TYPES[s.type] && (
                         <div className="g5items">
                           <span className="g5itemshead">{s.type === "checklist" ? "Rows (✓ or ✗)" : s.type === "orbit" ? "Words around it" : s.type === "features" ? "The two capabilities" : "Cards"}</span>
@@ -527,16 +562,20 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
         <div className="g5opts">
           <div className="g5optgroup">
             <div className="g5optlabel">In the video</div>
-            {[["opener", "Opener"], ["closer", "Closer"]].map(([k, name]) => {
+            {g.source?.kind === "short" && [["opener", "The Short's intro"], ["closer", "The Short's outro"]].map(([k, name]) => (
+              <Opt key={k} on={g.bookends?.[k] !== false} disabled={locked} onChange={(v) => setBookends({ [k]: v })} name={name}
+                desc={k === "opener" ? "The made Short's own intro cards, as they are, before the graphics." : "The made Short's own outro cards, as they are, at the end."} />
+            ))}
+            {g.source?.kind !== "short" && [["opener", "Opener"], ["closer", "Closer"]].map(([k, name]) => {
               const t = g.bookendText?.[k] || {};
               return (
                 <Opt key={k} on={g.bookends?.[k] !== false} disabled={locked} onChange={(v) => setBookends({ [k]: v })} name={name}
                   desc={`${k === "opener" ? "3.5 s before the video" : "3 s at the end"}: ${[t.logo && (k === "opener" ? "event logo" : "end logo"), t.kicker, t.title && `"${t.title}"`, t.sub].filter(Boolean).join(" · ")}`} />
               );
             })}
-            <Opt on={!!g.show?.speakers} disabled={locked} onChange={(v) => setShow({ speakers: v })} name="Speakers card" desc="The speakers' photos and names on the event intro. Off: just the event logo, date and session title." />
-            <Opt on={g.show?.straps !== false} disabled={locked} onChange={(v) => setShow({ straps: v })} name="Name straps" desc="Who's speaking, at the bottom of a scene." />
-            <p className="hint">The opener's and closer's words and logos come from the Style step.</p>
+            {g.source?.kind !== "short" && <Opt on={!!g.show?.speakers} disabled={locked} onChange={(v) => setShow({ speakers: v })} name="Speakers card" desc="The speakers' photos and names on the event intro. Off: just the event logo, date and session title." />}
+            <Opt on={g.show?.straps !== false} disabled={locked} onChange={(v) => setShow({ straps: v })} name="Name straps" desc="Who's speaking, at the bottom; it changes when the speaker does." />
+            {g.source?.kind !== "short" && <p className="hint">The opener's and closer's words and logos come from the Style step.</p>}
           </div>
           <div className="g5optgroup">
             <div className="g5optlabel">Sound</div>
