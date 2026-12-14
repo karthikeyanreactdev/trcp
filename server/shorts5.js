@@ -3577,7 +3577,9 @@ export async function renderShort(p, dir, update, opts = {}) {
   await fsp.writeFile(path.join(out, "edit.json"), JSON.stringify(short, null, 2));
   if (!process.env.KEEP_WORK) await fsp.rm(work, { recursive: true, force: true });
 
-  return { id: rid, file: `renders/${rid}/short.mp4`, captions: `renders/${rid}/short.srt`, duration: await duration(final), title: short.title || p.title, aspect: look.aspect, createdAt: new Date().toISOString() };
+  // v5: when each card and clip plays in the Short, and who speaks (the Graphic video uses it)
+  const timeline = plan.map((it) => ({ kind: it.kind, t0: +Number(it.t0).toFixed(3), t1: +Number(it.t1).toFixed(3), ...(it.seg ? { speaker: it.seg.speaker || "", src: [+it.seg.start, +it.seg.end] } : {}) }));
+  return { id: rid, file: `renders/${rid}/short.mp4`, captions: `renders/${rid}/short.srt`, duration: await duration(final), title: short.title || p.title, aspect: look.aspect, createdAt: new Date().toISOString(), timeline };
 }
 
 // A still of one card, made exactly like the real render (same drawing, text and logo),

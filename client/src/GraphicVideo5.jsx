@@ -148,12 +148,14 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
   };
   const setSource = async (source, shortId) => {
     if (source === (g.source?.choice || "clips") && (!shortId || shortId === g.source?.shortId)) return;
-    if (g.scenes?.length && !confirm("The scenes are timed to the video they were planned for. Switch, and let the AI plan the scenes again?")) return;
     try {
       setError("");
       const r = await api.put(`/api/shorts5/${id}/graphic`, shortId ? { source, shortId } : { source });
       setG((cur) => ({ ...cur, ...r }));
-      if (r.stale && p.transcript) plan(false); // the scenes are re-planned for the new video
+      // a video planned before gets its own scenes back (nothing to do); a new one is planned, then
+      // a preview is made
+      if (r.stale && p.transcript) plan(false, (res) => res && !res.stale && setTimeout(() => make(true), 0));
+      else if (!r.stale) setNotice("This video's scenes are back as you left them. Plan again to start over.");
     } catch (e) {
       setError(e.message);
     }
@@ -197,11 +199,12 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
       setJob(null);
     }
   }
-  const plan = (ask = true) => {
+  const plan = (ask = true, then) => {
     if (ask && g?.scenes?.length && !g.stale && !confirm("Replace your scenes with a new plan from the AI?")) return;
     run("plan", `/api/shorts5/${id}/graphic/plan`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel }, (r) => {
       setOpen(0);
       setNotice(`The AI planned ${r?.scenes?.length || 0} scenes. Check the words, then make a preview.`);
+      then?.(r);
     });
   };
   const make = (preview) => run(preview ? "preview" : "final", `/api/shorts5/${id}/graphic/render`, { layout: g.layout, preview }, () => setNotice(preview ? "Preview ready: it plays below." : "Your graphic video is ready."));
@@ -578,7 +581,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
                         <button className={`iconbtn ${on ? "playing" : ""}`} onClick={() => play(r)} title={on ? "Pause" : "Play this video in the player"} aria-label={on ? "Pause" : "Play this video"}><Icon name={on ? "pause" : "play"} /></button>
                       ); })()}
                       <span className={`g5tag ${r.preview ? "" : "final"}`}>{r.preview ? "Preview" : "Final"}</span>
-                      <span className="g5rname">{LAYOUT_INFO[r.layout]?.label || r.layout}</span>
+                      <span className="g5rname">{LAYOUT_INFO[r.layout]?.label || r.layout}{r.from && <small className="muted"> · {r.from}</small>}</span>
                       <small className="muted">{new Date(r.createdAt).toLocaleString()}</small>
                       <a className="iconbtn" href={`${g.base}${r.file}`} download title="Download"><Icon name="download" /></a>
                       <button className="iconbtn danger" onClick={() => delRender(r)} disabled={locked} title="Delete"><Icon name="trash" /></button>

@@ -60,6 +60,9 @@ export function loadGraphic(dir) {
 }
 function saveGraphic(dir, g) {
   fs.mkdirSync(gdir(dir), { recursive: true });
+  // the scenes are kept for each video they were planned for (each made Short, the clips, the
+  // whole talk), so going back to one brings its scenes back
+  if (g.plannedFor && Array.isArray(g.scenes)) g.plans = { ...(g.plans || {}), [g.plannedFor]: g.scenes };
   g.updatedAt = new Date().toISOString();
   fs.writeFileSync(gfile(dir), JSON.stringify(g, null, 2));
   return g;
@@ -90,7 +93,7 @@ function pickedShort(p, dir, g) {
 export function sourceInfo(p, g, dir) {
   if (g.source === "short" && dir) {
     const r = pickedShort(p, dir, g);
-    if (r) return { kind: "short", key: `short-${r.id}`, duration: Number(r.duration) || p.duration, clips: shortClips(p).length, short: r };
+    if (r) return { kind: "short", key: `short-${r.id}`, duration: g.shortLens?.[r.id] || Number(r.duration) || p.duration, clips: shortClips(p).length, short: r };
   }
   const ranges = clipRanges(p, g);
   const kind = g.source !== "whole" && g.source !== "short" && ranges.length ? "clips" : "whole";
@@ -108,18 +111,35 @@ export async function withSource(p, dir, update = () => {}) {
   const src = sourceInfo(p, loadGraphic(dir), dir);
   if (src.kind === "whole") return { ...p, graphicSource: src };
   if (src.kind === "short") {
-    // the finished Short as it is (its cards, captions and straps are in the picture already)
+    // the finished Short from its first clip to its last: its own intro / outro cards are left out
+    // (the Graphic video has its own intro, opener and closer); its captions and straps stay
     const r = src.short;
+    const file = path.join(dir, r.file);
     const srt = r.captions && fs.existsSync(path.join(dir, r.captions)) ? fs.readFileSync(path.join(dir, r.captions), "utf8") : "";
-    const info = await probe(path.join(dir, r.file));
-    return { ...p, videoPath: path.join(dir, r.file), srtText: srt, duration: info.duration || src.duration, graphicSource: { ...src, duration: info.duration || src.duration } };
+    const info = await probe(file);
+    const tl = shortTimeline(p, dir, r, parseSrt(srt), info.duration || src.duration);
+    const out = path.join(gdir(dir), `source-short-${r.id}.mp4`);
+    if (!fs.existsSync(out)) {
+      update({ step: "Taking the clips out of the Short", log: `The Short's own intro and outro cards are left out (${tl.start.toFixed(1)} s to ${tl.end.toFixed(1)} s of the Short is used).` });
+      fs.mkdirSync(gdir(dir), { recursive: true });
+      const tmp = `${out}.part.mp4`;
+      await run("ffmpeg", ["-y", "-v", "error", "-ss", tl.start.toFixed(3), "-t", (tl.end - tl.start).toFixed(3), "-i", file, "-c:v", "libx264", "-crf", "16", "-preset", "veryfast", ...(info.hasAudio ? ["-c:a", "aac", "-b:a", "192k"] : []), "-movflags", "+faststart", tmp]);
+      fs.renameSync(tmp, out);
+    }
+    const cues = parseSrt(srt).map((c) => ({ ...c, start: c.start - tl.start, end: c.end - tl.start })).filter((c) => c.end > 0.1 && c.start < tl.end - tl.start - 0.1)
+      .map((c) => ({ ...c, start: Math.max(0, c.start), end: Math.min(tl.end - tl.start, c.end) }));
+    const srtText = cues.map((c, i) => `${i + 1}\n${srtTime(c.start)} --> ${srtTime(c.end)}\n${c.text}\n`).join("\n");
+    const duration = +(tl.end - tl.start).toFixed(3);
+    const g = loadGraphic(dir);
+    if (g.shortLens?.[r.id] !== duration) saveGraphic(dir, { ...g, shortLens: { ...(g.shortLens || {}), [r.id]: duration } }); // its length without the cards
+    return { ...p, videoPath: out, srtText, duration, graphicSource: { ...src, duration, speakers: tl.speakers } };
   }
   if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
   const out = path.join(gdir(dir), `source-${src.key}.mp4`);
   if (!fs.existsSync(out)) {
     update({ step: `Cutting the Short's ${src.clips} clips from the talk`, log: `Graphic video uses the Short's ${src.clips} clips (${src.duration.toFixed(1)} s), not the whole talk.` });
     fs.mkdirSync(gdir(dir), { recursive: true });
-    for (const f of fs.readdirSync(gdir(dir))) if (/^source-.*\.mp4$/.test(f)) fs.rmSync(path.join(gdir(dir), f), { force: true });
+    for (const f of fs.readdirSync(gdir(dir))) if (/^source-clips-.*\.mp4$/.test(f)) fs.rmSync(path.join(gdir(dir), f), { force: true });
     const info = await probe(p.videoPath);
     const hasAudio = info.hasAudio !== false;
     const ins = src.ranges.flatMap((r) => ["-ss", r.start.toFixed(3), "-t", (r.end - r.start).toFixed(3), "-i", p.videoPath]);
@@ -142,7 +162,16 @@ export async function withSource(p, dir, update = () => {}) {
     at += r.end - r.start;
   }
   const srtText = moved.map((c, i) => `${i + 1}\n${srtTime(c.start)} --> ${srtTime(c.end)}\n${c.text}\n`).join("\n");
-  return { ...p, videoPath: out, srtText, duration: src.duration, graphicSource: src };
+  // who speaks when, on the clips' timeline
+  const off = new Set(loadGraphic(dir).clipsOff || []);
+  const speakers = [];
+  let t = 0;
+  for (const x of shortClips(p).filter((x) => !off.has(x.id))) {
+    const len = (x.parts?.length >= 2 ? x.parts : [{ start: x.start, end: x.end }]).reduce((a, q) => a + Number(q.end) - Number(q.start), 0);
+    if (len > 0.2) speakers.push({ t0: +t.toFixed(3), t1: +(t + len).toFixed(3), speaker: x.speaker || "" });
+    t += Math.max(0, len);
+  }
+  return { ...p, videoPath: out, srtText, duration: src.duration, graphicSource: { ...src, speakers } };
 }
 // The opener and closer from the Short's Style (its headline, dateline, event, end text, logos),
 // drawn in the graphic look and put before / after the video.
@@ -185,6 +214,55 @@ async function addBookends(out, p, dir, g, preview, update) {
   fs.renameSync(tmp, out);
 }
 
+// Where a made Short's clips are (after its intro cards, before its outro) and who speaks in each.
+// Shorts made from now on carry their timeline; for older ones it is worked out from the captions
+// (they only run over the clips) and the clips' lengths in edit.json.
+function shortTimeline(p, dir, r, cues, dur) {
+  const clips = (r.timeline || []).filter((x) => x.kind === "clip");
+  if (clips.length) {
+    const start = clips[0].t0, end = clips[clips.length - 1].t1;
+    return { start, end, speakers: clips.map((x) => ({ t0: +(x.t0 - start).toFixed(3), t1: +(x.t1 - start).toFixed(3), speaker: x.speaker || "" })) };
+  }
+  let edit = null;
+  try { edit = JSON.parse(fs.readFileSync(path.join(dir, path.dirname(r.file), "edit.json"), "utf8")); } catch {}
+  const introLen = (edit?.intro || []).reduce((a, c) => a + (Number(c.seconds) || 0), 0) + (edit?.speakersCard?.on ? Number(edit.speakersCard.seconds) || 0 : 0);
+  const outroLen = (edit?.outro || []).reduce((a, c) => a + (Number(c.seconds) || 0), 0);
+  let start = cues.length ? Math.max(0, cues[0].start - 0.35) : 0;
+  let end = cues.length ? Math.min(dur, cues[cues.length - 1].end + 0.5) : dur;
+  if (introLen && Math.abs(introLen - start) < 1.5) start = Math.min(start, introLen); // the cards' own length when it agrees
+  if (outroLen && dur - outroLen > end - 0.2) end = Math.max(end, Math.min(dur, dur - outroLen));
+  // who says each caption line: the clip whose words in the talk's transcript match it best
+  // (in order: a line belongs to the same clip as the one before, or a later one)
+  const picked = [...(edit?.quotes || []), ...(edit?.segments || [])];
+  const words = (t) => String(t || "").toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter((w) => w.length > 2);
+  const talk = parseSrt(p.srtText || "");
+  const bag = picked.map((x) => new Set(words(talk.filter((c) => (x.parts?.length >= 2 ? x.parts : [{ start: x.start, end: x.end }]).some((q) => c.end > Number(q.start) - 1 && c.start < Number(q.end) + 1)).map((c) => c.text).join(" "))));
+  const speakers = [];
+  let at = 0;
+  for (const c of cues) {
+    if (c.end < start || c.start > end) continue;
+    const w = words(c.text);
+    let best = at, score = -1;
+    for (let k = at; k < Math.min(picked.length, at + 4); k++) {
+      const hit = w.length ? w.filter((x) => bag[k].has(x)).length / w.length : 0;
+      if (hit > score + 0.15 || (k === at && hit >= score)) { best = k; score = hit; }
+    }
+    at = best;
+    const t0 = Math.max(0, c.start - start), t1 = c.end - start;
+    const last = speakers[speakers.length - 1];
+    const who = picked[best]?.speaker || "";
+    if (last && last.speaker === who) last.t1 = +t1.toFixed(3);
+    else {
+      if (last) last.t1 = +t0.toFixed(3);
+      speakers.push({ t0: +(speakers.length ? t0 : 0).toFixed(3), t1: +t1.toFixed(3), speaker: who });
+    }
+  }
+  if (speakers.length) speakers[speakers.length - 1].t1 = +(end - start).toFixed(3);
+  return { start, end: Math.max(start + 1, end), speakers };
+}
+const sourceLabel = (p) => (p.graphicSource?.kind === "short" ? p.graphicSource.short.title || "Made Short" : p.graphicSource?.kind === "clips" ? "The Short's clips" : "The whole talk");
+const speakerAt = (spk, t) => (spk || []).find((x) => t >= x.t0 - 0.05 && t < x.t1)?.speaker || "";
+
 // scenes planned for another source (the whole talk, or older clips) don't fit this one
 const staleScenes = (g, src) => !!g.scenes?.length && (g.plannedFor || "whole") !== src.key;
 
@@ -217,6 +295,13 @@ export function setGraphic(p, dir, { scenes, layout, pip, cut, fx, source, short
   if (pip && typeof pip === "object") g.pip = tidyPip(pip);
   if (cut && typeof cut === "object") g.cut = tidyCut(cut);
   if (fx && typeof fx === "object") g.fx = { voice: !!fx.voice };
+  if (source !== undefined || shortId !== undefined || clipsOff !== undefined) {
+    const key = sourceInfo(p, g, dir).key;
+    if (key !== g.plannedFor && g.plans?.[key]?.length) {
+      g.scenes = g.plans[key];
+      g.plannedFor = key;
+    }
+  }
   if (Array.isArray(scenes)) g.scenes = tidyScenes(scenes, sourceInfo(p, g, dir).duration);
   if (layout && LAYOUTS[layout]) g.layout = layout;
   saveGraphic(dir, g);
@@ -421,7 +506,9 @@ export async function planScenes(p, dir, ai, update) {
   p = await withSource(p, dir, update);
   const cues = parseSrt(p.srtText || "");
   if (cues.length < 2) throw new Error("This project has no transcript yet. Add or make one in Source first.");
-  const lines = cues.map((c) => `[${c.start.toFixed(1)}-${c.end.toFixed(1)}] ${c.text}`).join("\n");
+  const spk = p.graphicSource?.speakers || [];
+  const who = (c) => speakerAt(spk, (c.start + c.end) / 2).split(",")[0];
+  const lines = cues.map((c) => `[${c.start.toFixed(1)}-${c.end.toFixed(1)}]${who(c) ? ` ${who(c)}:` : ""} ${c.text}`).join("\n");
   const total = num(p.duration, cues[cues.length - 1].end);
   const want = Math.max(3, Math.min(10, Math.round(total / 8)));
   const prompt = `You turn a spoken talk into an animated explainer video. The talk is ${total.toFixed(1)} seconds long. Below is its transcript with times in seconds (speech-to-text: fix obvious mishearings, e.g. "pot rod" that should be "spot fraud").
@@ -439,6 +526,8 @@ Plan about ${want} scenes that together cover the whole talk, in order. Each sce
 Rules:
 - "start": when the scene begins (seconds). The first scene starts at 0. A scene lasts until the next one starts; make each 4-14 seconds.
 - "at": the time the scene's main moment is said (a counter's number, a merge's coming together, a features footer). Each item's "at": when that item is said. Use times from the transcript.
+- Keep in sync with the voice: start each scene exactly at the start time of a transcript line (the line where its point begins), never in the middle of a line.${spk.some((x) => x.speaker) ? `
+- Each line says who is speaking ("Name:"). When the speaker changes, start a new scene there; "speaker" is the person speaking during the scene.` : ""}
 - Write the on-screen text in the language the speaker uses. Every kicker is 2-4 words, every title at most 7 words.
 - Fields a template doesn't use: "" for text, 0 for numbers, [] for items, true for ok.
 
@@ -449,7 +538,18 @@ Answer with JSON only: {"scenes": [{"type": "hero", "start": 0, "kicker": "...",
   update({ step: "The AI is planning the scenes…", progress: 0.1 });
   const reply = await askAI(ai, prompt, planSchema, (log) => update({ log }));
   const people = p.agenda?.session?.people || [];
-  const planned = (parseJson(reply).scenes || []).map((x) => ({ ...x, speaker: x?.speaker ? toRoster(x.speaker, people) : "" }));
+  // each scene starts on the line it begins in (in sync with the voice), and its name strap is
+  // whoever really speaks there when that is known
+  const snap = (t) => {
+    const c = cues.find((q) => t >= q.start - 0.05 && t < q.end) || cues.reduce((b, q) => (Math.abs(q.start - t) < Math.abs(b.start - t) ? q : b), cues[0]);
+    return Math.abs(c.start - t) <= 2 ? +c.start.toFixed(2) : t;
+  };
+  const planned = (parseJson(reply).scenes || []).map((x) => {
+    const start = Number(x?.start) > 0 ? snap(Number(x.start)) : 0;
+    const said = speakerAt(spk, start + 0.3);
+    const name = said || x?.speaker || "";
+    return { ...x, start, speaker: name ? toRoster(name, people) || name : "" };
+  });
   let scenes = tidyScenes(planned, total);
   if (!scenes.length) throw new Error("The AI didn't plan any scenes. Try again, or another AI.");
   if (people.length) {
@@ -584,7 +684,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   await addBookends(out, p, dir, g, preview, update);
 
   const fresh = loadGraphic(dir);
-  const r = { id, layout, preview, file: path.basename(out), createdAt: new Date().toISOString() };
+  const r = { id, layout, preview, file: path.basename(out), createdAt: new Date().toISOString(), from: sourceLabel(p) };
   // one preview per layout is kept (the newest); final renders are all kept
   if (preview) for (const old of (fresh.renders || []).filter((x) => x.preview && x.layout === layout)) fs.rmSync(path.join(gdir(dir), old.file), { force: true });
   fresh.renders = [r, ...(fresh.renders || []).filter((x) => !(preview && x.preview && x.layout === layout))];
@@ -748,7 +848,7 @@ async function renderWithConcat(p, dir, g, { preview }, update) {
   fs.rmSync(gfx, { force: true });
   await addBookends(out, p, dir, g, preview, update);
   const fresh = loadGraphic(dir);
-  const r = { id, layout, preview, file: path.basename(out), createdAt: new Date().toISOString(), concat: true, voice: !!g.fx?.voice };
+  const r = { id, layout, preview, file: path.basename(out), createdAt: new Date().toISOString(), from: sourceLabel(p), concat: true, voice: !!g.fx?.voice };
   if (preview) for (const old of (fresh.renders || []).filter((x) => x.preview && x.layout === layout)) fs.rmSync(path.join(gdir(dir), old.file), { force: true });
   fresh.renders = [r, ...(fresh.renders || []).filter((x) => !(preview && x.preview && x.layout === layout))];
   fresh.layout = layout;
