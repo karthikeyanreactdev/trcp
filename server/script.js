@@ -3,6 +3,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
 import { compactSrt, parseSrt, secondsToTs, tsToSeconds } from "./srt.js";
+import { parseJsonText } from "./safe.js";
 
 const MODEL = process.env.CLAUDE_MODEL || "claude-opus-5-5";
 const client = new Anthropic(); // ANTHROPIC_API_KEY or an `ant auth login` profile
@@ -283,7 +284,7 @@ export function importChatReply(text, { movieDuration } = {}) {
   if (a === -1 || b <= a) throw new Error("No JSON found in the pasted reply. Copy the AI's whole answer.");
   let data;
   try {
-    data = JSON.parse(body.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1"));
+    data = parseJsonText(body.slice(a, b + 1));
   } catch (e) {
     throw new Error(`The reply's JSON is incomplete or broken (${e.message}). If the AI stopped early, ask it to "continue" and paste the full JSON.`);
   }

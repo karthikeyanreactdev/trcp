@@ -69,9 +69,9 @@ def mix(c1, c2, a): return tuple(int(c1[i] + (c2[i] - c1[i]) * a) for i in range
 def fade(col, a): return mix(BG1, col, clamp(a))
 
 
-def base_image():
-    img = Image.new("RGB", (W, FULL_H)); d = ImageDraw.Draw(img)
-    for y in range(FULL_H): d.line([(0, y), (W, y)], fill=mix(BG1, BG2, y / FULL_H))
+def base_image(w=W, h=FULL_H):
+    img = Image.new("RGB", (w, h)); d = ImageDraw.Draw(img)
+    for y in range(h): d.line([(0, y), (w, y)], fill=mix(BG1, BG2, y / h))
     return img
 
 
@@ -106,13 +106,14 @@ def text_fit(d, xy, s, size, maxw, fill, w="bold", anchor="lm"):
     text_c(d, xy, s, f, fill, anchor)
 
 
-def kicker(d, t, t0, s, y=200, col=CYAN):
+def kicker(d, t, t0, s, y=200, col=CYAN, cx=None, maxw=960):
     if not s: return
+    cx = W // 2 if cx is None else cx
     p = prog(t, t0, 0.5); txt = " ".join(str(s).upper())
-    f, _ = fit(txt, 34, 960, 1, "demi", 20)
-    text_c(d, (W // 2, y), txt, f, fade(col, p))
-    wl = min(f.getlength(txt), 960) / 2 * p
-    d.line([(W // 2 - wl, y + 34), (W // 2 + wl, y + 34)], fill=fade(col, p), width=4)
+    f, _ = fit(txt, 34, maxw, 1, "demi", 20)
+    text_c(d, (cx, y), txt, f, fade(col, p))
+    wl = min(f.getlength(txt), maxw) / 2 * p
+    d.line([(cx - wl, y + 34), (cx + wl, y + 34)], fill=fade(col, p), width=4)
 
 
 def title(d, t, t0, s, y=310, col=WHITE, size=84):
@@ -1125,47 +1126,65 @@ def panel_frame(t, job):
     return img
 
 
-def bookend_frame(t, job):
-    """The opener or closer, in the graphic style: full screen, with the Style's words and logos."""
-    img = BASE.copy(); d = ImageDraw.Draw(img); dur = float(job["duration"])
+BOOK_BASE = {}
+
+
+def bookend_frame(t, job, cw=W, ch=FULL_H):
+    """The opener or closer, in the graphic style: full screen, with the Style's words and logos.
+    Drawn at the video's own shape: 9:16 as before; 16:9 on a wide canvas (the rings and words
+    centred, the lines wider, the type a little smaller), not a phone screen with bars."""
+    wide = cw > ch
+    if (cw, ch) not in BOOK_BASE: BOOK_BASE[(cw, ch)] = BASE if (cw, ch) == (W, FULL_H) else base_image(cw, ch)
+    img = BOOK_BASE[(cw, ch)].copy(); d = ImageDraw.Draw(img); dur = float(job["duration"])
+    k_ = 0.8 if wide else 1.0  # type and logo size
+    tw = 1500 if wide else 940  # width of the title lines
+    cx, cy = cw // 2, (ch // 2 if wide else 960)
     out = clamp((dur - t) / 0.35) if job["kind"] == "opener" else 1.0  # the opener fades out
     glow = prog(t, 0, 1.2)
     for k, col in enumerate([CYAN, PINK, GOLD]):  # rings that open up behind the words
-        r = int(260 + k * 120 + glow * 60)
-        ring(d, W // 2, 960, r, fade(col, 0.25 * glow * out), 3, -90, glow)
+        r = int((260 + k * 120 + glow * 60) * (0.75 if wide else 1.0))
+        ring(d, cx, cy, r, fade(col, 0.25 * glow * out), 3, -90, glow)
     y = 620
     logo = job.get("logo")
+    if wide:  # the block of logo, kicker, title and line centred on the rings
+        lg0 = logo_img(logo, int(520 * k_), int(170 * k_)) if logo and os.path.exists(logo) else None
+        f0, sz0 = fit(job.get("title") or " ", int((92 if job["kind"] == "opener" else 84) * k_), tw, 2, "heavy", 44)
+        hgt = (lg0.height + int(90 * k_) if lg0 else 0) + (int(110 * k_) if job.get("kicker") else 0)
+        hgt += len(wrap(job.get("title") or "", f0, tw)[:3]) * (sz0 + 14) + (int(50 * k_) + 44 if job.get("sub") else 0)
+        y = int(cy - hgt / 2 + (lg0.height / 2 if lg0 else 20))
     if logo and os.path.exists(logo):
-        lg = logo_img(logo, 520, 170)
+        lg = logo_img(logo, int(520 * k_), int(170 * k_))
         if lg:
-            paste_logo(img, logo, W // 2, y, 520, 170, prog(t, 0.05, 0.6) * out); y += lg.height // 2 + 90
+            paste_logo(img, logo, cx, y, int(520 * k_), int(170 * k_), prog(t, 0.05, 0.6) * out); y += lg.height // 2 + int(90 * k_)
     if job.get("kicker"):
-        kicker(d, t, 0.25, job["kicker"], y, GOLD); y += 110
+        kicker(d, t, 0.25, job["kicker"], y, GOLD, cx=cx, maxw=tw + 20); y += int(110 * k_)
     words = job.get("title") or ""
     if words:
-        f, sz = fit(words, 92 if job["kind"] == "opener" else 84, 940, 3, "heavy", 44); lines = wrap(words, f, 940)[:3]
+        f, sz = fit(words, int((92 if job["kind"] == "opener" else 84) * k_), tw, 3 if not wide else 2, "heavy", 44); lines = wrap(words, f, tw)[:3]
         p = prog(t, 0.4, 0.7) * out
         for i, line in enumerate(lines):
-            text_c(d, (W // 2, y + i * (sz + 14) + (1 - p) * 40), line, f, fade(WHITE, p))
-        y += len(lines) * (sz + 14) + 50
+            text_c(d, (cx, y + i * (sz + 14) + (1 - p) * 40), line, f, fade(WHITE, p))
+        y += len(lines) * (sz + 14) + int(50 * k_)
     if job.get("sub"):
-        f, _ = fit(job["sub"], 44, 900, 2, "demi", 26)
-        text_c(d, (W // 2, y), job["sub"], f, fade(CYAN, prog(t, 0.7, 0.6) * out))
+        f, _ = fit(job["sub"], int(44 * k_), tw - 40, 2, "demi", 26)
+        text_c(d, (cx, y), job["sub"], f, fade(CYAN, prog(t, 0.7, 0.6) * out))
     bar = prog(t, 0.2, max(0.5, dur - 0.4))  # a progress line along the bottom
-    d.rectangle([0, FULL_H - 10, int(W * bar), FULL_H], fill=fade(CYAN, out))
+    d.rectangle([0, ch - 10, int(cw * bar), ch], fill=fade(CYAN, out))
     return img
 
 
 def bookend_main(job):
     LOGOS.clear()
     fps = int(job.get("fps", 30)); dur = float(job["duration"]); w = int(job.get("width", W)); h = int(job.get("height", FULL_H))
-    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{FULL_H}", "-r", str(fps), "-i", "-",
+    # drawn at full size in the video's own shape (1080x1920, or 1920x1080 for 16:9), then scaled
+    cw, ch = (W, FULL_H) if w <= h else (FULL_H, W)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{cw}x{ch}", "-r", str(fps), "-i", "-",
            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{dur:.3f}",
-           "-vf", f"scale={w}:{h}" if w <= h else f"scale=-2:{h},pad={w}:{h}:(ow-iw)/2:0:color=0x0a1026", "-map", "0:v", "-map", "1:a",
+           "-vf", f"scale={w}:{h}", "-map", "0:v", "-map", "1:a",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(job.get("crf", 18)), "-preset", job.get("preset", "medium"), "-c:a", "aac", job["out"]]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     for i in range(int(dur * fps)):
-        p.stdin.write(bookend_frame(i / fps, job).tobytes())
+        p.stdin.write(bookend_frame(i / fps, job, cw, ch).tobytes())
     p.stdin.close()
     if p.wait() != 0: sys.exit("ffmpeg failed")
 

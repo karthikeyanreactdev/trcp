@@ -4,6 +4,7 @@ import { langName, systemPrompt, streamFinal, textOf } from "./script.js";
 import { compactSrt, parseSrt, secondsToTs, tsToSeconds } from "./srt.js";
 import { runOllama } from "./ollama.js";
 import { runCli } from "./cli.js";
+import { parseJsonText } from "./safe.js";
 
 const WORDS_PER_SECOND = 1.6;
 
@@ -93,7 +94,7 @@ function parseReply(text, whole = false) {
   const a = body.indexOf("{");
   const b = body.lastIndexOf("}");
   if (a === -1 || b <= a) throw new Error("The AI's reply had no scene in it. Try again.");
-  const data = JSON.parse(body.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1"));
+  const data = parseJsonText(body.slice(a, b + 1));
   if (!whole && !data.narration?.trim()) throw new Error("The AI returned an empty narration. Try again.");
   return data;
 }
@@ -115,7 +116,7 @@ export async function rewriteScene(opts, log = () => {}) {
     if (msg.stop_reason === "refusal") throw new Error("Claude declined to rewrite this scene.");
     out = textOf(msg);
   } else {
-    out = await runCli(engine, prompt, { web: false, log, schema: typeof schema !== "undefined" ? schema : sceneSchema });
+    out = await runCli(engine, prompt, { web: false, log, schema: sceneSchema });
   }
 
   const data = parseReply(out);
@@ -192,7 +193,7 @@ Reply with ONLY this JSON, no other text:
     });
     out = textOf(msg);
   } else {
-    out = await runCli(engine, prompt, { web: false, log, schema: typeof schema !== "undefined" ? schema : sceneSchema });
+    out = await runCli(engine, prompt, { web: false, log, schema });
   }
   const data = parseReply(out, true);
   if (!Array.isArray(data.scenes) || data.scenes.length !== n) {

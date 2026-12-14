@@ -1,6 +1,9 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
+// 127.0.0.1, not localhost: the API listens on IPv4 only, and "localhost" may resolve to ::1 first.
+const api = `http://127.0.0.1:${process.env.API_PORT || 5174}`;
+
 export default defineConfig({
   root: "client",
   plugins: [react()],
@@ -8,15 +11,15 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/api": `http://localhost:${process.env.API_PORT || 5174}`,
-      "/files": `http://localhost:${process.env.API_PORT || 5174}`,
-      "/chapter-files": `http://localhost:${process.env.API_PORT || 5174}`,
-      "/shorts-files": `http://localhost:${process.env.API_PORT || 5174}`,
-      "/shorts-tpl": `http://localhost:${process.env.API_PORT || 5174}`,
-      "/shorts3-files": `http://localhost:${process.env.API_PORT || 5174}`,
-      "/shorts4-files": `http://localhost:${process.env.API_PORT || 5174}`,
-      "/shorts5-files": `http://localhost:${process.env.API_PORT || 5174}`,
-      "/music-library": `http://localhost:${process.env.API_PORT || 5174}`,
+      "/api": api,
+      "/files": api,
+      "/chapter-files": api,
+      "/shorts-files": api,
+      "/shorts-tpl": api,
+      "/shorts3-files": api,
+      "/shorts4-files": api,
+      "/shorts5-files": api,
+      "/music-library": api,
     },
   },
 });

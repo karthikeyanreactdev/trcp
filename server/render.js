@@ -6,7 +6,13 @@ import path from "node:path";
 import { ownPaceVoice, synthesize } from "./tts.js";
 import { concatAudio, concatCopy, duration, probe, run } from "./ffmpeg.js";
 import { buildSrt, tsToSeconds } from "./srt.js";
-import { spawn } from "node:child_process";
+import { spawn as spawnRaw } from "node:child_process";
+import { track, onStop } from "./jobctx.js";
+import { num, oneOf } from "./safe.js";
+import { normalizeFile } from "./loudness.js";
+
+// every program a job starts is tracked, so Stop can end it at once
+const spawn = (...a) => track(spawnRaw(...a));
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 
@@ -279,6 +285,26 @@ function groupParts(durations, maxSec) {
   return parts;
 }
 
+// The render settings from a request, made safe: numbers in range and known choices only (they
+// go into ffmpeg filter strings, so nothing else may get through).
+export function tidyRenderConfig(c = {}) {
+  return {
+    aspect: oneOf(c.aspect, Object.keys(SIZES), "16:9"),
+    resolution: SIZES["16:9"][Number(c.resolution)] ? Number(c.resolution) : 1080,
+    fit: oneOf(c.fit, ["pad", "crop", "blur", "speaker"], "pad"),
+    nameTags: !!c.nameTags,
+    bgVolume: num(c.bgVolume, 0.12, 0, 1),
+    narrationGain: num(c.narrationGain, 1.5, 0, 4),
+    momentFade: num(c.momentFade, 0.8, 0.05, 5),
+    targetSeconds: num(c.targetSeconds, 480, 0, 3 * 3600),
+    matchLength: c.matchLength !== false,
+    voiceSpeed: num(c.voiceSpeed, 0, -20, 60),
+    shortsSplitSeconds: num(c.shortsSplitSeconds, 0, 0, 3600),
+    // final loudness in LUFS (YouTube plays at about -14); 0 = leave the sound as mixed
+    loudness: c.loudness === 0 || c.loudness === "off" ? 0 : num(c.loudness, -14, -24, -9),
+  };
+}
+
 export async function renderRecap({ moviePath, script, config, outDir, update }) {
   // outDir is workspace/outputs/<run>; realistic-voice audio is cached once per workspace.
   const PARLER_CACHE = path.join(outDir, "..", "..", "parler-cache");
@@ -296,8 +322,11 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
     shortsSplitSeconds: 0,
     ...config,
   };
+  Object.assign(cfg, tidyRenderConfig(cfg));
   if (cfg.aspect === "9:16" && cfg.fit === "pad") cfg.fit = "blur";
   await fs.mkdir(outDir, { recursive: true });
+  // a stopped render leaves nothing half-made behind
+  onStop(() => fs.rm(outDir, { recursive: true, force: true }));
   const work = path.join(outDir, "work");
   await fs.mkdir(work, { recursive: true });
 
@@ -425,6 +454,11 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
   };
   await fs.writeFile(path.join(outDir, "recap.ta.srt"), captionsFor(scenes.map((_, i) => i)));
 
+  if (cfg.loudness) {
+    update({ step: `Bringing the sound to ${cfg.loudness} LUFS`, progress: 0.93 });
+    const r = await normalizeFile(recap, { target: cfg.loudness });
+    if (r) update({ log: `Loudness: ${r.before.toFixed(1)} → ${cfg.loudness} LUFS.` });
+  }
   const outputs = [{ name: "recap.mp4", captions: "recap.ta.srt", duration: await duration(recap), label: "Full recap" }];
 
   // 4. Shorts parts.
@@ -434,6 +468,7 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
       update({ step: `Shorts part ${p + 1}/${groups.length}`, progress: 0.94 + 0.05 * (p / groups.length) });
       const name = `part_${p + 1}.mp4`;
       await concatCopy(groups[p].map((i) => segs[i].file), path.join(outDir, name), path.join(work, `part_${p}.txt`));
+      if (cfg.loudness) await normalizeFile(path.join(outDir, name), { target: cfg.loudness });
       await fs.writeFile(path.join(outDir, `part_${p + 1}.ta.srt`), captionsFor(groups[p]));
       outputs.push({
         name,

@@ -11,6 +11,7 @@ import { compactSrt, parseSrt, tsToSeconds } from "./srt.js";
 import { runOllama } from "./ollama.js";
 import { runCli } from "./cli.js";
 import { streamFinal, textOf } from "./script.js";
+import { parseJsonText } from "./safe.js";
 
 // YouTube shows chapters when the first starts at 0:00, there are at least 3, and each is 10 s or more.
 const MIN_LEN = 10;
@@ -190,7 +191,7 @@ function parseReply(text) {
   const a = body.indexOf("{");
   const b = body.lastIndexOf("}");
   if (a === -1 || b <= a) throw new Error("The AI's reply had no chapters in it. Try again.");
-  const data = JSON.parse(body.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1"));
+  const data = parseJsonText(body.slice(a, b + 1));
   const list = (data.chapters || []).map((c) => ({ start: tsToSeconds(c.start), title: c.title })).filter((c) => Number.isFinite(c.start));
   if (list.length < 2) throw new Error("The AI returned too few chapters. Try again.");
   return list;

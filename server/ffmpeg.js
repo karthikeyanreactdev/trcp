@@ -1,10 +1,12 @@
 // Thin wrappers around ffmpeg / ffprobe.
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import { track } from "./jobctx.js";
 
 export function run(cmd, args) {
   return new Promise((resolve, reject) => {
-    const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    // tracked: Stop ends a running ffmpeg at once instead of after it finishes
+    const p = track(spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] }));
     let out = "";
     let err = "";
     p.stdout.on("data", (d) => (out += d));

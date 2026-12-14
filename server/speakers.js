@@ -5,6 +5,7 @@ import { compactSrt, parseSrt, secondsToTs } from "./srt.js";
 import { streamFinal, textOf } from "./script.js";
 import { runOllama } from "./ollama.js";
 import { runCli } from "./cli.js";
+import { parseJsonText } from "./safe.js";
 
 const schema = {
   type: "object",
@@ -28,7 +29,7 @@ function parseJson(text) {
   const a = body.indexOf("{");
   const b = body.lastIndexOf("}");
   if (a === -1 || b <= a) throw new Error("The AI's reply had no speaker list in it. Try again.");
-  return JSON.parse(body.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1"));
+  return parseJsonText(body.slice(a, b + 1));
 }
 
 export async function labelSpeakers({ engine, ollamaModel, script, srtText }, log = () => {}) {

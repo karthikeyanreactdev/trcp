@@ -16,6 +16,7 @@ import { parseSrt } from "./srt.js";
 import { askAI } from "./shorts5.js";
 import { rosterLine, dateline, toRoster, saveHeadshot } from "./events5.js";
 import { concatSession, concatBin } from "./concat5.js";
+import { parseJsonText } from "./safe.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PY = path.join(ROOT, "tts-env", "bin", "python");
@@ -558,7 +559,7 @@ function parseJson(text) {
   const a = body.indexOf("{");
   const b = body.lastIndexOf("}");
   if (a === -1 || b <= a) throw new Error("The AI's reply had no scenes in it. Try again.");
-  return JSON.parse(body.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1"));
+  return parseJsonText(body.slice(a, b + 1));
 }
 
 // What the AI is told about the event, when the project has its session picked from the event data.
@@ -1068,10 +1069,19 @@ async function renderWithConcat(p, dir, g, { preview }, update) {
     await cc.call("project_open", { path: folder });
     const job = await cc.call("export_start", { path: folder, output: out, ...(preview ? { width: land ? 960 : 540, height: land ? 540 : 960, crf: 28, preset: "ultrafast" } : { crf: 18, preset: "medium" }) });
     const jid = job.job || job.id;
+    // Concat gets 10 minutes with no progress at all before we give up (it used to wait forever)
+    const STALL_MS = 10 * 60 * 1000;
+    let best = -1;
+    let movedAt = Date.now();
     for (;;) {
       const st = await cc.call("export_wait", { job: jid, timeoutSeconds: 20 });
       const prog = Number(st.progress ?? st.fraction ?? 0);
       if (Number.isFinite(prog)) update({ progress: 0.56 + 0.42 * Math.min(1, prog > 1 ? prog / 100 : prog), quiet: true });
+      if (Number.isFinite(prog) && prog > best) (best = prog), (movedAt = Date.now());
+      if (st.state !== "done" && Date.now() - movedAt > STALL_MS) {
+        await cc.call("export_cancel", { job: jid }).catch(() => {});
+        throw new Error("Concat's export made no progress for 10 minutes: stopped. Open Concat to see what it is doing.");
+      }
       if (st.state === "done") break;
       if (st.state === "failed" || st.state === "cancelled") throw new Error(`Concat's export ${st.state}: ${st.error || st.message || ""}`);
     }

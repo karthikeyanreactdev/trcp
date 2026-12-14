@@ -19,6 +19,7 @@ import crypto from "node:crypto";
 import { spawn as spawnRaw, execFileSync } from "node:child_process";
 import { probe, duration, concatCopy, concatAudio } from "./ffmpeg.js";
 import { track, onStop } from "./jobctx.js";
+import { assetRef, parseLooseJson } from "./safe.js";
 // v4: every program a job starts is tracked, so Stop can end it at once
 const spawn = (...a) => track(spawnRaw(...a));
 function run(cmd, args) {
@@ -36,7 +37,7 @@ import { compactSrt, parseSrt, secondsToTs, tsToSeconds } from "./srt.js";
 import { synthesize, ownPaceVoice } from "./tts.js";
 import { findFaces, findVoices } from "./render.js";
 import { runOllama } from "./ollama.js";
-import { whisperStatus } from "./transcribe.js";
+import { whisperStatus, dtwPreset } from "./transcribe.js";
 import { runCli } from "./cli.js";
 import { streamFinal, textOf } from "./script.js";
 import { tidyLayer, CANVAS_CARDS } from "./card-templates.js";
@@ -46,6 +47,8 @@ import { assTime, assText, assColor, chunkWords, timeWords, emphasis, buildOverl
 const FONTS_DIR = "/System/Library/Fonts/Supplemental";
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const PY = path.join(ROOT, "tts-env", "bin", "python");
+// the app's workspace (WORKSPACE_DIR, as in index.js), for caches shared by all projects
+const WORKSPACE = process.env.WORKSPACE_DIR || path.join(ROOT, "workspace");
 
 // Editorial cards are drawn as a still by scripts/card.py (Pillow).
 function drawCard(input) {
@@ -142,6 +145,9 @@ export const DEFAULT_LOOK = {
   musicVolume: 0.35, // 0 … 1
 };
 
+// a picture a card uses: a file in the project (never outside it), or a link / data URL as is
+const fileRef = (v) => (/^(https?:|data:)/i.test(String(v || "")) ? String(v) : assetRef(v));
+
 function card(c = {}) {
   const bg = c.bg || {};
   // A card made in the canvas editor: its headline, text, logo and photo for the simple form.
@@ -168,7 +174,7 @@ function card(c = {}) {
       .map((t) => String(t).trim())
       .filter(Boolean)
       .slice(0, 3),
-    photo: c.photo || "",
+    photo: fileRef(c.photo),
     seconds:
       bg.type === "video"
         ? Math.max(1, Math.min(15, (Number(bg.to) || 0) - (Number(bg.at) || 0) || Number(c.seconds) || 4))
@@ -180,7 +186,7 @@ function card(c = {}) {
       fit: bg.fit === "whole" ? "whole" : "fill", // fill the frame, or the whole picture with blurred edges
       sound: bg.sound === true, // play the clip's own sound under the card
       color: /^#[0-9a-f]{6}$/i.test(bg.color || "") ? bg.color : "#111111",
-      image: bg.image || "",
+      image: fileRef(bg.image),
       at: Math.max(0, Number(bg.at) || 0),
       dim: Math.max(0, Math.min(0.9, Number.isFinite(Number(bg.dim)) && bg.dim !== null && bg.dim !== "" ? Number(bg.dim) : 0.22)),
       blur: bg.blur !== false,
@@ -189,7 +195,7 @@ function card(c = {}) {
     // layers is drawn from them; older cards without layers use the fields below.
     layers: Array.isArray(c.layers) ? c.layers.slice(0, 30).map(tidyLayer) : [],
     template: String(c.template || "").slice(0, 40),
-    logo: c.logo?.image ? { image: c.logo.image, pos: ["top", "center", "bottom"].includes(c.logo.pos) ? c.logo.pos : "top", size: Math.max(0.15, Math.min(0.9, Number(c.logo.size) || 0.45)) } : null,
+    logo: c.logo?.image ? { image: fileRef(c.logo.image), pos: ["top", "center", "bottom"].includes(c.logo.pos) ? c.logo.pos : "top", size: Math.max(0.15, Math.min(0.9, Number(c.logo.size) || 0.45)) } : null,
     title: String(c.title || "").slice(0, 120),
     text: String(c.text || "").slice(0, 300),
     voiceText: String(c.voiceText || "").slice(0, 1000),
@@ -570,7 +576,7 @@ async function heardTimed(videoPath, a, b) {
   try {
     const wav = path.join(tmp, "c.wav");
     await run("ffmpeg", ["-y", "-v", "error", "-ss", a.toFixed(2), "-t", (b - a + 0.3).toFixed(2), "-i", videoPath, "-ar", "16000", "-ac", "1", wav]);
-    await run(whisperCli, ["-m", st.modelPath, "-f", wav, "-l", "auto", "-ojf", "-of", path.join(tmp, "c"), "-np", "-nfa", "-dtw", "large.v3.turbo"]);
+    await run(whisperCli, ["-m", st.modelPath, "-f", wav, "-l", "auto", "-ojf", "-of", path.join(tmp, "c"), "-np", "-nfa", ...(dtwPreset(st.modelPath) ? ["-dtw", dtwPreset(st.modelPath)] : [])]);
     const j = JSON.parse(await fsp.readFile(path.join(tmp, "c.json"), "utf8"));
     const words = [];
     for (const seg of j.transcription || []) {
@@ -860,14 +866,18 @@ export function lastSentenceEndIn(words, a, b) {
 // The pauses are then found in it for any clip and setting with no new scan: runs quieter than
 // the level, longer than silenceMin. The automatic level is set per clip, from that stretch's
 // own background and speech levels (rooms and microphones differ across a talk).
-const SILENCE_DIR = path.join(ROOT, "workspace", "silence");
+const SILENCE_DIR = path.join(WORKSPACE, "silence");
 const STEP = 0.01;
 function silenceFile(videoPath) {
   let size = 0;
+  let mtime = 0;
   try {
-    size = fs.statSync(videoPath).size;
+    const st = fs.statSync(videoPath);
+    size = st.size;
+    mtime = Math.round(st.mtimeMs);
   } catch {}
-  return path.join(SILENCE_DIR, `${crypto.createHash("sha1").update(`${videoPath}|${size}`).digest("hex").slice(0, 16)}.env`);
+  // the file's time is part of the key: a video replaced by another of the same size is measured again
+  return path.join(SILENCE_DIR, `${crypto.createHash("sha1").update(`${videoPath}|${size}|${mtime}`).digest("hex").slice(0, 16)}.env`);
 }
 const envs = new Map();
 // the loudness envelope (dB, one value per 10 ms) when the video was measured already, else null
@@ -1144,7 +1154,7 @@ export function tidyShort(short = {}, total = Infinity) {
   if (look.captionPos && look.captionPos < 10) look.captionPos = 10;
   if (!/^#[0-9a-f]{6}$/i.test(look.closerBgColor || "")) look.closerBgColor = "";
   if (!["auto", "upbeat", "news", "corporate", "calm", "file", "lib"].includes(look.musicMood)) look.musicMood = "auto";
-  look.musicFile = String(look.musicFile || "").replace(/\.\.+/g, "").slice(0, 200);
+  look.musicFile = assetRef(look.musicFile);
   look.musicVolume = Math.max(0, Math.min(1, Number.isFinite(Number(look.musicVolume)) ? Number(look.musicVolume) : 0.35));
   if (!["speaker", "full", "crop", "split"].includes(look.framing)) look.framing = "speaker";
   if (!["auto", "minimal", "wire", "red", "business", "corporate", "terminal", "exec", "doc", "kinetic"].includes(look.strapStyle)) look.strapStyle = "auto";
@@ -1152,7 +1162,7 @@ export function tidyShort(short = {}, total = Infinity) {
   for (const k of ["openerShow", "closerShow"]) if (!["reveal", "montage", "both"].includes(look[k])) look[k] = "reveal";
   if (!["bl", "br", "tl", "tr"].includes(look.strapPos)) look.strapPos = "bl";
   look.strapHeight = Number(look.strapHeight) ? Math.max(5, Math.min(90, Math.round(Number(look.strapHeight)))) : 0;
-  look.linesLogo = String(look.linesLogo || "").replace(/\.\.+/g, "").slice(0, 200);
+  look.linesLogo = assetRef(look.linesLogo);
   if (!["s", "m", "l"].includes(look.linesLogoSize)) look.linesLogoSize = "m";
   look.sceneMax = Math.max(4, Math.min(30, Number(look.sceneMax) || 12));
   if (!["insights", "summary"].includes(look.pickMode)) look.pickMode = "insights";
@@ -1171,7 +1181,7 @@ export function tidyShort(short = {}, total = Infinity) {
   if (!STYLES.some((x) => x.id === look.style)) look.style = "wire";
   if (!/^#[0-9a-f]{6}$/i.test(look.brandColor || "")) look.brandColor = "";
   look.parts = Object.fromEntries(Object.entries(look.parts || {}).filter(([k, v]) => ["opener", "closer", "ticker", "headline", "statPop"].includes(k) ? typeof v === "boolean" : k === "bug" && ["dateline", "live", "logo", "none"].includes(v)));
-  for (const k of ["eventLogo", "endLogo"]) look[k] = String(look[k] || "").replace(/\.\.+/g, "").slice(0, 200);
+  for (const k of ["eventLogo", "endLogo"]) look[k] = assetRef(look[k]);
   for (const [k, n] of [["openerTitle", 120], ["dateline", 60], ["event", 80], ["label", 30], ["tickerText", 400], ["endText", 80], ["endSub", 80]]) look[k] = String(look[k] ?? "").slice(0, n);
   if (!["auto", "wipe", "pop", "slide", "rise", "fade"].includes(look.logoAnim)) look.logoAnim = "auto";
   if (!["auto", "cut", "line", "lines", "slide", "flash", "dip"].includes(look.transition)) look.transition = "auto";
@@ -1588,11 +1598,7 @@ function withGraphics(look, g = {}, replace = false) {
 }
 
 function parseJson(text) {
-  const body = String(text || "").replace(/```(?:json)?/g, "");
-  const a = body.indexOf("{");
-  const b = body.lastIndexOf("}");
-  if (a === -1 || b <= a) throw new Error("The AI's reply had no Short in it. Try again.");
-  return JSON.parse(body.slice(a, b + 1).replace(/,\s*([}\]])/g, "$1"));
+  return parseLooseJson(text, "The AI's reply had no Short in it. Try again.");
 }
 
 export async function askAI({ engine, ollamaModel }, prompt, schema, log) {
@@ -2021,7 +2027,7 @@ const SPEAKER_RULES = `- Who is speaking: work it out from the transcript (the m
 
 // The text shown on screen (slides, name captions), read once per video and kept: it gives full
 // names and roles that talks rarely say out loud. Empty when the video shows none.
-const SCREEN_DIR = path.join(ROOT, "workspace", "screen-text");
+const SCREEN_DIR = path.join(WORKSPACE, "screen-text");
 async function screenText(p, update = () => {}) {
   if (!p.videoPath || !fs.existsSync(p.videoPath)) return "";
   const st = fs.statSync(p.videoPath);
@@ -3021,7 +3027,7 @@ async function renderCardPiece({ video, dir, it, W, H, out, accent, hasAudio = f
 }
 
 // The music for a Short: your own file (looped), or a generated bed in the style's mood.
-export const MUSIC_LIB = path.join(ROOT, "workspace", "music-library");
+export const MUSIC_LIB = path.join(WORKSPACE, "music-library");
 export const musicLibrary = () => (fs.existsSync(MUSIC_LIB) ? fs.readdirSync(MUSIC_LIB).filter((f) => /\.(mp3|m4a|wav|ogg)$/i.test(f)).sort() : []);
 async function musicTrack({ look, st, dir, work, seconds }) {
   if (look.musicMood === "lib") {

@@ -1,3 +1,4 @@
+import "./env.js"; // first: puts an ffmpeg with libass on PATH when there is one
 import express from "express";
 import multer from "multer";
 import fs from "node:fs";
@@ -27,6 +28,8 @@ import { createTemplateStore } from "./card-templates.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
 import { ENGINES, availableEngines, runCli } from "./cli.js";
 import { jobCtx, newCtx, stopCtx, STOPPED } from "./jobctx.js";
+import { localOnly } from "./safe.js";
+import { ffmpegHas } from "./env.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(here, "..");
@@ -38,6 +41,8 @@ fs.mkdirSync(UPLOADS, { recursive: true });
 fs.mkdirSync(OUTPUTS, { recursive: true });
 
 const app = express();
+// Only this computer, and only this app's own pages: the API reads and writes local files.
+app.use(localOnly);
 app.use(express.json({ limit: "20mb" }));
 
 // ---------- jobs (in memory) ----------
@@ -184,6 +189,8 @@ const upload = multer({
     destination: UPLOADS,
     filename: (_req, file, cb) => cb(null, `${Date.now()}_${file.originalname.replace(/[^\w.\-]+/g, "_")}`),
   }),
+  // one file per request (a whole film can be tens of GB; text fields stay small)
+  limits: { files: 1, fields: 20, fieldSize: 1024 * 1024 },
 });
 
 // Already uploaded the same movie (same name and size)? Reuse it instead of copying again.
@@ -691,4 +698,9 @@ if (fs.existsSync(dist)) {
 }
 
 const PORT = Number(process.env.API_PORT) || 5174;
-app.listen(PORT, () => console.log(`API on http://localhost:${PORT}  (outputs in ${OUTPUTS})`));
+// HOST=0.0.0.0 shares it on the network on purpose; by default only this Mac can reach it.
+const HOST = process.env.HOST || "127.0.0.1";
+app.listen(PORT, HOST, () => {
+  console.log(`API on http://${HOST === "127.0.0.1" ? "localhost" : HOST}:${PORT}  (outputs in ${OUTPUTS})`);
+  if (!ffmpegHas("ass")) console.warn("Note: this ffmpeg has no libass (`ass` filter): Shorts captions and graphics will fail. brew install ffmpeg-full");
+});

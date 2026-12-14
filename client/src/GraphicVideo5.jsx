@@ -98,7 +98,7 @@ const usesSide = (l) => ["compare", "analysis"].includes(l);
 const BEAT_KINDS = { word: "Key word", stat: "Number", list: "List item", quote: "Quote", vs: "This vs that", icon: "Icon" };
 const BEAT_ICONS = ["bulb", "gear", "chart", "box", "star", "shield", "lock", "wallet", "card", "cart", "coin", "globe", "bolt", "person", "people", "chat", "clock", "heart", "check", "warn", "rocket", "target"];
 const blankBeat = (at) => ({ at, kind: "word", text: "", sub: "", value: 0, prefix: "", suffix: "", icon: "star" });
-const blankScene = (start) => ({ type: "slide", layout: "bullets", left: "", right: "", icon: "", items: [{ text: "First point", sub: "", ok: true, on: false, value: 0, icon: "check", at: +(start + 0.6).toFixed(1) }], start, kicker: "", title: "New scene", sub: "", items: [{ text: "First point", sub: "", ok: true, at: null }], count: 5, result: "", center: "", value: 0, prefix: "", suffix: "", label: "", highlight: "", footer: "", at: null });
+const blankScene = (start) => ({ type: "slide", layout: "bullets", left: "", right: "", icon: "", items: [{ text: "First point", sub: "", ok: true, on: false, value: 0, icon: "check", at: +(start + 0.6).toFixed(1) }], start, kicker: "", title: "New scene", sub: "", count: 5, result: "", center: "", value: 0, prefix: "", suffix: "", label: "", highlight: "", footer: "", at: null });
 
 function LayoutThumb({ kind }) {
   return (

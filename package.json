@@ -10,7 +10,9 @@
     "build": "vite build",
     "start": "NODE_ENV=production node server/index.js",
     "models": "bash scripts/download-models.sh",
-    "voices:setup": "bash scripts/setup-voices.sh"
+    "voices:setup": "bash scripts/setup-voices.sh",
+    "test": "node --test tests/*.test.mjs",
+    "test:e2e": "node tests/e2e-shorts5.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.18.0",

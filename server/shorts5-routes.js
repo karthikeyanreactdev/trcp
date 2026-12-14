@@ -18,7 +18,16 @@ export function mountShorts5(app, { root, jobs, startJob, chapterRoute, cardTemp
     return j && jobs.get(j)?.status === "running" ? j : null;
   };
   const start = (id, kind, fn) => {
-    if (jobOf(id)) return { jobId: jobOf(id) };
+    const busy = jobOf(id);
+    if (busy) {
+      // the same step again: follow the one already running
+      if (jobs.get(busy)?.kind === kind) return { jobId: busy };
+      // another step is running on this project: say so (handing back its job made the page wait
+      // for the wrong thing, e.g. a render request "finished" when the draft did)
+      const e = new Error(`Busy: "${String(jobs.get(busy)?.kind || "a step").replace(/^shorts-/, "")}" is still running on this project. Wait for it or stop it first.`);
+      e.status = 409;
+      throw e;
+    }
     const jobId = startJob(kind, fn);
     running.set(id, jobId);
     return { jobId };

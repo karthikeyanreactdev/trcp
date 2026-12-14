@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { run } from "./ffmpeg.js";
 import { buildSrt, parseSrt } from "./srt.js";
+import { track } from "./jobctx.js";
 
 const MODEL_DIR = process.env.WHISPER_MODEL_DIR || path.join(os.homedir(), ".cache", "whisper-cpp");
 const MODEL = path.join(MODEL_DIR, process.env.WHISPER_MODEL || "ggml-large-v3-turbo-q5_0.bin");
@@ -146,7 +147,7 @@ export async function transcribeMovie(moviePath, { language = "", update = () =>
     update({ step: `Transcribing speech (${lang === "auto" ? "auto-detect language" : lang})`, progress: 0.05 });
 
     await new Promise((resolve, reject) => {
-      const p = spawn(whisperBin(), args, { stdio: ["ignore", "pipe", "pipe"] });
+      const p = track(spawn(whisperBin(), args, { stdio: ["ignore", "pipe", "pipe"] }));
       let err = "";
       const onData = (d) => {
         const s = d.toString();
@@ -167,4 +168,15 @@ export async function transcribeMovie(moviePath, { language = "", update = () =>
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }
+}
+
+// whisper.cpp's DTW preset for word timing, from the model's file name
+// ("ggml-large-v3-turbo-q5_0.bin" → "large.v3.turbo", "ggml-small.en.bin" → "small.en");
+// "" when the model is not one whisper.cpp has a preset for (then no -dtw is passed).
+const DTW_PRESETS = ["tiny", "tiny.en", "base", "base.en", "small", "small.en", "medium", "medium.en", "large.v1", "large.v2", "large.v3", "large.v3.turbo"];
+export function dtwPreset(modelPath) {
+  const m = /ggml-([a-z0-9.-]+?)(?:-q\d.*)?\.bin$/i.exec(path.basename(String(modelPath || "")));
+  if (!m) return "";
+  const name = m[1].toLowerCase().replace(/-/g, ".");
+  return DTW_PRESETS.includes(name) ? name : "";
 }

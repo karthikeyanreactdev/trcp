@@ -387,7 +387,7 @@ def by_seat(results, clips, lone=False):
             if any(x is not None for x in xs):
                 first = next(x for x in xs if x is not None)
                 xs = [first if x is None else x for x in xs]
-                cur = at_seat(k) or next(f for f in (at_seat(f"v{tv}") for _, _, tv in turns) if f)
+                cur = at_seat(k) or next((f for f in (at_seat(f"v{tv}") for _, _, tv in turns) if f), None) or src
                 r = {"t": times, "x": xs, "wide": False, "y": cur["y"], "fw": cur["fw"], "why": "voice"}
                 out.append(r)
                 continue
