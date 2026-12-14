@@ -5,7 +5,9 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { ownPaceVoice, synthesize } from "./tts.js";
 import { concatAudio, concatCopy, duration, probe, run } from "./ffmpeg.js";
-import { buildSrt, tsToSeconds } from "./srt.js";
+import { buildSrt, tsToSeconds, parseSrt } from "./srt.js";
+import { checkRecap } from "./check-recap.js";
+import { kindOf } from "./script.js";
 import { spawn as spawnRaw } from "node:child_process";
 import { track, onStop } from "./jobctx.js";
 import { num, oneOf } from "./safe.js";
@@ -221,7 +223,8 @@ export async function renderSegment({ moviePath, movieInfo, clips, narrationWav,
   const f = [];
   for (let k = 0; k < clips.length; k++) {
     const c = clips[k];
-    const tag = cfg.nameTags && c.tag ? await nameTag(c.speaker, outFile, k, W, H) : "";
+    // a character's name card (movies) on the first clip of the scene they first appear in
+    const tag = c.card ? await nameTag(`${c.card.name}, ${c.card.role}`, outFile, k, W, H) : cfg.nameTags && c.tag ? await nameTag(c.speaker, outFile, k, W, H) : "";
     f.push(fitFilter(`${k}:v`, tag ? `f${k}` : `v${k}`, cfg.aspect, cfg.fit, W, H, k, tracks[k]));
     if (tag) f.push(`[f${k}]${tag}[v${k}]`);
     if (movieInfo.hasAudio) f.push(`[${k}:a]aresample=48000,aformat=channel_layouts=stereo[a${k}]`);
@@ -293,6 +296,7 @@ export function tidyRenderConfig(c = {}) {
     resolution: SIZES["16:9"][Number(c.resolution)] ? Number(c.resolution) : 1080,
     fit: oneOf(c.fit, ["pad", "crop", "blur", "speaker"], "pad"),
     nameTags: !!c.nameTags,
+    characterCards: c.characterCards !== false,
     bgVolume: num(c.bgVolume, 0.12, 0, 1),
     narrationGain: num(c.narrationGain, 1.5, 0, 4),
     momentFade: num(c.momentFade, 0.8, 0.05, 5),
@@ -305,7 +309,7 @@ export function tidyRenderConfig(c = {}) {
   };
 }
 
-export async function renderRecap({ moviePath, script, config, outDir, update }) {
+export async function renderRecap({ moviePath, script, config, outDir, update, srtText = "" }) {
   // outDir is workspace/outputs/<run>; realistic-voice audio is cached once per workspace.
   const PARLER_CACHE = path.join(outDir, "..", "..", "parler-cache");
   const cfg = {
@@ -331,6 +335,12 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
   await fs.mkdir(work, { recursive: true });
 
   const movieInfo = await probe(moviePath);
+  // every time checked against the movie and its subtitles before anything is voiced or cut
+  {
+    const chk = checkRecap(script, { movieDuration: movieInfo.duration, cues: srtText ? parseSrt(srtText) : [], kind: kindOf(cfg.style || "") });
+    script = chk.script;
+    for (const x of chk.notes) update({ log: `${x.level === "warn" ? "⚠ " : ""}Scene ${x.scene}: ${x.text}.` });
+  }
   const scenes = narrationScenes(script);
   const n = scenes.length;
 
@@ -402,6 +412,33 @@ export async function renderRecap({ moviePath, script, config, outDir, update })
     const clips = planClips(sc.clips, need, movieInfo.duration);
     return { need, clips, moment: movieMoment(sc, clips, movieInfo.duration) };
   });
+  // Character cards (movies): over the scene's clip where a face is clearest (biggest single face),
+  // put first, so the name sits on the person it names
+  const carded = cfg.characterCards !== false ? plans.map((pl, i) => (scenes[i].card && pl.clips.length ? i : -1)).filter((i) => i >= 0) : [];
+  if (carded.length) {
+    try {
+      const all = carded.flatMap((i) => plans[i].clips);
+      const t = await findFaces(moviePath, all);
+      let k = 0;
+      let moved = 0;
+      for (const i of carded) {
+        const cl = plans[i].clips;
+        const tr = t.slice(k, k + cl.length);
+        k += cl.length;
+        const best = tr.map((x, j) => ({ j, fw: !x.wide && Number.isFinite(x.fw) ? x.fw : 0 })).sort((a, b) => b.fw - a.fw)[0];
+        if (best && best.fw > 0 && best.j > 0) {
+          const [c] = cl.splice(best.j, 1);
+          cl.unshift(c);
+          moved += 1;
+        }
+        if (!best?.fw) update({ log: `⚠ Scene ${i + 1}: no clear face for ${scenes[i].card.name}'s name card.` });
+      }
+      if (moved) update({ log: `Name cards: ${moved} put on the clip with the clearest face.` });
+    } catch (e) {
+      update({ log: `Couldn't look for faces for the name cards (${e.message}).` });
+    }
+    for (const i of carded) plans[i].clips[0].card = scenes[i].card;
+  }
   // Name tags: only where a different person starts talking, not on every clip.
   let lastSpeaker = "";
   for (const pl of plans)

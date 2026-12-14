@@ -339,7 +339,7 @@ export default function App() {
     runJob(
       "render",
       "/api/render",
-      { moviePath: movie.path, script, config: { ...cfg, targetSeconds: Math.round(cfg.targetMinutes * 60) } },
+      { moviePath: movie.path, script, srtText: srt.text || "", config: { ...cfg, targetSeconds: Math.round(cfg.targetMinutes * 60) } },
       onRendered
     );
 
@@ -693,6 +693,7 @@ export default function App() {
               job={job}
               setError={setError}
             />
+            <ScriptCheck script={script} setScript={setScript} srtText={srt.text || ""} movieDuration={movie?.duration} style={cfg.style} />
             <StepNav back={() => setStep(2)} next={() => setStep(4)} nextLabel="Next: voice & video" />
           </Panel>
         )}
@@ -770,6 +771,10 @@ export default function App() {
                   <label className="check tight">
                     <input type="checkbox" checked={!!cfg.nameTags} onChange={setC("nameTags")} />
                     Show who's speaking (name and company)
+                  </label>
+                  <label className="check tight">
+                    <input type="checkbox" checked={cfg.characterCards !== false} onChange={(e) => setCfg((c) => ({ ...c, characterCards: e.target.checked }))} />
+                    Character name cards (movies: the first time a main character appears)
                   </label>
                   <span className="hint">
                     {speakerCount
@@ -1046,6 +1051,42 @@ function ModelsDialog({ onClose }) {
         <p className="mfoot">Downloads keep going if you close this window. Models are shared with other apps that use the same folders.</p>
       </div>
     </div>
+  );
+}
+
+// The script checked against the movie and its subtitles: times past the end, the credits,
+// footage shown twice, movie moments off the subtitle lines, name cards. Fixes are applied on a click.
+function ScriptCheck({ script, setScript, srtText, movieDuration, style }) {
+  const [res, setRes] = useState(null);
+  const [err, setErr] = useState("");
+  const check = () =>
+    api
+      .post("/api/script/check", { script, srtText, movieDuration, style })
+      .then((r) => (setRes(r), setErr("")))
+      .catch((e) => setErr(e.message));
+  const fixes = res?.notes.filter((n) => n.level === "fix").length || 0;
+  return (
+    <section className="card">
+      <div className="row tightrow">
+        <button className="ghost sm" onClick={check}>Check times and cards</button>
+        {res && <span className="hint">{res.notes.length ? `${res.notes.length} note(s)` : "Every time checks out against the movie and its subtitles."}</span>}
+        {fixes > 0 && (
+          <button className="sm" onClick={() => (setScript(res.script), setRes(null))}>
+            Apply {fixes} fix{fixes === 1 ? "" : "es"}
+          </button>
+        )}
+      </div>
+      {err && <p className="hint">{err}</p>}
+      {res?.notes.length > 0 && (
+        <ul className="hint">
+          {res.notes.map((n, k) => (
+            <li key={k}>
+              {n.level === "warn" ? "⚠ " : "✓ "}Scene {n.scene}: {n.text}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 

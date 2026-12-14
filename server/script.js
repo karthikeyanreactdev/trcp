@@ -50,6 +50,16 @@ export const jsonSchema = {
         properties: {
           heading: { type: "string", description: "Short English label for the editor." },
           narration: { type: "string", description: "Narration for this scene, in the narration language." },
+          card: {
+            type: "object",
+            additionalProperties: false,
+            required: ["name", "role"],
+            description: "Movies only: when a main character first appears in this scene, their name card (shown over their first clip). At most 7 in the whole script; a group gets one card. Leave out otherwise.",
+            properties: {
+              name: { type: "string", description: "The character's name, as in the movie (in English letters)." },
+              role: { type: "string", description: "What they are, in a few English words, e.g. \"Giant panda · noodle cook\"." },
+            },
+          },
           clips: {
             type: "array",
             description: "Movie time ranges (HH:MM:SS) to show while this narration plays.",
@@ -103,7 +113,8 @@ ${LANG_RULES[langStyle] || LANG_RULES.tanglish}
 - Do not invent events. If the source is thin on a part of the story, summarise it briefly instead of making things up.
 - You are a NARRATOR retelling the story in your own words, in third person. NEVER copy or quote subtitle lines or dialogue, no quotation marks at all. Subtitles are only a source of facts and timing, and they often contain transcription mistakes and nonsense words: understand what happens, then say it in clean, correct ${L}.
 - The scenes are one continuous story. Each scene must pick up exactly where the previous one ended and lead naturally into the next: open with a varied linking phrase (for example ${LINKS[langStyle] || LINKS.tamil}) instead of starting cold, and never repeat what was already said.
-- Explain who each character is the first time they appear, and why things happen (cause and effect), so a viewer who has not seen the movie can follow.`;
+- Explain who each character is the first time they appear, and why things happen (cause and effect), so a viewer who has not seen the movie can follow.
+- Name cards: in the scene where a main character first appears, add "card" with their name and what they are (for example {"name": "Po", "role": "Giant panda · noodle cook"}); put a clip that shows that character's face first in that scene's clips. At most 7 cards in the whole script; a group (a gang, a family) gets one card.`;
 }
 // "Conversation" tones: the video is an event, not a movie. A narrator retells it for
 // viewers who weren't there: one speaker's presentation, or a moderator with speakers.

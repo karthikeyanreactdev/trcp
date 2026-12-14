@@ -9,11 +9,13 @@ import { fileURLToPath } from "node:url";
 import { duration, probe } from "./ffmpeg.js";
 import { downloadMovie } from "./download.js";
 import { aiChapters, createStore } from "./chapters.js";
-import { generateScript, researchPlot, normaliseScript, buildChatPrompt, importChatReply, jsonSchema } from "./script.js";
+import { generateScript, researchPlot, normaliseScript, buildChatPrompt, importChatReply, jsonSchema, kindOf } from "./script.js";
+import { parseSrt } from "./srt.js";
 import { listOllamaModels, runOllama } from "./ollama.js";
 import { fetchWikipediaPlot } from "./wiki.js";
 import { transcribeMovie, whisperStatus } from "./transcribe.js";
 import { renderRecap } from "./render.js";
+import { checkRecap } from "./check-recap.js";
 import { allVoices, synthesize } from "./tts.js";
 import { modelList, startModelDownload } from "./models.js";
 import { PARLER_PAGE, parlerStatus, saveHfToken, startHfLogin, startParlerDownload } from "./parler.js";
@@ -403,6 +405,13 @@ app.post("/api/script/normalise", (req, res) => {
   res.json(normaliseScript(req.body.script, { movieDuration: req.body.movieDuration }));
 });
 
+// The script checked against the movie and its subtitles (times, movie moments, name cards).
+app.post("/api/script/check", (req, res) => {
+  if (!req.body?.script?.scenes) return res.status(400).json({ error: "No script." });
+  const script = normaliseScript(req.body.script, { movieDuration: req.body.movieDuration });
+  res.json(checkRecap(script, { movieDuration: req.body.movieDuration, cues: typeof req.body.srtText === "string" ? parseSrt(req.body.srtText) : [], kind: kindOf(req.body.style || "") }));
+});
+
 // ---------- render ----------
 // Only one render runs at a time: two renders share the voice worker and the CPU, so both
 // crawl, and a second click (or a reload, or another tab) used to start a duplicate.
@@ -418,7 +427,7 @@ app.post("/api/render", (req, res) => {
   const runId = `${new Date().toISOString().replace(/[:.]/g, "-")}`;
   const outDir = path.join(OUTPUTS, runId);
   const id = startJob("render", async (update) => {
-    const r = await renderRecap({ moviePath, script, config, outDir, update });
+    const r = await renderRecap({ moviePath, script, config, outDir, update, srtText: typeof req.body.srtText === "string" ? req.body.srtText : "" });
     return { ...r, base: `/files/${runId}/` };
   });
   activeRender = id;
