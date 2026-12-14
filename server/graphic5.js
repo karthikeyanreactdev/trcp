@@ -9,6 +9,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import os from "node:os";
 import { probe, run } from "./ffmpeg.js";
 import { track, onStop } from "./jobctx.js";
 import { parseSrt } from "./srt.js";
@@ -738,6 +739,54 @@ function speakerCrop(w, h, aspect, topShare) {
   return { w: even(w), h: ch, x: 0, y: evenOff(Math.min(h * topShare, h - ch)) };
 }
 
+// Where the speaker's face is, over time (scripts/facefocus5.py), so the split screen and the
+// corner inset keep the whole head in the picture: one answer per speaker's stretch (or every
+// 8 s when who speaks when isn't known). Saved next to the video, worked out once.
+const FACE_MODEL = path.join(os.homedir(), ".cache", "recap-faces", "face_detection_yunet_2023mar.onnx");
+async function faceTrack(p, dir, video, total, update) {
+  if (!fs.existsSync(FACE_MODEL)) return [];
+  const spk = p.graphicSource?.speakers || [];
+  const windows = spk.length ? spk.map((x) => [x.t0, x.t1]) : Array.from({ length: Math.ceil(total / 8) }, (_, i) => [i * 8, Math.min(total, i * 8 + 8)]);
+  const st = fs.statSync(video);
+  const cache = path.join(gdir(dir), `faces-${path.basename(video, ".mp4")}.json`);
+  const key = `${st.size}-${Math.round(st.mtimeMs)}-${JSON.stringify(windows)}`;
+  try { const c = JSON.parse(fs.readFileSync(cache, "utf8")); if (c.key === key) return c.track; } catch {}
+  update({ step: "Finding the speaker's face…" });
+  const found = await new Promise((resolve) => {
+    const pr = track(spawn(PY, [path.join(ROOT, "scripts", "facefocus5.py")], { stdio: ["pipe", "pipe", "pipe"] }));
+    let out = "";
+    pr.stdout.on("data", (d) => (out += d));
+    pr.on("error", () => resolve([]));
+    pr.on("close", () => { try { resolve(JSON.parse(out)); } catch { resolve([]); } });
+    pr.stdin.end(JSON.stringify({ video, model: FACE_MODEL, windows, step: windows.length > 60 ? 2 : 0.5 }));
+  });
+  const trackList = windows.map(([t0, t1], i) => ({ t0, t1, face: found[i] || null }));
+  // a stretch with no face found takes its neighbour's
+  for (let i = 0; i < trackList.length; i++) if (!trackList[i].face) trackList[i].face = trackList.slice(0, i).reverse().find((x) => x.face)?.face || trackList.slice(i + 1).find((x) => x.face)?.face || null;
+  fs.writeFileSync(cache, JSON.stringify({ key, track: trackList }));
+  return trackList;
+}
+
+// The crop (of size c.w x c.h in a w x h video) placed on a face: the face a little above the
+// middle, with room above the head, and inside the picture.
+function onFace(c, w, h, face) {
+  if (!face) return { x: c.x, y: c.y };
+  const fh = face.h * h, cy = face.y * h, cx = face.x * w;
+  const top = cy - fh / 2 - fh * 0.45; // the top of the head, plus a little room
+  let y = Math.min(cy - c.h * 0.42, top);
+  y = Math.max(0, Math.min(h - c.h, y));
+  const x = Math.max(0, Math.min(w - c.w, cx - c.w / 2));
+  return { x: evenOff(x), y: evenOff(y) };
+}
+
+// An ffmpeg crop position that follows the face: x / y change at each speaker's stretch.
+function followFace(c, w, h, faces) {
+  const at = faces.map((f) => ({ t: f.t0, ...onFace(c, w, h, f.face) }));
+  if (!at.length) return { x: String(c.x), y: String(c.y) };
+  const expr = (k) => [String(at[0][k]), ...at.slice(1).map((a, i) => (a[k] !== at[i][k] ? `${a[k] - at[i][k]}*gte(t\\,${a.t.toFixed(3)})` : null)).filter(Boolean)].join("+");
+  return { x: `'${expr("x")}'`, y: `'${expr("y")}'` };
+}
+
 // The speaker crop for "Your own": the biggest box of that shape, zoomed in, aimed at the focus.
 function pipCrop(w, h, aspect, zoom, fx, fy) {
   let bw = w, bh = w / aspect;
@@ -803,7 +852,8 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
     filter = `[0:v]null${scale}[v]`;
   } else if (layout === "inset") {
     const c = speakerCrop(info.width, info.height, 1, 0.05);
-    filter = `[1:v]crop=${c.w}:${c.h}:${c.x}:${c.y},scale=248:248,pad=256:256:4:4:white[s];[0:v][s]overlay=W-w-32:24:shortest=1${scale}[v]`;
+    const f = followFace(c, info.width, info.height, await faceTrack(p, dir, p.videoPath, total, update));
+    filter = `[1:v]crop=${c.w}:${c.h}:${f.x}:${f.y},scale=248:248,pad=256:256:4:4:white[s];[0:v][s]overlay=W-w-32:24:shortest=1${scale}[v]`;
   } else if (layout === "custom") {
     const pip = tidyPip(g.pip);
     const pw = even(1080 * pip.size), ph = even(pw / PIP_SHAPES[pip.shape]);
@@ -821,7 +871,8 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
       `overlay=${X}:${Y}:shortest=1,format=yuv420p${scale}[v]`;
   } else {
     const c = speakerCrop(info.width, info.height, 1080 / 960, 0.12);
-    filter = `[1:v]crop=${c.w}:${c.h}:${c.x}:${c.y},scale=1080:960,setsar=1[s];[s][0:v]vstack=inputs=2:shortest=1${scale}[v]`;
+    const f = followFace(c, info.width, info.height, await faceTrack(p, dir, p.videoPath, total, update));
+    filter = `[1:v]crop=${c.w}:${c.h}:${f.x}:${f.y},scale=1080:960,setsar=1[s];[s][0:v]vstack=inputs=2:shortest=1${scale}[v]`;
   }
   await run("ffmpeg", ["-y", "-v", "error", "-i", tmp, "-i", p.videoPath, ...extra, "-filter_complex", filter, "-map", "[v]", ...audio, ...enc, "-shortest", "-movflags", "+faststart", out]);
   [tmp, ...cleanup].forEach((f) => fs.rmSync(f, { force: true }));
@@ -900,6 +951,11 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
 
     // the speaker, as the layout places them
     let place = null, mask = null;
+    // Concat keeps one crop for the whole clip: aimed at the face of the longest stretch
+    const faceCrop = async (c) => {
+      const tr = (await faceTrack(p, dir, p.videoPath, total, update)).filter((x) => x.face).sort((a, b) => b.t1 - b.t0 - (a.t1 - a.t0));
+      return tr.length ? { ...c, ...onFace(c, info.width, info.height, tr[0].face) } : c;
+    };
     const boxOf = (pip) => {
       const pw = even(FW * pip.size), ph = even(pw / PIP_SHAPES[pip.shape]);
       return { x: Math.round((FW - pw) * pip.x), y: Math.round((FH - ph) * pip.y), w: pw, h: ph };
@@ -907,9 +963,9 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
     if (layout === "graphics") {
       await cc.call("clip_update", { path: folder, clipId: cv, patch: { opacity: 0 } }); // heard, not seen
     } else if (layout === "inset") {
-      place = placeIn(speakerCrop(info.width, info.height, 1, 0.05), info.width, info.height, { x: FW - 248 - 36, y: 28, w: 248, h: 248 });
+      place = placeIn(await faceCrop(speakerCrop(info.width, info.height, 1, 0.05)), info.width, info.height, { x: FW - 248 - 36, y: 28, w: 248, h: 248 });
     } else if (layout === "split") {
-      place = placeIn(speakerCrop(info.width, info.height, FW / 960, 0.12), info.width, info.height, { x: 0, y: 0, w: FW, h: 960 });
+      place = placeIn(await faceCrop(speakerCrop(info.width, info.height, FW / 960, 0.12)), info.width, info.height, { x: 0, y: 0, w: FW, h: 960 });
     } else if (layout === "cutout") {
       const cut = tidyCut(g.cut), box = boxOf(cut);
       place = placeIn(pipCrop(info.width, info.height, box.w / box.h, cut.zoom, cut.focusX, cut.focusY), info.width, info.height, box);
