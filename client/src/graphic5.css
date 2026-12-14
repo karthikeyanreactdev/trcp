@@ -148,3 +148,4 @@
 .g5list .g5render.click { cursor: pointer; }
 .g5list .g5render.click:hover:not(.on) { border-color: var(--line-strong); background: var(--card); }
 .g5list .g5render.click:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.g5list .g5render .iconbtn.playing { color: var(--accent); }

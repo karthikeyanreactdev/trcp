@@ -388,6 +388,7 @@ export default function App() {
           <Icon name="new" /> New project
         </button>
 
+        <div className="sidehead navhead"><span>Movie recap</span></div>
         <nav className="steps" aria-label="Steps">
           {STEPS.map((s) => {
             const st = stepState(s.id);
@@ -418,24 +419,23 @@ export default function App() {
           })}
         </nav>
 
-        <button className={`ghost modelsbtn chaptersbtn${mode === "chapters" ? " on" : ""}`} onClick={() => setMode(mode === "chapters" ? "recap" : "chapters")} title="Chapters, thumbnails and transcript for a full video">
-          <Icon name="list" /> Chapters
-        </button>
-        <button className={`ghost modelsbtn chaptersbtn${mode === "shorts" ? " on" : ""}`} onClick={() => setMode(mode === "shorts" ? "recap" : "shorts")} title="A vertical Short from a talk, pitch or interview: cards, speaker framing, captions, name straps">
-          <Icon name="phone" /> Shorts v2
-        </button>
-        <button className={`ghost modelsbtn chaptersbtn${mode === "shorts3" ? " on" : ""}`} onClick={() => setMode(mode === "shorts3" ? "recap" : "shorts3")} title="Shorts v2 plus: your Bold / Fresh / Insightful lines first (found in the subtitles, up to 20 s, with a flag top right), then the key-point scenes; every speaker named">
-          <Icon name="phone" /> Shorts v3
-        </button>
-        <button className={`ghost modelsbtn chaptersbtn${mode === "shorts4" ? " on" : ""}`} onClick={() => setMode(mode === "shorts4" ? "recap" : "shorts4")} title="Shorts v4: starts as a copy of v3, with its own projects">
-          <Icon name="phone" /> Shorts v4
-        </button>
-        <button className={`ghost modelsbtn chaptersbtn${mode === "shorts5" ? " on" : ""}`} onClick={() => setMode(mode === "shorts5" ? "recap" : "shorts5")} title="Shorts v5: a copy of v4, plus Graphic video (a talk turned into animated scenes: graphics only, corner inset or split screen)">
-          <Icon name="phone" /> Shorts v5
-        </button>
-        <button className="ghost modelsbtn" onClick={() => setModelsOpen(true)}>
-          <Icon name="download" /> Models
-        </button>
+        <div className="sidehead navhead"><span>Studios</span></div>
+        <nav className="sidenav" aria-label="Studios">
+          {[
+            ["chapters", "list", "Chapters", "Chapters, thumbnails and transcript for a full video"],
+            ["shorts", "phone", "Shorts v2", "A vertical Short from a talk, pitch or interview: cards, speaker framing, captions, name straps"],
+            ["shorts3", "phone", "Shorts v3", "Shorts v2 plus: your Bold / Fresh / Insightful lines first (found in the subtitles, up to 20 s, with a flag top right), then the key-point scenes; every speaker named"],
+            ["shorts4", "phone", "Shorts v4", "Shorts v4: starts as a copy of v3, with its own projects"],
+            ["shorts5", "phone", "Shorts v5", "Shorts v5: a copy of v4, plus Graphic video (a talk turned into animated scenes: graphics only, corner inset or split screen)"],
+          ].map(([m, ic, label, title]) => (
+            <button key={m} className={`navitem${mode === m ? " on" : ""}`} onClick={() => setMode(mode === m ? "recap" : m)} title={title} aria-current={mode === m ? "page" : undefined}>
+              <Icon name={ic} /> <span>{label}</span>
+            </button>
+          ))}
+          <button className="navitem" onClick={() => setModelsOpen(true)} title="Download and manage the AI models">
+            <Icon name="download" /> <span>Models</span>
+          </button>
+        </nav>
 
         <div className="sidehead">
           <span>Library</span>

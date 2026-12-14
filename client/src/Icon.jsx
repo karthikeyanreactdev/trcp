@@ -11,6 +11,7 @@ const PATHS = {
   plus: "M12 5v14M5 12h14",
   undo: "M9 14L4 9l5-5M4 9h11a5 5 0 010 10h-3",
   play: "M7 4l13 8-13 8z",
+  pause: "M7 4h3.5v16H7zM13.5 4H17v16h-3.5z",
   download: "M12 4v11M7 10l5 5 5-5M5 20h14",
   check: "M5 12l5 5 9-10",
   x: "M6 6l12 12M18 6L6 18",

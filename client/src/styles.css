@@ -1356,3 +1356,25 @@ video { background: #000; }
 /* light mode: white panels on an off-white desk, with a soft shadow instead of a hard line */
 :root:not([data-theme="dark"]) .card, :root:not([data-theme="dark"]) .s4 > .s4tabs { box-shadow: 0 1px 2px rgba(20, 20, 40, 0.06); }
 @media (prefers-color-scheme: dark) { :root:not([data-theme]) .card, :root:not([data-theme]) .s4 > .s4tabs { box-shadow: 0 1px 0 rgba(0, 0, 0, 0.35); } }
+
+/* Side bar: plain lists under small headings, like Resolve's media pool; the open one gets an orange edge. */
+.side { padding-top: 14px; }
+.newbtn { margin-top: 14px; }
+.sidehead.navhead { margin-top: 18px; margin-bottom: 4px; padding: 0; border: 0; }
+.sidehead.navhead span { font: 600 10.5px/1.4 var(--sans); letter-spacing: 0.08em; text-transform: uppercase; color: var(--faint); }
+.side .steps { margin: 0 !important; border-top: 0; }
+.side .stepbtn { border-bottom: 0; border-radius: 4px; margin: 1px 8px; width: auto; padding: 7px 10px; gap: 10px; }
+.side .stepbtn::before { left: 0; top: 6px; bottom: 6px; border-radius: 2px; }
+.side .stepbtn .dot { min-width: 18px; text-align: center; }
+.side .stepbtn.current { background: var(--card); }
+.sidenav { display: flex; flex-direction: column; gap: 1px; margin: 0 8px !important; }
+.navitem {
+  position: relative; display: flex; align-items: center; justify-content: flex-start; gap: 10px; width: 100%;
+  background: transparent; border: 0; border-radius: 4px; color: var(--muted); padding: 7px 10px; font-weight: 500; font-size: 13px; text-align: left;
+}
+.navitem .icon { color: var(--faint); }
+.navitem:hover:not(:disabled) { background: var(--card); color: var(--text); filter: none; }
+.navitem.on { background: var(--card); color: var(--text); }
+.navitem.on .icon { color: var(--accent); }
+.navitem.on::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px; border-radius: 2px; background: var(--accent); }
+.side .sidehead:not(.navhead) { margin-top: 20px; }
