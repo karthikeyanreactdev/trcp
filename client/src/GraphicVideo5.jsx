@@ -151,6 +151,11 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
     setG((cur) => ({ ...cur, source: { ...cur.source, items: cur.source.items.map((x) => (x.id === cid ? { ...x, on } : x)) } }));
     api.put(`/api/shorts5/${id}/graphic`, { clipsOff: off }).then((r) => setG((cur) => ({ ...cur, ...r, scenes: cur.scenes }))).catch((e) => setError(e.message));
   };
+  const setShow = (patch) => {
+    const show = { ...g.show, ...patch };
+    setG((cur) => ({ ...cur, show }));
+    save({ show });
+  };
   const setBookends = (patch) => {
     const bookends = { ...g.bookends, ...patch };
     setG((cur) => ({ ...cur, bookends }));
@@ -493,6 +498,14 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           <span className="hint">The preview is quick and small (540p, 15 fps). The final video is 1080×1920 at 30 fps.</span>
         </div>
         <div className="g5bookends">
+          <label className="row g5fx">
+            <input type="checkbox" checked={!!g.show?.speakers} disabled={locked} onChange={(e) => setShow({ speakers: e.target.checked })} />
+            <span><b>Speakers card</b> <span className="muted">— the speakers' photos and names on the event intro. Off: the intro shows just the event logo, date and session title.</span></span>
+          </label>
+          <label className="row g5fx">
+            <input type="checkbox" checked={g.show?.straps !== false} disabled={locked} onChange={(e) => setShow({ straps: e.target.checked })} />
+            <span><b>Name straps</b> <span className="muted">— who's speaking, at the bottom of a scene.</span></span>
+          </label>
           {[["opener", "Opener"], ["closer", "Closer"]].map(([k, name]) => {
             const t = g.bookendText?.[k] || {};
             return (

@@ -201,12 +201,13 @@ export function graphicView(p, dir) {
       items: shortClips(p).map((x, i) => ({ id: x.id, n: i + 1, start: Number(x.start), end: Number(x.end), length: +(x.parts?.length >= 2 ? x.parts.reduce((a, q) => a + q.end - q.start, 0) : x.end - x.start).toFixed(1), speaker: String(x.speaker || "").split(",")[0], note: x.note || x.text || "", on: !(g.clipsOff || []).includes(x.id) })),
       shorts: madeShorts(p, dir).map((r) => ({ id: r.id, title: r.title || "Short", duration: r.duration, aspect: r.aspect, createdAt: r.createdAt })), shortId: pickedShort(p, dir, g)?.id || "",
       url: src.kind === "short" ? `/shorts5-files/${p.id}/${src.short.file}` : src.kind === "clips" && fs.existsSync(path.join(gdir(dir), srcFile)) ? `/shorts5-files/${p.id}/graphic/${srcFile}` : "" },
-    bookends: tidyBookends(g.bookends), bookendText: bookendView(p, dir, g), stale: staleScenes(g, src) };
+    show: tidyShow(g.show), bookends: tidyBookends(g.bookends), bookendText: bookendView(p, dir, g), stale: staleScenes(g, src) };
 }
-export function setGraphic(p, dir, { scenes, layout, pip, cut, fx, source, shortId, bookends, clipsOff }) {
+export function setGraphic(p, dir, { scenes, layout, pip, cut, fx, source, shortId, bookends, clipsOff, show }) {
   const g = loadGraphic(dir);
   if (["whole", "clips", "short"].includes(source)) g.source = source;
   if (typeof shortId === "string") g.shortId = shortId;
+  if (show && typeof show === "object") g.show = tidyShow({ ...tidyShow(g.show), ...show });
   if (Array.isArray(clipsOff)) {
     const ids = new Set(shortClips(p).map((x) => x.id));
     const off = clipsOff.filter((id) => ids.has(id));
@@ -268,14 +269,19 @@ export function tidyScenes(raw, total) {
 }
 
 // What the renderer gets: only the fields a template uses, times inside the scene.
-function forRenderer(s, dir, photos) {
+// What is shown: the speakers card (the intro's photos and names; off unless switched on) and
+// the name straps (on unless switched off).
+export function tidyShow(v = {}) {
+  return { speakers: v.speakers === true, straps: v.straps !== false };
+}
+function forRenderer(s, dir, photos, show = tidyShow()) {
   const inside = (t) => (t == null ? undefined : Math.max(s.start + 0.3, Math.min(s.end - 0.8, t)));
   const items = s.items.map((it) => ({ text: it.text, title: it.text, sub: it.sub, note: it.sub, done: it.sub ? undefined : "Done", ok: it.ok, at: inside(it.at) }));
   const o = { type: s.type, start: s.start, end: s.end, kicker: s.kicker, title: s.title, sub: s.sub, items, count: s.count, result: s.result, center: s.center, value: s.value, prefix: s.prefix, suffix: s.suffix, label: s.label, highlight: s.highlight, footer: s.footer };
   if (s.type === "features") o.items = s.items.map((it) => ({ title: it.text, sub: it.sub, done: "Done", at: inside(it.at) }));
   if (s.type === "orbit") o.items = s.items.map((it) => it.text);
-  if (s.type === "session") o.items = s.items.map((it) => ({ text: it.text, sub: it.sub, photo: it.photo && fs.existsSync(path.join(dir, it.photo)) ? path.join(dir, it.photo) : "", at: inside(it.at) }));
-  if (s.speaker) {
+  if (s.type === "session") o.items = !show.speakers ? [] : s.items.map((it) => ({ text: it.text, sub: it.sub, photo: it.photo && fs.existsSync(path.join(dir, it.photo)) ? path.join(dir, it.photo) : "", at: inside(it.at) }));
+  if (s.speaker && show.straps) {
     const [name, ...rest] = s.speaker.split(",").map((x) => x.trim());
     o.speaker = { name, org: rest.length ? rest[rest.length - 1] : "", photo: photos[s.speaker] || "" };
   }
@@ -536,7 +542,7 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   await runPython(
     {
       out: tmp, duration: total, fps, mode: layout === "split" ? "half" : layout === "inset" ? "inset" : "full",
-      captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: g.scenes.map((s) => forRenderer(s, dir, photos)),
+      captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: g.scenes.map((s) => forRenderer(s, dir, photos, tidyShow(g.show))),
       crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
     },
     update, 0.02, 0.85
@@ -631,7 +637,7 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
   const half = layout === "split";
   const photos = await speakerPhotos(p, dir, g.scenes);
   update({ step: `Drawing ${g.scenes.length} scenes for Concat…`, progress: from });
-  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], logos: logosOf(p, dir), scenes: g.scenes.map((s) => forRenderer(s, dir, photos)), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
+  await runPython({ out: gfx, duration: total, fps: 30, mode: half ? "half" : layout === "inset" ? "inset" : "full", captions: [], logos: logosOf(p, dir), scenes: g.scenes.map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), crf: 16, preset: "medium" }, update, from, from + (to - from) * 0.85);
 
   // 2. the Concat project
   update({ step: "Building the Concat project…", progress: to - (to - from) * 0.1 });

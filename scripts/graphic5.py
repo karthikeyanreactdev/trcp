@@ -437,6 +437,19 @@ LOGOS = {}
 
 def sc_session(d, t, sc):
     s, e = sc["start"], sc["end"]; people = (sc.get("items") or [])[:6]
+    if not people:  # without the speakers: the logo, date and session title in the middle
+        y = 640
+        if LOGOS.get("event"):
+            paste_logo(d._image, LOGOS["event"], W // 2, y, 520, 150, prog(t, s, 0.6)); y += 170
+        kicker(d, t, s + 0.1, sc.get("kicker"), y, GOLD); y += 120
+        f, sz = fit(sc.get("title") or "", 80, 940, 3, "heavy", 40); lines = wrap(sc.get("title") or "", f, 940)[:3]
+        p = prog(t, s + 0.3, 0.7)
+        for i, line in enumerate(lines):
+            text_c(d, (W // 2, y + i * (sz + 12) + (1 - p) * 40), line, f, fade(WHITE, p))
+        if sc.get("sub"):
+            fs, _ = fit(sc["sub"], 36, 940, 1, "med", 20)
+            text_c(d, (W // 2, y + len(lines) * (sz + 12) + 60), sc["sub"], fs, fade(MUTED, prog(t, s + 0.9, 0.6)))
+        return
     if LOGOS.get("event"):
         paste_logo(d._image, LOGOS["event"], W // 2, 300, 460, 130, prog(t, s, 0.6))
         kicker(d, t, s + 0.1, sc.get("kicker"), 420, GOLD)
