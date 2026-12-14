@@ -99,6 +99,7 @@ export const DEFAULT_LOOK = {
   pickMode: "insights", // v5 Moments: "insights" (bold statements) or "summary" (the key points in order)
   pickSeconds: 45, // v5 Moments: about how long the Short should be
   quoteMax: 20, // v3: the Bold / Fresh / Insightful lines before the key-point scenes, at most this many seconds
+  wordTimes: true, // captions timed by Whisper's word times (also for clips in several parts)
   wholeSentences: true, // v4: a line or scene always ends after the last word of a complete sentence
   tighten: true, // v4: remove the pauses between words and sentences (jump cuts)
   silenceDb: 0, // v4: below this level (dB) the sound counts as silence; 0 = automatic (from the video)
@@ -754,9 +755,33 @@ export async function alignClip(p, sg, words, env, look) {
   };
   const sayTimed = multi ? null : (await timeByEar(p.videoPath, capWords, start, end)) || (await timeBySound(capWords, start, end, env, look, startsAt));
   if (sayTimed) sg = { ...sg, sayTimed };
+  // a clip in several parts: each part's words timed by the voice on their own
+  if (multi && !sg.captionText) {
+    const parts = sg.parts.map((x, k) => ({ ...x, ...(k === 0 ? { start } : {}), ...(k === sg.parts.length - 1 ? { end } : {}) }));
+    const timed = await timePartsByEar(p.videoPath, parts, words);
+    if (timed) sg = { ...sg, sayTimed: timed };
+  }
   const out = multi ? { ...sg, start, end, parts: sg.parts.map((x, k) => ({ ...x, ...(k === 0 ? { start } : {}), ...(k === sg.parts.length - 1 ? { end } : {}) })) } : { ...sg, start, end };
   return { sg: out, moved, heard: !!(w1 || w2), both: !!(w1 && w2), unsure: [...(w1 ? [] : ["start"]), ...(w2 ? [] : ["end"])], dropped: dropHeard };
 }
+// The words of each part (from the subtitles), timed where Whisper hears them in that part; null
+// when no part could be heard. A part that couldn't be heard keeps its subtitle times.
+export async function timePartsByEar(videoPath, parts, words) {
+  const mid = (w) => (w.start + w.end) / 2;
+  const out = [];
+  let heard = 0;
+  for (const x of parts) {
+    const inside = words.filter((w) => mid(w) >= x.start && mid(w) <= x.end);
+    if (!inside.length) continue;
+    const t = inside.length >= 2 ? await timeByEar(videoPath, inside.map((w) => w.text), x.start, x.end) : null;
+    if (t) {
+      heard += 1;
+      out.push(...t);
+    } else out.push(...inside.map((w) => ({ text: w.text, start: Math.max(x.start, w.start), end: Math.min(x.end, w.end) })));
+  }
+  return heard ? out : null;
+}
+
 // v4: reply words count only with their punctuation ("Right." / "Yeah," and not "right now");
 // the fillers at the very start of a scene count as they are ("You know, so ultimately…")
 const REPLY_WORDS = new Set(["right", "yeah", "yes", "yep", "okay", "ok", "absolutely", "exactly", "sure", "correct", "true", "indeed", "no", "now", "well"]);
@@ -1222,6 +1247,7 @@ export function tidyShort(short = {}, total = Infinity) {
   look.pickSeconds = Math.max(15, Math.min(180, Number(look.pickSeconds) || 45));
   look.quoteMax = Math.max(5, Math.min(30, Math.round((Number(look.quoteMax) || 20) / 5) * 5));
   look.wholeSentences = look.wholeSentences !== false;
+  look.wordTimes = look.wordTimes !== false;
   look.tighten = look.tighten !== false;
   look.silenceDb = Number(look.silenceDb) ? Math.max(-70, Math.min(-15, Math.round(Number(look.silenceDb)))) : 0;
   look.silenceMin = Math.max(0.05, Math.min(1.5, Number(look.silenceMin) || 0.15));
@@ -3400,6 +3426,22 @@ export async function renderShort(p, dir, update, opts = {}) {
   if (finished) update({ log: `Extended ${finished} scene(s) to finish the sentence.` });
   if (started) update({ log: `Started ${started} scene(s) earlier, at the start of the sentence.` });
   const segsHeard = await alignAll(segs0, "scene");
+  // captions timed by the voice also when the clip edges are left as they are (Full sentences off)
+  if (!subWords && look.wordTimes && cues.length) {
+    const ws = wordsOf(cues);
+    let n = 0;
+    const timeOne = async (sg) => {
+      if (sg.audio === "voice" || sg.captionText || sg.sayTimed) return sg;
+      const parts = sg.parts?.length >= 2 ? sg.parts : [{ start: sg.start, end: sg.end }];
+      const t = await timePartsByEar(p.videoPath, parts, ws);
+      if (t) n += 1;
+      return t ? { ...sg, sayTimed: t } : sg;
+    };
+    update({ step: "Timing the captions by the voice" });
+    for (let k = 0; k < quoteClips.length; k++) quoteClips[k] = await timeOne(quoteClips[k]);
+    for (let k = 0; k < segsHeard.length; k++) segsHeard[k] = await timeOne(segsHeard[k]);
+    if (n) update({ log: `Captions timed by the voice in ${n} clip(s).` });
+  }
   if (fixedEdges) update({ log: `Listened to the clip edges: moved ${fixedEdges} clip(s) to where the words are really said.` });
   if (heardNone) update({ log: `⚠ ${heardNone} clip(s) couldn't be checked by ear; the subtitle times are used.` });
   // v4: an edge still not found by ear may cut a word or run into the next sentence

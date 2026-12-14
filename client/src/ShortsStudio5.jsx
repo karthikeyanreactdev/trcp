@@ -681,6 +681,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
                   </div>
                 )}
                 <label className="check setmain"><input type="checkbox" checked={look.wholeSentences !== false} onChange={(e) => setLook("wholeSentences", e.target.checked)} /> <b>Full sentences</b> <span className="muted">never stop mid-sentence</span></label>
+                <label className="check setmain"><input type="checkbox" checked={look.wordTimes !== false} onChange={(e) => setLook("wordTimes", e.target.checked)} /> <b>Captions on the voice</b> <span className="muted">each word shown when it is said (Whisper)</span></label>
               </div>
               <div className="field setbox">
                 <label className="check setmain"><input type="checkbox" checked={look.captions} onChange={(e) => setLook("captions", e.target.checked)} /> <b>Captions</b> <span className="muted">what is said, as text on screen</span></label>
