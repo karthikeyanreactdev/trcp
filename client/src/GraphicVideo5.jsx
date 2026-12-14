@@ -34,7 +34,7 @@ const PIP_PRESETS = {
 
 // A live picture of "Your own": the phone frame with the speaker's video placed and cropped as
 // it will be in the video (same maths as the server's pipCrop).
-function PipPreview({ id, pip, cutout = false }) {
+function PipPreview({ id, pip, cutout = false, src = "" }) {
   const [nat, setNat] = useState(null);
   const PW = 216, PH = 384;
   const aspect = PIP_SHAPES[pip.shape]?.[1] || 1;
@@ -54,7 +54,7 @@ function PipPreview({ id, pip, cutout = false }) {
     <div className="g5pipphone" style={{ width: PW, height: PH }}>
       <span className="g5gfx"><i /><i /><i /></span>
       <div className={`g5pipbox${cutout ? " g5cutbox" : ""}`} style={{ left, top, width: bw, height: bh, borderRadius: cutout ? 0 : radius, outline: pip.border && !cutout ? "2px solid #fff" : "none" }}>
-        <video src={`/api/shorts5/${id}/video#t=20`} muted playsInline preload="metadata" style={vid || { width: "100%" }}
+        <video key={src || "whole"} src={`${src || `/api/shorts5/${id}/video`}#t=${src ? 5 : 20}`} muted playsInline preload="metadata" style={vid || { width: "100%" }}
           onLoadedMetadata={(e) => setNat({ w: e.target.videoWidth, h: e.target.videoHeight })}
           onMouseEnter={(e) => e.target.play().catch(() => {})} onMouseLeave={(e) => e.target.pause()} />
       </div>
@@ -132,6 +132,17 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
     setG((cur) => ({ ...cur, fx }));
     save({ fx });
   };
+  const setSource = async (source) => {
+    if (source === (g.source?.choice || "clips")) return;
+    if (g.scenes?.length && !confirm("The scenes are timed to the video they were planned for. Switch, and plan the scenes again?")) return;
+    try {
+      setError("");
+      const r = await api.put(`/api/shorts5/${id}/graphic`, { source });
+      setG((cur) => ({ ...cur, ...r }));
+    } catch (e) {
+      setError(e.message);
+    }
+  };
   const setLayout = (layout) => {
     setG((cur) => ({ ...cur, layout }));
     save({ layout });
@@ -192,7 +203,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
   const locked = !!busy || !!outerBusy;
   const upd = (i, patch) => setScenes(scenes.map((s, k) => (k === i ? { ...s, ...patch } : s)));
   const updItem = (i, j, patch) => upd(i, { items: scenes[i].items.map((it, k) => (k === j ? { ...it, ...patch } : it)) });
-  const end = (i) => (i < scenes.length - 1 ? scenes[i + 1].start : g.duration || p.duration);
+  const end = (i) => (i < scenes.length - 1 ? scenes[i + 1].start : g.source?.duration || g.duration || p.duration);
 
   return (
     <div className="g5">
@@ -202,6 +213,19 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           <span className="hint">The AI reads the transcript and turns each key point into an animated scene, timed to when it's said.</span>
         </div>
         {!p.transcript && <p className="hint warn">Add the transcript in step 1 (Source) first.</p>}
+        <div className="g5source">
+          <span className="lbl">Made from</span>
+          <div className="seg">
+            <button className={g.source?.choice !== "whole" ? "on" : ""} disabled={locked || !g.source?.clips} onClick={() => setSource("clips")}>
+              Your Short's clips{g.source?.clips ? ` (${g.source.clips} · ${Math.round(g.source.kind === "clips" ? g.source.duration : 0)} s)` : ""}
+            </button>
+            <button className={g.source?.choice === "whole" ? "on" : ""} disabled={locked} onClick={() => setSource("whole")}>The whole talk</button>
+          </div>
+          <span className="hint">{g.source?.clips
+            ? g.source.kind === "clips" ? "The clips you picked for the Short, cut clean from the talk (without the Short's cards and captions) and played back to back." : "Every minute of the talk."
+            : "Make the Short's clips first (Clips step) to make a Graphic video of just those; until then it uses the whole talk."}</span>
+        </div>
+        {g.stale && <p className="hint warn">These scenes were planned for {g.source?.kind === "clips" ? "the whole talk (or other clips)" : "the Short's clips"}. Plan the scenes again.</p>}
         {g.event ? (
           <div className="g5event">
             <Icon name="check" size={14} />
@@ -366,7 +390,7 @@ export function GraphicVideo5({ id, p, cfg, setCfg, engines, ollama, setError, s
           if (!pl) return null;
           return (
           <div className="g5pip">
-            <PipPreview id={id} pip={pl} cutout={key === "cut"} />
+            <PipPreview id={id} pip={pl} cutout={key === "cut"} src={g.source?.file ? g.base + g.source.file : ""} />
             <div className="g5pipctl">
               {key === "cut" && (
                 <p className={`hint${g.concatInstalled && g.concatModels?.cutout ? "" : " warn"}`}>

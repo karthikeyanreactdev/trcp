@@ -90,3 +90,11 @@
 .g5cutbox video { opacity: .85; }
 .g5fx { align-items: flex-start; gap: 8px; margin: 4px 0 10px; }
 .g5fx input { width: auto; margin-top: 3px; }
+
+.g5source { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 10px 0; }
+.g5source .lbl { font-weight: 600; }
+.g5source .seg { display: inline-flex; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+.g5source .seg button { border: 0; border-radius: 0; background: transparent; color: inherit; padding: 6px 12px; }
+.g5source .seg button + button { border-left: 1px solid var(--line); }
+.g5source .seg button.on { background: var(--accent); color: #fff; }
+.g5source .hint { flex-basis: 100%; margin: 0; }

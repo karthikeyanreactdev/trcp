@@ -64,20 +64,83 @@ function saveGraphic(dir, g) {
   fs.writeFileSync(gfile(dir), JSON.stringify(g, null, 2));
   return g;
 }
+// Which video the Graphic video is made from. "clips" (the default when the Short has clips): the
+// Short's lines and clips, cut clean from the talk (no cards, captions or straps of the Short) and
+// played back to back, with the transcript moved to match. "whole": the whole talk.
+function clipRanges(p) {
+  const sh = p.short || {};
+  return [...(sh.quotes || []), ...(sh.segments || [])]
+    .flatMap((x) => (x.parts?.length >= 2 ? x.parts : [{ start: x.start, end: x.end }]))
+    .map((r) => ({ start: Number(r.start), end: Number(r.end) }))
+    .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start + 0.2);
+}
+export function sourceInfo(p, g) {
+  const ranges = clipRanges(p);
+  const kind = g.source !== "whole" && ranges.length ? "clips" : "whole";
+  if (kind === "whole") return { kind, key: "whole", duration: p.duration, clips: ranges.length };
+  const key = `clips-${crypto.createHash("sha1").update(JSON.stringify(ranges)).digest("hex").slice(0, 10)}`;
+  return { kind, key, ranges, duration: +ranges.reduce((a, r) => a + r.end - r.start, 0).toFixed(3), clips: ranges.length };
+}
+const srtTime = (t) => {
+  const ms = Math.max(0, Math.round(t * 1000));
+  const z = (n, l = 2) => String(n).padStart(l, "0");
+  return `${z(Math.floor(ms / 3600000))}:${z(Math.floor(ms / 60000) % 60)}:${z(Math.floor(ms / 1000) % 60)},${z(ms % 1000, 3)}`;
+};
+// The project as seen from the chosen source: videoPath, srtText and duration of the clips video.
+export async function withSource(p, dir, update = () => {}) {
+  const src = sourceInfo(p, loadGraphic(dir));
+  if (src.kind === "whole") return { ...p, graphicSource: src };
+  if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
+  const out = path.join(gdir(dir), `source-${src.key}.mp4`);
+  if (!fs.existsSync(out)) {
+    update({ step: `Cutting the Short's ${src.clips} clips from the talk`, log: `Graphic video uses the Short's ${src.clips} clips (${src.duration.toFixed(1)} s), not the whole talk.` });
+    fs.mkdirSync(gdir(dir), { recursive: true });
+    for (const f of fs.readdirSync(gdir(dir))) if (/^source-.*\.mp4$/.test(f)) fs.rmSync(path.join(gdir(dir), f), { force: true });
+    const info = await probe(p.videoPath);
+    const hasAudio = info.hasAudio !== false;
+    const ins = src.ranges.flatMap((r) => ["-ss", r.start.toFixed(3), "-t", (r.end - r.start).toFixed(3), "-i", p.videoPath]);
+    const n = src.ranges.length;
+    const norm = src.ranges.map((_, i) => `[${i}:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[v${i}];` + (hasAudio ? `[${i}:a]aresample=48000,asetpts=PTS-STARTPTS[a${i}];` : "")).join("");
+    const cat = src.ranges.map((_, i) => `[v${i}]` + (hasAudio ? `[a${i}]` : "")).join("") + `concat=n=${n}:v=1:a=${hasAudio ? 1 : 0}[v]` + (hasAudio ? "[a]" : "");
+    const tmp = `${out}.part.mp4`;
+    await run("ffmpeg", ["-y", "-v", "error", ...ins, "-filter_complex", norm + cat, "-map", "[v]", ...(hasAudio ? ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] : []), "-c:v", "libx264", "-crf", "16", "-preset", "veryfast", "-movflags", "+faststart", tmp]);
+    fs.renameSync(tmp, out);
+  }
+  // the transcript, moved onto the clips' timeline
+  const cues = parseSrt(p.srtText || "");
+  const moved = [];
+  let at = 0;
+  for (const r of src.ranges) {
+    for (const c of cues) {
+      const a = Math.max(c.start, r.start), b = Math.min(c.end, r.end);
+      if (b - a > 0.15) moved.push({ start: at + a - r.start, end: at + b - r.start, text: c.text });
+    }
+    at += r.end - r.start;
+  }
+  const srtText = moved.map((c, i) => `${i + 1}\n${srtTime(c.start)} --> ${srtTime(c.end)}\n${c.text}\n`).join("\n");
+  return { ...p, videoPath: out, srtText, duration: src.duration, graphicSource: src };
+}
+// scenes planned for another source (the whole talk, or older clips) don't fit this one
+const staleScenes = (g, src) => !!g.scenes?.length && (g.plannedFor || "whole") !== src.key;
+
 export function graphicView(p, dir) {
   const g = loadGraphic(dir);
+  const src = sourceInfo(p, g);
+  const srcFile = `source-${src.key}.mp4`;
   const ag = p.agenda;
   const event = ag?.session
     ? { title: ag.event?.title || "", session: ag.session.title, dateline: dateline(ag), stage: [ag.session.stage, ag.session.hall].filter(Boolean).join(", "), people: (ag.session.people || []).map(rosterLine) }
     : null;
-  return { ...g, pip: tidyPip(g.pip), cut: tidyCut(g.cut), fx: { voice: !!g.fx?.voice }, needsConcat: needsConcat(g), concatModels: concatModels(), event, concatInstalled: !!concatBin(), concat: (g.concat || []).filter((c) => fs.existsSync(c.folder)), renders: (g.renders || []).filter((r) => fs.existsSync(path.join(gdir(dir), r.file))), base: `/shorts5-files/${p.id}/graphic/` };
+  return { ...g, pip: tidyPip(g.pip), cut: tidyCut(g.cut), fx: { voice: !!g.fx?.voice }, needsConcat: needsConcat(g), concatModels: concatModels(), event, concatInstalled: !!concatBin(), concat: (g.concat || []).filter((c) => fs.existsSync(c.folder)), renders: (g.renders || []).filter((r) => fs.existsSync(path.join(gdir(dir), r.file))), base: `/shorts5-files/${p.id}/graphic/`,
+    source: { kind: src.kind, choice: g.source === "whole" ? "whole" : "clips", clips: src.clips, duration: src.duration, file: src.kind === "clips" && fs.existsSync(path.join(gdir(dir), srcFile)) ? srcFile : "" }, stale: staleScenes(g, src) };
 }
-export function setGraphic(p, dir, { scenes, layout, pip, cut, fx }) {
+export function setGraphic(p, dir, { scenes, layout, pip, cut, fx, source }) {
   const g = loadGraphic(dir);
+  if (source === "whole" || source === "clips") g.source = source;
   if (pip && typeof pip === "object") g.pip = tidyPip(pip);
   if (cut && typeof cut === "object") g.cut = tidyCut(cut);
   if (fx && typeof fx === "object") g.fx = { voice: !!fx.voice };
-  if (Array.isArray(scenes)) g.scenes = tidyScenes(scenes, p.duration);
+  if (Array.isArray(scenes)) g.scenes = tidyScenes(scenes, sourceInfo(p, g).duration);
   if (layout && LAYOUTS[layout]) g.layout = layout;
   saveGraphic(dir, g);
   return graphicView(p, dir);
@@ -264,6 +327,7 @@ async function speakerPhotos(p, dir, scenes) {
 
 // Puts the event intro first (or refreshes it) from the event data, keeping the other scenes.
 export async function addSessionScene(p, dir) {
+  p = { ...p, duration: sourceInfo(p, loadGraphic(dir)).duration };
   if (!p.agenda?.session?.people?.length) throw new Error("Pick this video's session from the event data first (Source tab).");
   const g = loadGraphic(dir);
   g.scenes = tidyScenes([await sessionScene(p, dir), ...withIntroRoom(g.scenes || [])], p.duration);
@@ -272,6 +336,7 @@ export async function addSessionScene(p, dir) {
 }
 
 export async function planScenes(p, dir, ai, update) {
+  p = await withSource(p, dir, update);
   const cues = parseSrt(p.srtText || "");
   if (cues.length < 2) throw new Error("This project has no transcript yet. Add or make one in Source first.");
   const lines = cues.map((c) => `[${c.start.toFixed(1)}-${c.end.toFixed(1)}] ${c.text}`).join("\n");
@@ -311,6 +376,7 @@ Answer with JSON only: {"scenes": [{"type": "hero", "start": 0, "kicker": "...",
   }
   const g = loadGraphic(dir);
   g.scenes = scenes;
+  g.plannedFor = p.graphicSource.key;
   saveGraphic(dir, g);
   update({ step: `${scenes.length} scenes planned`, progress: 1 });
   return graphicView(p, dir);
@@ -373,9 +439,11 @@ draw(pw + 2 * b, ph + 2 * b, (255, 255, 255, 255), "RGBA").save(ef)
 
 export async function renderGraphic(p, dir, { layout = "split", preview = false } = {}, update) {
   if (!LAYOUTS[layout]) throw new Error("Pick a layout.");
-  if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
   const g = loadGraphic(dir);
   if (!g.scenes?.length) throw new Error("Plan the scenes first.");
+  checkFresh(p, g);
+  p = await withSource(p, dir, update);
+  if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
   g.layout = layout;
   if (needsConcat(g)) return renderWithConcat(p, dir, g, { preview }, update);
   const info = await probe(p.videoPath);
@@ -548,8 +616,15 @@ async function buildConcatProject(p, dir, g, update, { tag = "", from = 0.03, to
   return { id, layout, folder, gfx };
 }
 
+function checkFresh(p, g) {
+  const src = sourceInfo(p, g);
+  if (staleScenes(g, src)) throw new Error(src.kind === "clips" ? "The scenes were planned for the whole talk (or other clips). Plan the scenes again for the Short's clips." : "The scenes were planned for the Short's clips. Plan the scenes again for the whole talk.");
+}
 export async function exportToConcat(p, dir, update) {
   const g = loadGraphic(dir);
+  if (!g.scenes?.length) throw new Error("Plan the scenes first.");
+  checkFresh(p, g);
+  p = await withSource(p, dir, update);
   const { id, layout, folder } = await buildConcatProject(p, dir, g, update);
   const fresh = loadGraphic(dir);
   fresh.concat = [{ id, layout, folder, createdAt: new Date().toISOString() }, ...(fresh.concat || [])];

@@ -158,7 +158,7 @@ export function mountShorts5(app, { root, jobs, startJob, chapterRoute, cardTemp
   // out with the speaker: graphics only, a corner inset or a split screen. Kept in <project>/graphic/.
   app.get(`${B}/:id/graphic`, chapterRoute((req) => {
     const p = store.load(req.params.id);
-    return { ...graphicView(p, store.dirOf(p.id)), layouts: LAYOUTS, types: SCENE_TYPES, duration: p.duration };
+    { const v = graphicView(p, store.dirOf(p.id)); return { ...v, layouts: LAYOUTS, types: SCENE_TYPES, duration: v.source.duration }; }
   }));
   app.put(`${B}/:id/graphic`, chapterRoute((req) => {
     const p = store.load(req.params.id);
