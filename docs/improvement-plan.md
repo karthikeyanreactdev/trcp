@@ -63,3 +63,22 @@ Ordered by value for the SFF short videos.
 Keep ClipForge's stack. Our modules come over as Python scripts in `scripts/` (the pattern it already uses for faces, voices, music), called from Node with JSON in / JSON out, caches under `workspace/`. One feature per commit, each behind a look setting with the current behaviour as fallback.
 
 Suggested order: 1 (loudness) → 8 (SRT offset) → 3 + 2 (word times, quote check) → 5 (cache analysis) → 4 (reframe) → 7 (beat cuts) → 9, 10.
+
+## Done on `improve/from-short-video` (2026-12-14)
+
+| Commit | What | Checked by |
+|---|---|---|
+| Hygiene | API on 127.0.0.1 only, 403 for other Host/Origin; request numbers/enums clamped (`server/safe.js`, `tidyRenderConfig`); asset paths cleaned (no `..`); upload limits; ffmpeg/whisper spawns tracked so Stop kills them; silence cache keyed with mtime; one JSON-reply parser; whisper DTW preset from the model file; 16:9 Graphic opener/closer drawn wide; `blankScene` key; a second Shorts job of another kind gets a 409 instead of running twice; `ffmpeg-full` (libass) found automatically (`server/env.js`) | unit tests, e2e render |
+| Loudness (gap 1) | every speaker brought to −16 LUFS, music 10 LU under, two-pass linear loudnorm to −14 LUFS / −1 dBTP for movie recaps, Shorts v5 and Graphic video (`server/loudness.js`); look: Loudness, "Same level for every speaker" | e2e: −16.1 → −14.0 LUFS, peak −2.7 → −1.0, same render time |
+| Quote check (gap 2) | the AI quotes each moment's first words; a time that doesn't hold them moves to where they are said, a quote found nowhere is flagged | unit tests, real claude-cli draft |
+| Subtitle timing (gap 8) | subtitles from a file checked against the speech once (Silero VAD via whisper.cpp, else loudness envelope) and shifted when all three thirds agree (`server/sync.js`, `POST /check-sync`) | 31-min SFF panel: +7.3 / −42.6 / +77.6 s found exactly in 7 s; another talk's subtitles rejected |
+| Saved analysis (gap 5) | faces, voices, shot cuts saved per video + question + script (`server/analysis-cache.js`) | second render of the same project: 151 s → 33 s |
+| Calm camera (gap 4, part) | 9:16 crop holds within 5%, eases 0.8 s, cuts to far seats (`server/calm.js`, look.calmCamera); Graphic face follow eases small moves | unit tests, frame strips |
+| Beat start (gap 7, part) | music bed starts where its beats fall on the most cuts (`scripts/beats.py`, numpy only; look.beatSync) | exact tempo on the four synthesised beds; 2 of 3 cuts on a beat in the e2e Short |
+
+Tests: `npm test` (30 unit tests), `tests/e2e-shorts5.mjs`, `e2e-sync.mjs`, `e2e-draft.mjs` (need a test video; see each file's header).
+Needs on the Mac: `brew install ffmpeg-full whisper-cpp tesseract` (plain Homebrew ffmpeg has no libass, so Shorts captions fail).
+
+**Still to port:** real Whisper word times per bite (gap 3), seat finding / face-ID pinning / PTZ split (rest of gap 4),
+one-encode clip cache (6), segment lengths stretched to land every cut on a beat (rest of 7), 16:9 director (9), flair (10),
+movie-recap validator and cards (11), jobs from disk (12). Duplicate shorts4/5 code left alone (owner's call).
