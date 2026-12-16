@@ -14,7 +14,7 @@ export async function startServer({ port = 5300 + Math.floor(Math.random() * 400
   if (keep) fs.mkdirSync(keep, { recursive: true });
   const workspace = keep || fs.mkdtempSync(path.join(os.tmpdir(), "clipforge-test-"));
   const proc = spawn(process.execPath, [path.join(ROOT, "server", "index.js")], {
-    env: { ...process.env, API_PORT: String(port), WORKSPACE_DIR: workspace, ...env },
+    env: { ...process.env, API_PORT: String(port), WORKSPACE_DIR: workspace, AUTH: "off", ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let log = "";

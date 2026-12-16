@@ -29,6 +29,7 @@ import { mountShorts4 } from "./shorts4-routes.js";
 import { mountShorts5 } from "./shorts5-routes.js";
 import { createTemplateStore } from "./card-templates.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
+import { createGftnAuth } from "./gftn-auth.js";
 import { ENGINES, availableEngines, runCli } from "./cli.js";
 import { jobCtx, newCtx, stopCtx, STOPPED } from "./jobctx.js";
 import { localOnly } from "./safe.js";
@@ -47,6 +48,10 @@ const app = express();
 // Only this computer, and only this app's own pages: the API reads and writes local files.
 app.use(localOnly);
 app.use(express.json({ limit: "20mb" }));
+// Sign-in with a GFTN account: every /api call and media file needs a session (AUTH=off skips it).
+const gftnAuth = createGftnAuth({ workspace: WORKSPACE });
+gftnAuth.mount(app);
+app.use(gftnAuth.guard);
 
 // ---------- jobs (in memory, kept on disk across restarts) ----------
 const jobs = new Map();

@@ -1378,3 +1378,26 @@ video { background: #000; }
 .navitem.on .icon { color: var(--accent); }
 .navitem.on::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 3px; border-radius: 2px; background: var(--accent); }
 .side .sidehead:not(.navhead) { margin-top: 20px; }
+
+/* ---------- Sign in (GFTN account) ---------- */
+.authpage { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--bg); color: var(--text); }
+.authcard {
+  width: 100%; max-width: 380px; display: flex; flex-direction: column; gap: 14px;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 28px 26px;
+}
+.authcard .brand { margin-bottom: 6px; }
+.authcard h1 { font-size: 22px; margin: 0; }
+.authsub { margin: -8px 0 4px; color: var(--muted); font-size: 14px; }
+.authhint { font-size: 12px; color: var(--err); }
+.authmsg { margin: 0; font-size: 13px; }
+.authmsg.err { color: var(--err); background: var(--err-bg); padding: 8px 10px; border-radius: var(--r); }
+.pwrow { display: flex; gap: 6px; }
+.pwrow input { flex: 1; }
+.turnstile { display: flex; flex-direction: column; gap: 6px; }
+.turnstile iframe { width: 100%; height: 72px; border: 0; background: transparent; color-scheme: normal; }
+.authcard button[type="submit"] { width: 100%; }
+.accountrow {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 12.5px; color: var(--muted); margin: 0 0 10px;
+}
+.accountrow span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

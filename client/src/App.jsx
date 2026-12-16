@@ -10,6 +10,7 @@ import { ShortsStudio3 } from "./ShortsStudio3.jsx";
 import { ShortsStudio4 } from "./ShortsStudio4.jsx";
 import { ShortsStudio5 } from "./ShortsStudio5.jsx";
 import { LanguagePicker } from "./LanguagePicker.jsx";
+import { AccountRow } from "./SignIn.jsx";
 
 export const WPS = 1.6; // Tamil words spoken per second at normal speed (estimate)
 export const wpsFor = (langStyle) => (langStyle === "english" ? 2.4 : WPS); // English is faster in words
@@ -384,6 +385,7 @@ export default function App() {
           </div>
           <ThemeSwitch />
         </div>
+        <AccountRow />
         <button className="ghost newbtn" onClick={newProject} disabled={!!busy}>
           <Icon name="new" /> New project
         </button>
