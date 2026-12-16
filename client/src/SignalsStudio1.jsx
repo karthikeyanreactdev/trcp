@@ -419,9 +419,11 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const previewStrap = (lk) => api.post(`/api/signals1/${id}/strap-preview`, { look: lk }).then((r) => ({ url: `${p.base}${r.path}?v=${r.at}`, speaker: r.speaker }));
   const cardProps = { now, upload, assetUrl, frameUrl, templates, tplActions, applyTemplate, checkRender: previewCard };
 
+  // a Short needs a clip, or a shown line that was found in the subtitles (lines alone are enough)
+  const canMake = short.segments.length > 0 || ((short.quotes || []).some((q) => q.text && !q.off) && linesInfo.ranges?.length > 0);
   const tabs = [
     ["source", "Source", p.transcript ? "transcript ready" : "add the transcript"],
-    ["moments", "Moments", `${short.segments.length} clip${short.segments.length === 1 ? "" : "s"} · ${fmt(total)}`],
+    ["moments", "Moments", `${linesInfo.ranges?.length ? `${linesInfo.ranges.length} line${linesInfo.ranges.length === 1 ? "" : "s"} · ` : ""}${short.segments.length} clip${short.segments.length === 1 ? "" : "s"} · ${fmt(total)}`],
     ["style", "Style", `${look.aspect || "9:16"} · captions ${look.captions ? "on" : "off"}`],
     ["make", "Make", p.renders?.length ? `${p.renders.length} Short${p.renders.length === 1 ? "" : "s"} made` : "not made yet"],
     ["graphic", "Graphic video", "talk → animated scenes"],
@@ -435,7 +437,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
         <span className={`savestate ${saved}`}>{saved === "saving" ? "Saving…" : saved === "error" ? "Not saved" : "Saved on this Mac"}</span>
         <span className="grow" />
         <button className="iconbtn danger" onClick={removeProject} disabled={!!busy} title="Delete this project" aria-label="Delete this project"><Icon name="trash" /></button>
-        <button className="s4make" onClick={render} disabled={!!busy || !short.segments.length || !p.videoOk} title={short.segments.length ? "Check the starts, ends and captions, then make the Short" : "Add at least one clip first"}>
+        <button className="s4make" onClick={render} disabled={!!busy || !canMake || !p.videoOk} title={!p.videoOk ? "The video file is missing" : canMake ? "Check the starts, ends and captions, then make the Short" : "Add a clip, or show a line that is found in the subtitles, first"}>
           <Icon name="play" /> {busy === "check-edges" ? "Checking…" : busy === "render" ? "Making…" : p.renders?.length ? "Make again" : "Make the Short"}
         </button>
       </div>
@@ -621,7 +623,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
             />
           )}
 
-          <Graphics setShort={setShort}
+          <Graphics canMake={canMake} setShort={setShort}
             id={id} p={p} short={short} look={look} setLook={setLook} upload={upload} assetUrl={assetUrl} flush={flush}
             busy={busy} job={job}
             fillAI={async () => {
@@ -874,7 +876,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
             </div>
           </section>
           <div className="s4next">
-            <button className="sm" onClick={render} disabled={!!busy || !short.segments.length || !p.videoOk}>Next: make the Short →</button>
+            <button className="sm" onClick={render} disabled={!!busy || !canMake || !p.videoOk}>Next: make the Short →</button>
           </div>
           </div>
         </div>
@@ -907,7 +909,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
           );
         })()}
         <div className="row wrap">
-          <button onClick={render} disabled={!!busy || !short.segments.length || !p.videoOk}>
+          <button onClick={render} disabled={!!busy || !canMake || !p.videoOk}>
             <Icon name="play" /> {busy === "check-edges" ? "Checking starts, ends & captions…" : busy === "render" ? "Making the Short…" : (look.makeAspects?.length > 1 ? `Make ${look.makeAspects.length} videos` : p.renders?.length ? "Make the Short again" : "Make the Short")}
           </button>
           {(busy === "render" || busy === "check-edges") && job?.id && (
@@ -915,7 +917,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
               <Icon name="x" /> {stopping || job.step === "Stopping…" ? "Stopping…" : "Stop rendering"}
             </button>
           )}
-          {!short.segments.length && <span className="hint">Add at least one clip first.</span>}
+          {!canMake && <span className="hint">Add a clip, or show a line that is found in the subtitles, first.</span>}
         </div>
         {(busy === "render" || busy === "check-edges") && job && <JobStatus job={job} />}
         {preFix && (
@@ -2282,7 +2284,7 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
 
 const MOODS = { upbeat: "Upbeat (light beat)", news: "Newsroom pulse", corporate: "Corporate (soft piano)", calm: "Calm (no drums)" };
 const LOGO_ANIMS = [["auto", "Style's own"], ["wipe", "Line wipe"], ["pop", "Pop"], ["slide", "Slide in"], ["rise", "Rise"], ["fade", "Fade"]];
-function Graphics({ id, p, short, setShort, look, setLook, upload, assetUrl, flush, busy, job, fillAI }) {
+function Graphics({ id, p, canMake, short, setShort, look, setLook, upload, assetUrl, flush, busy, job, fillAI }) {
   const [styles, setStyles] = useState([]);
   const [library, setLibrary] = useState([]);
   useEffect(() => {
@@ -2321,7 +2323,7 @@ function Graphics({ id, p, short, setShort, look, setLook, upload, assetUrl, flu
           <button className="ghost sm" onClick={fillAI} disabled={!!busy || !p.transcript} title="The AI writes the opener headline, dateline, event, label, ticker and closer from the transcript (with the AI picked in step 2)">
             <Icon name="sparkle" /> {busy === "graphics" ? "Writing…" : "Fill in text with AI"}
           </button>
-          <button className="ghost sm" onClick={preview} disabled={pv.state === "busy" || !short.segments.length}>
+          <button className="ghost sm" onClick={preview} disabled={pv.state === "busy" || !canMake} title={canMake ? "A short clip of the opener, the first scene or line, and the closer" : "Add a clip, or show a line that is found in the subtitles, first"}>
             {pv.state === "busy" ? "Making preview…" : "Preview this style"}
           </button>
         </span>

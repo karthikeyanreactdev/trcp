@@ -4168,8 +4168,10 @@ export async function previewStrap(p, dir, rawLook) {
 // first few seconds of the first clip and the closer, then three stills side by side.
 export async function previewStyle(p, dir, look) {
   const short = tidyShort({ ...p.short, look: { ...(p.short?.look || {}), ...look, resolution: 720 } }, p.duration);
-  const seg = short.segments[0];
-  if (!seg) throw new Error("Add a clip first: the preview uses the first one.");
+  // the first clip; with lines only, the first line that plays
+  const line = short.segments.length ? null : placeQuotes(short.quotes, p.srtText ? parseSrt(p.srtText) : [], short.look.quoteMax, short.look, cachedSilence(p)).quotes.find((q) => q.use);
+  const seg = short.segments[0] || (line && segment({ id: line.id, start: line.start, end: line.end, parts: line.parts, speaker: line.speaker, focus: line.focus }, p.duration));
+  if (!seg) throw new Error("Add a clip, or show a line that is found in the subtitles, first: the preview uses the first one.");
   const st = resolveStyle(short.look);
   const clip = { ...seg, end: Math.min(seg.parts?.[0]?.end || seg.end, seg.start + 5), parts: [], audio: "clip", voiceText: "" };
   const outDir = path.join(dir, "previews", `style-${Date.now()}`);
