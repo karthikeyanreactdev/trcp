@@ -7,9 +7,13 @@
 // once GFTN's /users/profile answers it; that answer is remembered until the token's own `exp`
 // (re-checked every 10 min at most), so GFTN is not asked on every request.
 //
-// Settings (environment):
-//   GFTN_AUTH_URL        auth service origin (default dev: https://devauth.gftn.ai)
-//   GFTN_LIVE_API_URL    live-api origin: events, agenda, replays, Signals (default dev)
+// Settings (environment, or .env.local in the project folder):
+//   GFTN_ENV             dev (default) or live: which GFTN servers to use (SERVERS below). Live also
+//                        needs its own GFTN_DATA_API_KEY, and TURNSTILE_PAGE_URL for email sign-in
+//   GFTN_AUTH_URL        auth service origin: sign-in and profile (live-api has no sign-in)
+//   GFTN_LIVE_API_URL    live-api origin: events, agenda, Signals
+//   GFTN_API_URL         files origin: replay videos and subtitles
+//   GFTN_DATA_API_KEY    the events API key (dev's is built in; live refuses it)
 //   TURNSTILE_PAGE_URL   hosted Turnstile page the sign-in form embeds (default dev web app's)
 //   TURNSTILE_SITE_KEY   optional; the hosted page has the GFTN key built in
 //   AUTH=off             no sign-in at all (the tests use this)
@@ -20,34 +24,53 @@ const RECHECK_MS = 10 * 60 * 1000;
 
 const origin = (v, def) => String(v || def).replace(/\/+$/, "");
 
+const SERVERS = {
+  dev: {
+    auth: "https://devauth.gftn.ai",
+    live: "https://devliveapi.gftn.ai",
+    api: "https://devapi.gftn.ai",
+    key: "ASDfghLKJASDfghLKJ", // public client config (the web app ships it in its bundle as well)
+    turnstile: "https://devmy.gftn.ai/turnstile.html",
+    direct: true, // accepts browser calls from localhost (CORS); live refuses them
+  },
+  live: { auth: "https://auth.gftn.ai", live: "https://liveapi.gftn.ai", api: "https://api.gftn.ai", key: "", turnstile: "" },
+};
+
 export function authConfig(env = process.env) {
-  const auth = origin(env.GFTN_AUTH_URL, "https://devauth.gftn.ai");
+  const name = String(env.GFTN_ENV || "dev").toLowerCase();
+  const def = SERVERS[name];
+  if (!def) throw new Error(`GFTN_ENV must be dev or live, not "${env.GFTN_ENV}".`);
+  const auth = origin(env.GFTN_AUTH_URL, def.auth);
   return {
+    env: name,
     required: String(env.AUTH || "").toLowerCase() !== "off",
-    // GFTN's own hosts (this server calls them; the browser goes through /gftn/<name>/…)
+    // GFTN's own hosts. The browser calls them itself when `direct`, else through /gftn/<name>/…
+    direct: !!def.direct,
     hosts: {
       auth,
-      live: origin(env.GFTN_LIVE_API_URL, "https://devliveapi.gftn.ai"),
-      api: origin(env.GFTN_API_URL, "https://devapi.gftn.ai"),
+      live: origin(env.GFTN_LIVE_API_URL, def.live),
+      api: origin(env.GFTN_API_URL, def.api),
     },
     usersBase: `${auth}/api/users`,
-    // the events API key: public client config (the web app ships it in its bundle as well)
-    dataApiKey: env.GFTN_DATA_API_KEY || "ASDfghLKJASDfghLKJ",
+    dataApiKey: env.GFTN_DATA_API_KEY || def.key,
     source: "mygftn",
-    turnstilePageUrl: env.TURNSTILE_PAGE_URL ?? "https://devmy.gftn.ai/turnstile.html",
+    turnstilePageUrl: env.TURNSTILE_PAGE_URL ?? def.turnstile,
     turnstileSiteKey: env.TURNSTILE_SITE_KEY || "",
   };
 }
 
-// What the browser is told. GFTN's APIs only allow a few browser origins (CORS), so the browser
-// calls them through this server's /gftn/<name>/ pass-through, with its own token.
+// What the browser is told. On dev it calls GFTN's own addresses. GFTN's live servers refuse
+// browser calls from localhost (CORS), so there it goes through this server's /gftn/<name>/
+// pass-through. Either way with its own token.
 export function publicConfig(cfg) {
+  const base = (name) => (cfg.direct ? cfg.hosts[name] : `/gftn/${name}`);
   return {
+    env: cfg.env,
     required: cfg.required,
-    authBase: "/gftn/auth/api/auth",
-    usersBase: "/gftn/auth/api/users",
-    liveApi: "/gftn/live",
-    filesBase: "/gftn/api/api/files",
+    authBase: `${base("auth")}/api/auth`,
+    usersBase: `${base("auth")}/api/users`,
+    liveApi: base("live"),
+    filesBase: `${base("api")}/api/files`,
     dataApiKey: cfg.dataApiKey,
     source: cfg.source,
     turnstilePageUrl: cfg.turnstilePageUrl,
@@ -111,7 +134,7 @@ export function createGftnAuth({ env = process.env, fetchImpl = fetch } = {}) {
   }
 
   // Paths that need a signed-in user (the client page and its assets stay public).
-  const PROTECTED = /^\/(api|files|chapter-files|shorts-files|shorts-tpl|shorts\d-files|music-library)(\/|$)/;
+  const PROTECTED = /^\/(api|files|chapter-files|shorts-files|shorts-tpl|shorts\d-files|signals\d-files|music-library)(\/|$)/;
   const OPEN = /^\/api\/auth\/config$/;
 
   async function guard(req, res, next) {
@@ -122,7 +145,7 @@ export function createGftnAuth({ env = process.env, fetchImpl = fetch } = {}) {
     next();
   }
 
-  // Pass-through to GFTN for the browser: only GFTN's own hosts, only the headers its calls use.
+  // Pass-through to GFTN for the browser (used on live, see publicConfig): only GFTN's own hosts, only the headers its calls use.
   // The token stays the browser's: it is forwarded, never kept.
   const FORWARD = ["authorization", "x-api-key", "x-api-token", "content-type", "accept"];
   async function passThrough(req, res) {

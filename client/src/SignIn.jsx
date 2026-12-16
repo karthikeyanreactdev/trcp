@@ -5,7 +5,7 @@
 // The Turnstile widget runs in GFTN's hosted page (its origin is the one whitelisted for the site
 // key), shown in an iframe; the page posts {type: token|error|expired} back to this window.
 import { useEffect, useRef, useState } from "react";
-import { getUser, signIn, signOut } from "./gftn/session.js";
+import { signIn, useToken as signInWithToken } from "./gftn/session.js";
 
 function pageTheme() {
   const t = document.documentElement.dataset.theme;
@@ -53,14 +53,61 @@ function Turnstile({ pageUrl, siteKey, onToken, resetKey }) {
   );
 }
 
-export function SignIn({ config, onSignedIn }) {
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
+// For local development (npm run dev) only: the form can open filled in, from
+// client/.env.development.local (git-ignored): VITE_LOGIN_EMAIL=… and VITE_LOGIN_PASSWORD=…
+// A built app never has these.
+const DEFAULT_EMAIL = import.meta.env.DEV ? import.meta.env.VITE_LOGIN_EMAIL || "" : "";
+const DEFAULT_PASSWORD = import.meta.env.DEV ? import.meta.env.VITE_LOGIN_PASSWORD || "" : "";
+
+// Paste a GFTN token instead of signing in with email and password.
+function TokenForm({ onDone, onCancel, title = "Use a token" }) {
+  const [token, setToken] = useState("");
+  const [renew, setRenew] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function submit(e) {
+    e.preventDefault();
+    if (!token.trim() || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      onDone(await signInWithToken(token, renew));
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  }
+  return (
+    <form className="authcard" onSubmit={submit} noValidate>
+      <h1>{title}</h1>
+      <p className="authsub">Paste your GFTN access token. It stays in this browser.</p>
+      <div className="field">
+        <label htmlFor="auth-token">Access token</label>
+        <input id="auth-token" type="password" autoComplete="off" spellCheck={false} autoFocus value={token} onChange={(e) => setToken(e.target.value)} disabled={busy} />
+      </div>
+      <div className="field">
+        <label htmlFor="auth-refresh">Refresh token (optional)</label>
+        <input id="auth-refresh" type="password" autoComplete="off" spellCheck={false} value={renew} onChange={(e) => setRenew(e.target.value)} disabled={busy} />
+        <span className="authsub tokenhint">With it the app renews your sign-in by itself. Without it you paste a new token when this one ends.</span>
+      </div>
+      {error && <p className="authmsg err" role="alert">{error}</p>}
+      <button type="submit" className="big" disabled={!token.trim() || busy}>{busy ? "Checking…" : "Use this token"}</button>
+      <button type="button" className="ghost" onClick={onCancel} disabled={busy}>Cancel</button>
+    </form>
+  );
+}
+
+// The sign-in page; with `onClose` it opens over the page instead (when signing in is optional).
+export function SignIn({ config, onSignedIn, onClose }) {
+  const page = `authpage${onClose ? " tokenback" : ""}`;
+  const [email, setEmail] = useState(DEFAULT_EMAIL);
+  const [password, setPassword] = useState(DEFAULT_PASSWORD);
   const [show, setShow] = useState(false);
   const [captcha, setCaptcha] = useState("");
   const [resetKey, setResetKey] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [paste, setPaste] = useState(false);
 
   const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
   const ready = emailOk && password.length > 0 && !!captcha && !busy;
@@ -81,8 +128,9 @@ export function SignIn({ config, onSignedIn }) {
     }
   }
 
+  if (paste) return <div className={page}><TokenForm onDone={onSignedIn} onCancel={() => setPaste(false)} /></div>;
   return (
-    <div className="authpage">
+    <div className={page}>
       <form className="authcard" onSubmit={submit} noValidate>
         <div className="brand">
           <div className="logo" aria-hidden="true">C</div>
@@ -124,21 +172,9 @@ export function SignIn({ config, onSignedIn }) {
         <button type="submit" className="big" disabled={!ready}>
           {busy ? "Signing in…" : "Sign in"}
         </button>
+        <button type="button" className="ghost" onClick={() => setPaste(true)} disabled={busy}>Paste a token instead</button>
+        {onClose && <button type="button" className="ghost" onClick={onClose} disabled={busy}>Cancel</button>}
       </form>
-    </div>
-  );
-}
-
-export function AccountRow({ children }) {
-  const user = getUser();
-  if (!user) return null;
-  return (
-    <div className="accountrow">
-      <span title={user.email}>{user.name || user.email}</span>
-      {children}
-      <button className="ghost sm" onClick={signOut}>
-        Sign out
-      </button>
     </div>
   );
 }

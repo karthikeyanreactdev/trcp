@@ -124,6 +124,8 @@ export function refresh(staleToken = getToken()) {
     if (current && current !== staleToken && isTokenFresh(current)) return true; // another tab did it
     const rt = localStorage.getItem(REFRESH);
     if (!rt) {
+      // a pasted token can't be renewed: it is used until it really ends
+      if ((claims(current)?.exp || 0) * 1000 > Date.now()) return true;
       signOutLocal();
       return false;
     }
@@ -189,6 +191,26 @@ export async function signIn({ email, password, captchaToken }) {
   } catch {
     localStorage.setItem(USER, JSON.stringify(userFromProfile({ email })));
   }
+  return getUser();
+}
+
+// Sign in with a token pasted by hand (an access token; with its refresh token it also renews
+// itself). GFTN is asked first, so a wrong or ended token is never kept.
+export async function useToken(raw, rawRefresh = "") {
+  const tidy = (v) => String(v || "").trim().replace(/^["']|["']$/g, "").replace(/^Bearer\s+/i, "").trim();
+  const token = tidy(raw);
+  const c = claims(token);
+  if (!c || typeof c.exp !== "number") throw new ApiError("That is not a GFTN access token. It is one long text with two dots in it.");
+  if (c.exp * 1000 <= Date.now()) throw new ApiError("That token has expired. Copy a new one.");
+  // dev and live have separate accounts: a token of one is never accepted by the other
+  const from = { "gftn-kh-dev": "dev", "gftn-kh-production": "live" }[c.aud];
+  if (from && config.env && from !== config.env) throw new ApiError(`That is a ${from} token, but the app uses GFTN's ${config.env} server. Copy one from ${config.env}.`);
+  const res = await send(`${config.usersBase}/profile`, { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 401 || res.status === 403) throw new ApiError("GFTN did not accept that token. Copy a new one.", res.status);
+  if (!res.ok) throw await readError(res);
+  const profile = await res.json().catch(() => ({}));
+  save(token, tidy(rawRefresh));
+  localStorage.setItem(USER, JSON.stringify(userFromProfile(profile.data || {})));
   return getUser();
 }
 

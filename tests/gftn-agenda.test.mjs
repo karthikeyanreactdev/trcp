@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { filterSessions, hasReplay, matchSearch, phaseOf, stageOptions, topicOptions, dayOptions } from "../client/src/gftn/api.js";
+import { filterSessions, hasReplay, matchSearch, phaseOf, stageOptions, topicOptions, topicWord, accessOptions, dayOptions } from "../client/src/gftn/api.js";
 
 const S = [
   { id: "a", title: "AI in Payments", session_date: "2026-11-18", stime: "09:00:00", stage: "Main", category: "Tech", has_video: true, video: { id: "v" }, speakers: [{ name: "Asha Rao" }], moderators: [] },
@@ -34,4 +34,24 @@ test("forum phase: live flag, then today within its days, then the list it came 
   assert.equal(phaseOf({ sdate: "2000-01-01", edate: "2000-01-02" }, "past"), "past");
   assert.equal(phaseOf({ sdate: "2999-01-01", edate: "2999-01-02" }, "upcoming"), "upcoming");
   assert.ok(t);
+});
+
+test("access, Signals, openable replay and accent-free search filters", () => {
+  const X = [
+    { id: "1", title: "Café talk", forum_type: "Open", session_access: "PAID", signals: true, has_video: true, video: { id: "v" }, speakers: [{ name: "José Peña" }] },
+    { id: "2", title: "Banks", forum_type: "Premium", session_access: "FREE", signals: false, has_video: true },
+    { id: "3", title: "Older", session_access: "PAID", has_video: true },
+  ];
+  const ids = (f) => filterSessions(X, f).map((r) => r.s.id);
+  assert.deepEqual(ids({ access: "Open" }), ["1"]);
+  assert.deepEqual(ids({ access: "Premium" }), ["2", "3"]);
+  assert.deepEqual(ids({ signals: "yes" }), ["1"]);
+  assert.deepEqual(ids({ signals: "no" }), ["2", "3"]);
+  assert.deepEqual(ids({ ready: true }), ["1"]);
+  assert.deepEqual(ids({ query: "cafe jose" }), ["1"]);
+  assert.deepEqual(ids({ access: "Premium", signals: "yes" }), []);
+  assert.deepEqual(accessOptions(X), ["Open", "Premium"]);
+  assert.equal(topicWord(["Capital Rewiring", "Others"]), "Rewiring");
+  assert.equal(topicWord(["Capital Rewiring", "Policy"]), "Topic");
+  assert.equal(topicWord(["Others"]), "Topic");
 });

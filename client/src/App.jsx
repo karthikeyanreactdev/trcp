@@ -9,8 +9,10 @@ import { ShortsStudio } from "./ShortsStudio.jsx";
 import { ShortsStudio3 } from "./ShortsStudio3.jsx";
 import { ShortsStudio4 } from "./ShortsStudio4.jsx";
 import { ShortsStudio5 } from "./ShortsStudio5.jsx";
+import { SignalsStudio1 } from "./SignalsStudio1.jsx";
 import { LanguagePicker } from "./LanguagePicker.jsx";
-import { AccountRow } from "./SignIn.jsx";
+import { AppBar } from "./AppBar.jsx";
+import { go, inStudio, onRoute, toolOf, toolPath } from "./route.js";
 
 export const WPS = 1.6; // Tamil words spoken per second at normal speed (estimate)
 export const wpsFor = (langStyle) => (langStyle === "english" ? 2.4 : WPS); // English is faster in words
@@ -95,6 +97,10 @@ function bytes(n) {
   return `${Math.round(n / 1e3)} KB`;
 }
 
+// The side menu shows only Signals v1, Models and Storage. true brings back the others (Movie recap,
+// Chapters, Shorts v2-v5, Library); their pages still open from a link such as /shorts5/<id>.
+const ALL_TOOLS = false;
+
 export default function App() {
   const [voices, setVoices] = useState({});
   const [engines, setEngines] = useState([]);
@@ -118,7 +124,9 @@ export default function App() {
   const [dialog, setDialog] = useState(null);
   const [modelsOpen, setModelsOpen] = useState(false);
   // Which tool is open: the recap steps, or YouTube chapters for a full video.
-  const [mode, setMode] = useState(() => (location.hash.startsWith("#shorts5") ? "shorts5" : location.hash.startsWith("#shorts4") ? "shorts4" : location.hash.startsWith("#shorts3") ? "shorts3" : location.hash.startsWith("#shorts") ? "shorts" : load("app.mode", "recap")));
+  const [mode, setModeRaw] = useState(toolOf);
+  const setMode = (m) => go(toolPath(m));
+  useEffect(() => onRoute(() => inStudio() && setModeRaw(toolOf())), []);
   useEffect(() => save("app.mode", mode), [mode]);
   const ask = (opts) => new Promise((resolve) => setDialog({ danger: true, ...opts, resolve }));
   const closeDialog = (answer) => {
@@ -373,23 +381,11 @@ export default function App() {
   const STATE_TEXT = { current: "Open", done: "Done", next: "Up next", locked: "Needs a script", todo: "Not started" };
 
   return (
+    <>
+    <AppBar />
     <div className="shell">
       <aside className="side">
-        <div className="brandrow">
-          <div className="brand">
-            <div className="logo" aria-hidden="true">C</div>
-            <div>
-              <b>ClipForge</b>
-              <span>Studio</span>
-            </div>
-          </div>
-          <ThemeSwitch />
-        </div>
-        <AccountRow>
-          <a className="btn ghost sm" href="#/">
-            Events
-          </a>
-        </AccountRow>
+        {ALL_TOOLS && <>
         <button className="ghost newbtn" onClick={newProject} disabled={!!busy}>
           <Icon name="new" /> New project
         </button>
@@ -426,6 +422,7 @@ export default function App() {
         </nav>
 
         <div className="sidehead navhead"><span>Studios</span></div>
+        </>}
         <nav className="sidenav" aria-label="Studios">
           {[
             ["chapters", "list", "Chapters", "Chapters, thumbnails and transcript for a full video"],
@@ -433,8 +430,9 @@ export default function App() {
             ["shorts3", "phone", "Shorts v3", "Shorts v2 plus: your Bold / Fresh / Insightful lines first (found in the subtitles, up to 20 s, with a flag top right), then the key-point scenes; every speaker named"],
             ["shorts4", "phone", "Shorts v4", "Shorts v4: starts as a copy of v3, with its own projects"],
             ["shorts5", "phone", "Shorts v5", "Shorts v5: a copy of v4, plus Graphic video (a talk turned into animated scenes: graphics only, corner inset or split screen)"],
-          ].map(([m, ic, label, title]) => (
-            <button key={m} className={`navitem${mode === m ? " on" : ""}`} onClick={() => setMode(mode === m ? "recap" : m)} title={title} aria-current={mode === m ? "page" : undefined}>
+            ["signals1", "phone", "Signals v1", "Signals v1: starts as a copy of v5 (Graphic video included), with its own projects"],
+          ].filter(([m]) => ALL_TOOLS || m === "signals1").map(([m, ic, label, title]) => (
+            <button key={m} className={`navitem${mode === m ? " on" : ""}`} onClick={() => setMode(ALL_TOOLS && mode === m ? "recap" : m)} title={title} aria-current={mode === m ? "page" : undefined}>
               <Icon name={ic} /> <span>{label}</span>
             </button>
           ))}
@@ -443,6 +441,7 @@ export default function App() {
           </button>
         </nav>
 
+        {ALL_TOOLS && <>
         <div className="sidehead">
           <span>Library</span>
           <span className="count">{runs.length}</span>
@@ -465,6 +464,7 @@ export default function App() {
           ))}
         </div>
 
+        </>}
         {storage && (
           <details className="storage">
             <summary><Icon name="disk" /> Storage · {bytes(storage.videos.bytes + storage.uploads.bytes + storage.subtitles.bytes)}</summary>
@@ -532,6 +532,12 @@ export default function App() {
         {mode === "shorts5" && (
           <Panel title="Shorts v5" sub="Everything in Shorts v4, plus Graphic video: the talk turned into animated scenes (graphics only, corner inset or split screen). Its own projects. Saved on this Mac.">
             <ShortsStudio5 cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} whisper={whisper} setError={setError} setNotice={setNotice} />
+          </Panel>
+        )}
+
+        {mode === "signals1" && (
+          <Panel title="Signals v1" sub="Everything in Shorts v5, Graphic video included, with its own projects. Saved on this Mac.">
+            <SignalsStudio1 cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} whisper={whisper} setError={setError} setNotice={setNotice} />
           </Panel>
         )}
 
@@ -833,6 +839,7 @@ export default function App() {
         </footer>
       </main>
     </div>
+    </>
   );
 }
 
@@ -853,39 +860,6 @@ function ConfirmDialog({ title, message, confirm = "OK", danger, onClose }) {
           <button className={danger ? "dangerbtn" : ""} onClick={() => onClose(true)} autoFocus>{confirm}</button>
         </div>
       </div>
-    </div>
-  );
-}
-
-// System / Light / Dark. "System" follows the Mac's appearance setting.
-const THEMES = [
-  { id: "system", icon: "monitor", label: "Match system" },
-  { id: "light", icon: "sun", label: "Light mode" },
-  { id: "dark", icon: "moon", label: "Dark mode" },
-];
-function ThemeSwitch() {
-  const [theme, setTheme] = useState(() => load("clipforge.theme", "dark"));
-  useEffect(() => {
-    const root = document.documentElement;
-    if (theme === "system") delete root.dataset.theme;
-    else root.dataset.theme = theme;
-    save("clipforge.theme", theme);
-  }, [theme]);
-  return (
-    <div className="themeseg" role="radiogroup" aria-label="Colour theme">
-      {THEMES.map((t) => (
-        <button
-          key={t.id}
-          role="radio"
-          aria-checked={theme === t.id}
-          aria-label={t.label}
-          title={t.label}
-          className={theme === t.id ? "on" : ""}
-          onClick={() => setTheme(t.id)}
-        >
-          <Icon name={t.icon} size={14} />
-        </button>
-      ))}
     </div>
   );
 }

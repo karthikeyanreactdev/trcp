@@ -20,6 +20,7 @@ export default defineConfig({
       "/shorts3-files": api,
       "/shorts4-files": api,
       "/shorts5-files": api,
+      "/signals1-files": api,
       "/music-library": api,
     },
   },

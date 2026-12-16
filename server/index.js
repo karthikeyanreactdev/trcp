@@ -27,6 +27,7 @@ import { styleList } from "./graphics.js";
 import { mountShorts3 } from "./shorts3-routes.js";
 import { mountShorts4 } from "./shorts4-routes.js";
 import { mountShorts5 } from "./shorts5-routes.js";
+import { mountSignals1 } from "./signals1-routes.js";
 import { createTemplateStore } from "./card-templates.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
 import { createGftnAuth } from "./gftn-auth.js";
@@ -50,6 +51,8 @@ const app = express();
 app.use(localOnly);
 app.use(express.json({ limit: "20mb" }));
 // Sign-in with a GFTN account: every /api call and media file needs a session (AUTH=off skips it).
+// This Mac's private settings (a copy with its own workspace, such as the tests, skips them).
+if (!process.env.WORKSPACE_DIR && fs.existsSync(path.join(ROOT, ".env.local"))) process.loadEnvFile(path.join(ROOT, ".env.local"));
 const gftnAuth = createGftnAuth();
 gftnAuth.mount(app);
 app.use(gftnAuth.guard);
@@ -709,6 +712,8 @@ mountShorts3(app, { root: path.join(WORKSPACE, "shorts3"), jobs, startJob, chapt
 // Shorts v4: a copy of v3 with its own projects and code (v2 and v3 are unchanged)
 mountShorts4(app, { root: path.join(WORKSPACE, "shorts4"), jobs, startJob, chapterRoute, cardTemplates });
 const shorts5Store = mountShorts5(app, { root: path.join(WORKSPACE, "shorts5"), jobs, startJob, chapterRoute, cardTemplates });
+// Signals v1: a copy of v5 with its own projects and code (v5 is unchanged)
+mountSignals1(app, { root: path.join(WORKSPACE, "signals1"), jobs, startJob, chapterRoute, cardTemplates });
 // GFTN forums: replays and Signals of the chosen sessions become Shorts v5 projects
 mountGftnImport(app, { store: shorts5Store, eventsRoot: path.join(WORKSPACE, "shorts5-events"), uploads: UPLOADS, startJob, chapterRoute });
 

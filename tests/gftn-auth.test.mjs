@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { startServer, makeTestVideo } from "./helpers.mjs";
-import { jwtExp, requestToken } from "../server/gftn-auth.js";
+import { authConfig, publicConfig, jwtExp, requestToken } from "../server/gftn-auth.js";
 import { vttToSrt, signalToQuote } from "../server/gftn-import.js";
 
 const jwt = (claims) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.y`;
@@ -45,6 +45,19 @@ test("helpers: token from header or cookie, VTT to SRT, Signal to line", () => {
   assert.equal(signalToQuote({ kind: "weird", text: "x" }).kind, "insightful");
 });
 
+test("GFTN_ENV picks every GFTN server together; dev is the default", () => {
+  const hosts = (env) => Object.values(authConfig(env).hosts);
+  assert.ok(hosts({}).every((h) => h.startsWith("https://dev")));
+  assert.deepEqual(hosts({ GFTN_ENV: "live" }), ["https://auth.gftn.ai", "https://liveapi.gftn.ai", "https://api.gftn.ai"]);
+  assert.equal(authConfig({ GFTN_ENV: "live" }).dataApiKey, ""); // dev's key never goes to live
+  assert.equal(authConfig({ GFTN_ENV: "live", GFTN_DATA_API_KEY: "k" }).dataApiKey, "k");
+  // the browser calls dev itself; live refuses localhost, so it goes through this server
+  assert.equal(publicConfig(authConfig({})).liveApi, "https://devliveapi.gftn.ai");
+  assert.equal(publicConfig(authConfig({})).usersBase, "https://devauth.gftn.ai/api/users");
+  assert.equal(publicConfig(authConfig({ GFTN_ENV: "live" })).liveApi, "/gftn/live");
+  assert.throws(() => authConfig({ GFTN_ENV: "prod" }), /dev or live/);
+});
+
 test("the server lets in only a token GFTN accepts", async () => {
   const s = await startServer({ env: { AUTH: "on", GFTN_AUTH_URL: up() } });
   try {
@@ -55,6 +68,7 @@ test("the server lets in only a token GFTN accepts", async () => {
     assert.match(cfg.data.authBase, /\/api\/auth$/);
 
     assert.equal((await s.api("GET", "/api/voices")).status, 401);
+    for (const f of ["shorts5", "signals1"]) assert.equal((await s.api("GET", `/${f}-files/x/short.mp4`)).status, 401);
     assert.equal((await s.api("GET", "/api/voices", undefined, { authorization: `Bearer ${REVOKED}` })).status, 401);
     assert.equal((await s.api("GET", "/api/voices", undefined, { authorization: `Bearer ${EXPIRED}` })).status, 401);
     const calls = profileCalls;
@@ -62,7 +76,7 @@ test("the server lets in only a token GFTN accepts", async () => {
     assert.equal((await s.api("GET", "/api/voices", undefined, { authorization: `Bearer ${GOOD}` })).status, 200);
     assert.equal(profileCalls - calls, 1, "a token is checked with GFTN once, then remembered");
 
-    // the browser reaches GFTN through this server, with its own token
+    // on live the browser reaches GFTN through this server, with its own token
     const pass = await s.api("GET", "/gftn/auth/api/users/profile", undefined, { authorization: `Bearer ${GOOD}` });
     assert.equal(pass.status, 200);
     assert.equal(pass.data.data.email, "a@b.co");

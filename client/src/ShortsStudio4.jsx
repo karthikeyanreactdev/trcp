@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
+import { useOpenId } from "./route.js";
 import { EnginePicker, JobStatus, MovieSource } from "./App.jsx";
 import { toSrt } from "./subs.js";
 import { CardEditor, TemplateGallery, cardFromTemplate } from "./CardCanvas.jsx";
@@ -15,7 +16,7 @@ const CANVAS_CARDS = false;
 //   [cards before] → [clips from the video] → [cards after]
 // Each clip keeps its own sound or gets a voice-over; captions and a BBC-style name strap
 // go on top. Everything is saved on the Mac (workspace/shorts/<id>/), not in the browser:
-// the only thing the page remembers is which project is open, in the address (#shorts/<id>).
+// the only thing the page remembers is which project is open, in the address (/shorts4/<id>).
 
 const LANGS = [
   ["", "Detect automatically"],
@@ -41,15 +42,10 @@ const parseTime = (t) => {
 const newId = () => Math.random().toString(16).slice(2, 10);
 
 const MAX_SCENES = 10;
-const readHash = () => (/^#shorts4\/([\w-]+)$/.exec(location.hash)?.[1] || null);
 
 export function ShortsStudio4({ cfg, setCfg, engines, ollama, whisper, setError, setNotice }) {
   const [projects, setProjects] = useState([]);
-  const [openId, setOpenIdRaw] = useState(readHash);
-  const setOpenId = (id) => {
-    history.replaceState(null, "", id ? `#shorts4/${id}` : location.pathname + location.search);
-    setOpenIdRaw(id);
-  };
+  const [openId, setOpenId] = useOpenId("shorts4");
   const refresh = () => api.get("/api/shorts4").then(setProjects).catch(() => {});
   useEffect(() => {
     refresh();
@@ -162,7 +158,11 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     load().then((x) => {
       if (x?.job) follow({ "shorts-draft": "draft", "shorts-render": "render", "shorts-check": "check", "shorts-event": "event" }[x.job.kind] || "transcribe", Promise.resolve({ jobId: x.job.id }));
     });
-    return () => clearTimeout(saveTimer.current);
+    return () => {
+      // left with Back or a link just after a change: save it now
+      if (saveTimer.current && latest.current) api.put(`/api/shorts4/${id}/short`, { short: latest.current }).catch(() => {});
+      clearTimeout(saveTimer.current);
+    };
   }, [id]);
 
   // Every change is saved to disk (debounced); nothing is kept in the browser.
@@ -173,6 +173,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     setSaved("saving");
     clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
+      saveTimer.current = null;
       try {
         const x = await api.put(`/api/shorts4/${id}/short`, { short: latest.current });
         setP(x);
@@ -185,6 +186,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   }
   async function flush() {
     clearTimeout(saveTimer.current);
+    saveTimer.current = null;
     if (saved !== "saved" && (latest.current || short)) {
       const x = await api.put(`/api/shorts4/${id}/short`, { short: latest.current || short });
       setP(x);

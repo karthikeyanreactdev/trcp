@@ -1,17 +1,18 @@
 // The studio's front door after sign-in: GFTN forums → a forum's videos → pick sessions → editor.
-//   #/                 forums (past and ongoing, only those with replays)
-//   #/forum/<id>       the videos made for that forum, and "Create video"
-//   #/forum/<id>/new   the forum's sessions with replays: search, day, stage and topic filters
+//   /forums             forums (past and ongoing, only those with replays)
+//   /forums/<id>        the videos made for that forum, and "Create video"
+//   /forums/<id>/new    the forum's sessions with replays: search and filters (day, stage, topic, access, Signals)
 import { useEffect, useMemo, useState } from "react";
 import Icon from "./Icon.jsx";
-import { AccountRow } from "./SignIn.jsx";
+import { go, onRoute } from "./route.js";
+import { AppBar } from "./AppBar.jsx";
 import { api, fmt, waitForJob } from "./api.js";
 import {
-  DAY_ALL, canFetchReplay, dayOptions, filterSessions, forumAgenda, hasReplay, hhmm, listForums, people,
-  replayLinks, sessionSignals, stageOptions, topicOptions,
+  accessOf, accessOptions, canFetchReplay, dayOptions, filterSessions, forumAgenda, hasReplay, hasSignals, hhmm, lastAgenda, listForums, people,
+  replayLinks, sessionSignals, stageOptions, topicOptions, topicWord,
 } from "./gftn/api.js";
-
-const go = (hash) => (location.hash = hash);
+import { getConfig } from "./gftn/session.js";
+import { CATEGORY_LABEL, TOPIC_LABEL } from "./gftn/signal.js";
 
 function dateRange(e) {
   return String(e.displaydate || [e.sdate, e.edate].filter(Boolean).map((d) => d.slice(0, 10)).join(" – ")).replace(/​/g, "");
@@ -20,20 +21,7 @@ function dateRange(e) {
 function Shell({ title, back, actions, children }) {
   return (
     <div className="portal">
-      <header className="portalbar">
-        <a className="brand" href="#/">
-          <div className="logo" aria-hidden="true">C</div>
-          <div>
-            <b>ClipForge</b>
-            <span>Studio</span>
-          </div>
-        </a>
-        <AccountRow>
-          <a className="btn ghost sm" href="#shorts5">
-            Studio
-          </a>
-        </AccountRow>
-      </header>
+      <AppBar />
       <main className="portalmain">
         <div className="portalhead">
           <div>
@@ -87,7 +75,7 @@ function Forums() {
         );
         setState({ forums: withCounts.filter((f) => f.replays !== 0) });
       })
-      .catch((e) => setState({ error: e.message }));
+      .catch((e) => setState({ error: e.status === 403 && !getConfig().dataApiKey ? "GFTN refused the list of events: this app has no events API key for the live server yet. Add it to .env.local (GFTN_DATA_API_KEY) and restart the app." : e.message }));
   };
   useEffect(load, []);
 
@@ -99,7 +87,7 @@ function Forums() {
       {state.forums && !state.forums.length && <p className="portalnote">No forum has replays yet.</p>}
       <div className="forumgrid">
         {state.forums?.map((f) => (
-          <a key={f.id} className="forumcard" href={`#/forum/${f.id}`}>
+          <a key={f.id} className="forumcard" href={`/forums/${f.id}`}>
             <div className="forumimg">{f.thumbnail ? <img src={f.thumbnail} alt="" loading="lazy" /> : <Icon name="film" size={28} />}</div>
             <div className="forumbody">
               <div className="forumtags">
@@ -119,24 +107,35 @@ function Forums() {
 // ---------- one forum: our videos ----------
 
 function Forum({ id }) {
-  const [agenda, setAgenda] = useState(null);
+  const [agenda, setAgenda] = useState(() => lastAgenda(id));
   const [projects, setProjects] = useState(null);
   const [error, setError] = useState("");
   const load = () => {
     setError("");
-    forumAgenda(id).then(setAgenda).catch((e) => setError(e.message));
+    // asked from GFTN every time the forum is opened; what was loaded before shows meanwhile
+    forumAgenda(id, { fresh: true }).then(setAgenda).catch((e) => setError(e.message));
     api.get(`/api/gftn/events/${id}/projects`).then(setProjects).catch((e) => setError(e.message));
   };
   useEffect(load, [id]);
+  async function remove(p) {
+    const n = p.renders.length;
+    if (!confirm(`Delete the project “${p.title}”${n ? ` and its ${n} finished video${n === 1 ? "" : "s"}` : ""}? This can't be undone. The session's original video is kept.`)) return;
+    try {
+      await api.del(`/api/shorts5/${p.id}`);
+      setProjects((list) => list.filter((x) => x.id !== p.id));
+    } catch (e) {
+      setError(e.message);
+    }
+  }
   const ev = agenda?.event || {};
   const renders = (projects || []).flatMap((p) => p.renders.map((r) => ({ ...r, project: p })));
 
   return (
     <Shell
       title={ev.title || "Forum"}
-      back={{ href: "#/", label: "Forums" }}
+      back={{ href: "/forums", label: "Forums" }}
       actions={
-        <a className="btn big" href={`#/forum/${id}/new`}>
+        <a className="btn big" href={`/forums/${id}/new`}>
           <Icon name="plus" /> Create video
         </a>
       }
@@ -156,7 +155,7 @@ function Forum({ id }) {
               {r.aspect} · {fmt(r.duration || 0)} · {new Date(r.createdAt).toLocaleDateString()}
             </span>
             <div className="row">
-              <a className="btn ghost sm" href={`#shorts5/${r.project.id}`}>
+              <a className="btn ghost sm" href={`/shorts5/${r.project.id}`}>
                 <Icon name="edit" size={14} /> Edit
               </a>
               <a className="btn ghost sm" href={r.url} download>
@@ -172,12 +171,15 @@ function Forum({ id }) {
           <h2 className="portalh2">Projects</h2>
           <div className="projlist">
             {projects.map((p) => (
-              <a key={p.id} className="projrow" href={`#shorts5/${p.id}`}>
-                <b>{p.title}</b>
-                <span>
-                  {p.renders.length} video{p.renders.length === 1 ? "" : "s"} · {fmt(p.duration || 0)} · edited {new Date(p.updatedAt).toLocaleString()}
-                </span>
-              </a>
+              <div key={p.id} className="projitem">
+                <a className="projrow" href={`/shorts5/${p.id}`}>
+                  <b>{p.title}</b>
+                  <span>
+                    {p.renders.length} video{p.renders.length === 1 ? "" : "s"} · {fmt(p.duration || 0)} · edited {new Date(p.updatedAt).toLocaleString()}
+                  </span>
+                </a>
+                <button className="iconbtn danger" onClick={() => remove(p)} title="Delete this project" aria-label={`Delete the project ${p.title}`}><Icon name="trash" /></button>
+              </div>
             ))}
           </div>
         </>
@@ -195,13 +197,58 @@ function Thumb({ src, icon }) {
   return <img className="sessthumb" src={src} alt="" loading="lazy" onError={() => setBad(true)} />;
 }
 
+// What was said in a picked session: its Signals, asked from GFTN when the session is clicked.
+function SessionSignals({ eventId, session }) {
+  const [state, setState] = useState({ loading: true });
+  const load = () => {
+    let off = false;
+    setState({ loading: true });
+    sessionSignals(eventId, session)
+      .then((list) => !off && setState({ list }))
+      .catch((e) => !off && setState({ error: e.message }));
+    return () => (off = true);
+  };
+  useEffect(load, [eventId, session.id]);
+  if (state.loading) return <p className="sesssignals" role="status">Getting this session's Signals…</p>;
+  if (state.error) return <p className="sesssignals err" role="alert">Signals didn't load: {state.error} <button className="linkbtn" onClick={load}>Try again</button></p>;
+  if (!state.list.length) return <p className="sesssignals">No Signals for this session.</p>;
+  return (
+    <details className="sesssignals" open>
+      <summary>{state.list.length} Signal{state.list.length === 1 ? "" : "s"}</summary>
+      <ul>
+        {state.list.map((x) => (
+          <li key={x.id}>
+            <span className="pill soft">{CATEGORY_LABEL[x.category]}</span>
+            {x.topic && <span className="pill soft">{TOPIC_LABEL[x.topic]}</span>} {x.quote}
+            {(x.speakerName || x.number) && <small> {[x.speakerName, x.number && `Signal #${String(x.number).padStart(4, "0")}`].filter(Boolean).join(" · ")}</small>}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+const NO_FILTERS = { query: "", day: "", stage: "", topic: "", access: "", signals: "", ready: false };
+
+// One filter menu; left out when there is nothing to choose between.
+function FilterMenu({ label, all, options, value, onChange }) {
+  if (options.length < 2) return null;
+  return (
+    <select className={value ? "on" : ""} value={value} onChange={(e) => onChange(e.target.value)} aria-label={label}>
+      <option value="">{all}</option>
+      {options.map((o) => {
+        const [v, text] = Array.isArray(o) ? o : [o, o];
+        return <option key={v} value={v}>{text}</option>;
+      })}
+    </select>
+  );
+}
+
 function PickSessions({ id }) {
   const [agenda, setAgenda] = useState(null);
   const [error, setError] = useState("");
-  const [query, setQuery] = useState("");
-  const [day, setDay] = useState(DAY_ALL);
-  const [stage, setStage] = useState("");
-  const [topic, setTopic] = useState("");
+  const [filters, setFilters] = useState(NO_FILTERS);
+  const set = (patch) => setFilters((f) => ({ ...f, ...patch }));
   const [picked, setPicked] = useState([]);
   const [job, setJob] = useState(null);
 
@@ -210,10 +257,30 @@ function PickSessions({ id }) {
   }, [id]);
 
   const withReplay = useMemo(() => (agenda?.sessions || []).filter(hasReplay), [agenda]);
-  const days = useMemo(() => dayOptions(withReplay), [withReplay]);
-  const stages = useMemo(() => stageOptions(withReplay), [withReplay]);
-  const topics = useMemo(() => topicOptions(withReplay), [withReplay]);
-  const rows = useMemo(() => filterSessions(withReplay, { day, stage, topic, query }), [withReplay, day, stage, topic, query]);
+  // Choices come from the whole programme, so no stage looks missing; each says how many replays it has.
+  const options = useMemo(() => {
+    const all = agenda?.sessions || [];
+    const counted = (names, key) =>
+      names.map((name) => {
+        const n = withReplay.filter((s) => String(s[key] || "").trim() === name).length;
+        return [name, `${name} (${n || "no replays"})`];
+      });
+    const topics = topicOptions(all);
+    return {
+      days: dayOptions(all),
+      stages: counted(stageOptions(all), "stage"),
+      topics: counted(topics, "category"),
+      topicLabel: topicWord(topics),
+      access: accessOptions(all),
+      signals: [true, false].every((v) => withReplay.some((s) => hasSignals(s) === v)) ? [["yes", "With Signals"], ["no", "Without Signals"]] : [],
+      ready: withReplay.filter(canFetchReplay).length,
+    };
+  }, [agenda, withReplay]);
+  const { topicLabel } = options;
+  const rows = useMemo(() => filterSessions(withReplay, filters), [withReplay, filters]);
+  // sessions the filters do find, when none of them has a replay
+  const noReplay = rows.length || filters.ready ? 0 : filterSessions(agenda?.sessions || [], { ...filters, replayOnly: false }).length;
+  const filtered = Object.keys(NO_FILTERS).some((k) => (k === "query" ? filters.query.trim() : filters[k]));
   const byId = useMemo(() => new Map(withReplay.map((s) => [s.id, s])), [withReplay]);
   const toggle = (sid) => setPicked((p) => (p.includes(sid) ? p.filter((x) => x !== sid) : [...p, sid]));
   const locked = (s) => !canFetchReplay(s);
@@ -228,15 +295,15 @@ function PickSessions({ id }) {
         setJob((j) => ({ ...j, step: `Getting “${s.title}”…` }));
         const [links, signals] = await Promise.all([
           replayLinks(s.video.id),
-          sessionSignals(id, s.id).catch(() => []), // a session without Signals is fine
+          sessionSignals(id, s).catch(() => []), // a session without Signals is fine
         ]);
         if (!links.fileUrl) throw new Error(`“${s.title}” has no replay video link.`);
-        items.push({ session: s, fileUrl: links.fileUrl, subtitleUrl: links.subtitleUrl, signals });
+        items.push({ session: s, fileUrl: links.fileUrl, subtitleUrl: links.subtitleUrl, signals: signals.map((x) => ({ kind: x.category, text: x.quote, speakerName: x.speakerName })) });
       }
       const { jobId } = await api.post("/api/gftn/import", { event: { ...agenda.event, id }, sessions: agenda.sessions, items });
       const result = await waitForJob(jobId, (j) => setJob(j));
       const first = result?.projects?.[0];
-      if (first) go(`#shorts5/${first}`);
+      if (first) go(`/shorts5/${first}`);
     } catch (e) {
       setError(e.message);
       setJob(null);
@@ -246,7 +313,7 @@ function PickSessions({ id }) {
   return (
     <Shell
       title="Create video"
-      back={{ href: `#/forum/${id}`, label: agenda?.event?.title || "Forum" }}
+      back={{ href: `/forums/${id}`, label: agenda?.event?.title || "Forum" }}
       actions={
         <button className="big" disabled={!picked.length || !!job} onClick={start}>
           {job ? "Preparing…" : picked.length ? `Continue with ${picked.length} session${picked.length === 1 ? "" : "s"}` : "Pick sessions"}
@@ -271,40 +338,41 @@ function PickSessions({ id }) {
           <div className="filters">
             <div className="searchbox">
               <Icon name="search" size={15} />
-              <input type="text" placeholder="Search sessions, speakers, stages" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search sessions" />
+              <input
+                type="text"
+                placeholder="Search sessions, speakers, stages"
+                value={filters.query}
+                onChange={(e) => set({ query: e.target.value })}
+                onKeyDown={(e) => e.key === "Escape" && set({ query: "" })}
+                aria-label="Search sessions"
+              />
+              {filters.query && <button className="linkbtn" onClick={() => set({ query: "" })} aria-label="Clear search"><Icon name="x" size={14} /></button>}
             </div>
-            <div className="daytabs" role="tablist" aria-label="Day">
-              <button role="tab" aria-selected={day === DAY_ALL} className={day === DAY_ALL ? "on" : ""} onClick={() => setDay(DAY_ALL)}>
-                All
-              </button>
-              {days.map((d) => (
-                <button key={d.value} role="tab" aria-selected={day === d.value} className={day === d.value ? "on" : ""} onClick={() => setDay(d.value)}>
-                  {d.label} <small>{d.sub}</small>
-                </button>
-              ))}
-            </div>
-            {stages.length >= 2 && (
-              <select value={stage} onChange={(e) => setStage(e.target.value)} aria-label="Stage">
-                <option value="">All stages</option>
-                {stages.map((x) => (
-                  <option key={x}>{x}</option>
+            {options.days.length > 1 && (
+              <div className="daytabs" role="group" aria-label="Day">
+                {[{ value: "", label: "All" }, ...options.days].map((d) => (
+                  <button key={d.value} aria-pressed={filters.day === d.value} className={filters.day === d.value ? "on" : ""} onClick={() => set({ day: d.value })}>
+                    {d.label} {d.sub && <small>{d.sub}</small>}
+                  </button>
                 ))}
-              </select>
+              </div>
             )}
-            {topics.length >= 2 && (
-              <select value={topic} onChange={(e) => setTopic(e.target.value)} aria-label="Topic">
-                <option value="">All topics</option>
-                {topics.map((x) => (
-                  <option key={x}>{x}</option>
-                ))}
-              </select>
+            <FilterMenu label="Stage" all="All stages" options={options.stages} value={filters.stage} onChange={(stage) => set({ stage })} />
+            <FilterMenu label={topicLabel} all={topicLabel === "Rewiring" ? "All Rewirings" : "All topics"} options={options.topics} value={filters.topic} onChange={(topic) => set({ topic })} />
+            <FilterMenu label="Access" all="All access" options={options.access} value={filters.access} onChange={(access) => set({ access })} />
+            <FilterMenu label="Signals" all="Signals: any" options={options.signals} value={filters.signals} onChange={(signals) => set({ signals })} />
+            {options.ready < withReplay.length && (
+              <label className="readyonly">
+                <input type="checkbox" checked={filters.ready} onChange={(e) => set({ ready: e.target.checked })} /> Only replays I can open ({options.ready})
+              </label>
             )}
+            {filtered && <button className="linkbtn" onClick={() => setFilters(NO_FILTERS)}>Clear filters</button>}
           </div>
           <p className="portalnote">
             {rows.length} of {withReplay.length} sessions with replays{picked.length ? ` · ${picked.length} picked` : ""}
             {picked.length > 0 && (
               <button className="linkbtn" onClick={() => setPicked([])}>
-                Clear
+                Unpick all
               </button>
             )}
           </p>
@@ -314,12 +382,13 @@ function PickSessions({ id }) {
               const ppl = people(s);
               const no = locked(s);
               return (
-                <label key={s.id} className={`sessionrow${on ? " on" : ""}${no ? " locked" : ""}`} title={no ? "Your account can't open this replay." : undefined}>
+                <div key={s.id}>
+                <label className={`sessionrow${on ? " on" : ""}${no ? " locked" : ""}`} title={no ? "Your account can't open this replay." : undefined}>
                   <input type="checkbox" checked={on} disabled={no || !!job} onChange={() => toggle(s.id)} />
                   <Thumb src={s.video?.thumbnail_url} icon={no ? "lock" : "play"} />
                   <div className="sessbody">
                     <span className="sessmeta">
-                      {[s.session_date && new Date(`${s.session_date.slice(0, 10)}T00:00:00`).toLocaleDateString(undefined, { day: "numeric", month: "short" }), s.stime && `${hhmm(s.stime)}–${hhmm(s.etime)}`, s.stage, s.category].filter(Boolean).join(" · ")}
+                      {[s.session_date && new Date(`${s.session_date.slice(0, 10)}T00:00:00`).toLocaleDateString(undefined, { day: "numeric", month: "short" }), s.stime && `${hhmm(s.stime)}–${hhmm(s.etime)}`, s.stage, s.category, accessOf(s), hasSignals(s) && "Signals"].filter(Boolean).join(" · ")}
                     </span>
                     <b>{s.title}</b>
                     {ppl.length > 0 && <span className="sesspeople">{ppl.map((p) => p.name).join(", ")}</span>}
@@ -327,9 +396,11 @@ function PickSessions({ id }) {
                     {no && <span className="sessvia">Replay locked for this account</span>}
                   </div>
                 </label>
+                {on && <SessionSignals eventId={id} session={s} />}
+                </div>
               );
             })}
-            {!rows.length && <p className="portalnote">No session matches. Clear the search or pick another day.</p>}
+            {!rows.length && <p className="portalnote">{noReplay ? `${noReplay} session${noReplay === 1 ? " matches" : "s match"}, but without a replay on GFTN yet, so no video can be made.` : "No sessions match your search or filters."}{filtered && <> <button className="linkbtn" onClick={() => setFilters(NO_FILTERS)}>Clear filters</button></>}</p>}
           </div>
         </>
       )}
@@ -338,13 +409,9 @@ function PickSessions({ id }) {
 }
 
 export default function Portal() {
-  const [hash, setHash] = useState(location.hash);
-  useEffect(() => {
-    const f = () => setHash(location.hash);
-    window.addEventListener("hashchange", f);
-    return () => window.removeEventListener("hashchange", f);
-  }, []);
-  const m = /^#\/forum\/([\w-]+)(\/new)?$/.exec(hash);
+  const [path, setPath] = useState(location.pathname);
+  useEffect(() => onRoute(() => setPath(location.pathname)), []);
+  const m = /^\/forums\/([\w-]+)(\/new)?$/.exec(path);
   if (m && m[2]) return <PickSessions key={m[1]} id={m[1]} />;
   if (m) return <Forum key={m[1]} id={m[1]} />;
   return <Forums />;

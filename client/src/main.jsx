@@ -4,12 +4,13 @@ import Portal from "./Portal.jsx";
 import "./styles.css";
 import { initStore } from "./store.js";
 import { SignIn } from "./SignIn.jsx";
+import { inStudio, onRoute, startRouter } from "./route.js";
 import { keepFresh, loadConfig, onSignOut, restore } from "./gftn/session.js";
 
 const root = createRoot(document.getElementById("root"));
 
-// "#/…" (or nothing) is the forums portal; anything else (#shorts5/<id>, …) is the studio.
-const inPortal = () => !location.hash || location.hash === "#" || location.hash.startsWith("#/");
+// /forums… is the forums portal; the other addresses (/signals/<id>, …) are the studio.
+startRouter();
 
 let storeReady = null;
 let shown = null;
@@ -25,13 +26,12 @@ async function show() {
         onSignedIn={() => {
           signedIn = true;
           keepFresh();
-          if (!location.hash.startsWith("#shorts")) location.hash = "#/";
           show();
         }}
       />,
     );
   }
-  const want = inPortal() ? "portal" : "studio";
+  const want = inStudio() ? "studio" : "portal";
   if (want === shown) return;
   shown = want;
   if (want === "portal") return root.render(<Portal />);
@@ -59,7 +59,7 @@ onSignOut(() => {
   shown = null;
   show();
 });
-window.addEventListener("hashchange", () => show());
+onRoute(() => config && show());
 
 loadConfig()
   .then(async (c) => {
