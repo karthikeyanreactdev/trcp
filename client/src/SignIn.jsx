@@ -1,31 +1,11 @@
 // Sign in with a GFTN account: email + password, behind a Cloudflare Turnstile check.
-// Ported from the MyGFTN mobile app's login screen (email/password only for now).
+// Ported from the MyGFTN mobile app's login screen (email/password only; sign-up is left out on
+// purpose: who may use the studio will be restricted).
 //
 // The Turnstile widget runs in GFTN's hosted page (its origin is the one whitelisted for the site
 // key), shown in an iframe; the page posts {type: token|error|expired} back to this window.
 import { useEffect, useRef, useState } from "react";
-
-let session = { required: false, signedIn: false, user: null };
-
-export async function loadSession() {
-  for (let i = 0; i < 20; i++) {
-    try {
-      const r = await fetch("/api/auth/session");
-      if (r.ok) return (session = await r.json());
-    } catch {
-      /* server restarting */
-    }
-    await new Promise((res) => setTimeout(res, 500));
-  }
-  throw new Error("The server is not answering.");
-}
-
-export const currentSession = () => session;
-
-export async function signOut() {
-  await fetch("/api/auth/signout", { method: "POST" }).catch(() => {});
-  location.reload();
-}
+import { getUser, signIn, signOut } from "./gftn/session.js";
 
 function pageTheme() {
   const t = document.documentElement.dataset.theme;
@@ -91,14 +71,7 @@ export function SignIn({ config, onSignedIn }) {
     setBusy(true);
     setError("");
     try {
-      const r = await fetch("/api/auth/signin", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: email.trim(), password, captchaToken: captcha }),
-      });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(body.error || `Sign-in failed (${r.status})`);
-      onSignedIn(body.user);
+      onSignedIn(await signIn({ email, password, captchaToken: captcha }));
     } catch (err) {
       setError(err.message);
       // a Turnstile token is single use: get a fresh one for the next try
@@ -156,12 +129,13 @@ export function SignIn({ config, onSignedIn }) {
   );
 }
 
-export function AccountRow() {
-  const { required, user } = session;
-  if (!required || !user) return null;
+export function AccountRow({ children }) {
+  const user = getUser();
+  if (!user) return null;
   return (
     <div className="accountrow">
       <span title={user.email}>{user.name || user.email}</span>
+      {children}
       <button className="ghost sm" onClick={signOut}>
         Sign out
       </button>

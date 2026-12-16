@@ -30,6 +30,7 @@ import { mountShorts5 } from "./shorts5-routes.js";
 import { createTemplateStore } from "./card-templates.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
 import { createGftnAuth } from "./gftn-auth.js";
+import { mountGftnImport } from "./gftn-import.js";
 import { ENGINES, availableEngines, runCli } from "./cli.js";
 import { jobCtx, newCtx, stopCtx, STOPPED } from "./jobctx.js";
 import { localOnly } from "./safe.js";
@@ -49,7 +50,7 @@ const app = express();
 app.use(localOnly);
 app.use(express.json({ limit: "20mb" }));
 // Sign-in with a GFTN account: every /api call and media file needs a session (AUTH=off skips it).
-const gftnAuth = createGftnAuth({ workspace: WORKSPACE });
+const gftnAuth = createGftnAuth();
 gftnAuth.mount(app);
 app.use(gftnAuth.guard);
 
@@ -707,7 +708,9 @@ app.use("/shorts-files", express.static(shortsStore.root));
 mountShorts3(app, { root: path.join(WORKSPACE, "shorts3"), jobs, startJob, chapterRoute, cardTemplates });
 // Shorts v4: a copy of v3 with its own projects and code (v2 and v3 are unchanged)
 mountShorts4(app, { root: path.join(WORKSPACE, "shorts4"), jobs, startJob, chapterRoute, cardTemplates });
-mountShorts5(app, { root: path.join(WORKSPACE, "shorts5"), jobs, startJob, chapterRoute, cardTemplates });
+const shorts5Store = mountShorts5(app, { root: path.join(WORKSPACE, "shorts5"), jobs, startJob, chapterRoute, cardTemplates });
+// GFTN forums: replays and Signals of the chosen sessions become Shorts v5 projects
+mountGftnImport(app, { store: shorts5Store, eventsRoot: path.join(WORKSPACE, "shorts5-events"), uploads: UPLOADS, startJob, chapterRoute });
 
 // Production: serve the built React app.
 const dist = path.join(ROOT, "dist");

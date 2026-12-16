@@ -1526,6 +1526,12 @@ export function createShortsStore(root) {
       await fsp.writeFile(path.join(dirOf(id), file), Buffer.from(m[3], "base64"));
       return { path: file };
     },
+    // where the project came from in GFTN: forum, session, replay video, Signals (see gftn-import.js)
+    setGftn(id, gftn) {
+      const p = load(id);
+      p.gftn = gftn;
+      return view(save(p));
+    },
     addRender(id, r) {
       const p = load(id);
       p.renders = [r, ...(p.renders || [])].slice(0, 20);

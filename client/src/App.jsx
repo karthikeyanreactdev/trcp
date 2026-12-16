@@ -385,7 +385,11 @@ export default function App() {
           </div>
           <ThemeSwitch />
         </div>
-        <AccountRow />
+        <AccountRow>
+          <a className="btn ghost sm" href="#/">
+            Events
+          </a>
+        </AccountRow>
         <button className="ghost newbtn" onClick={newProject} disabled={!!busy}>
           <Icon name="new" /> New project
         </button>

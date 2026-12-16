@@ -12,6 +12,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/api": api,
+      "/gftn": api,
       "/files": api,
       "/chapter-files": api,
       "/shorts-files": api,

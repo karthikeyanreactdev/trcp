@@ -1,83 +1,72 @@
-// Sign-in with a GFTN account (email + password), ported from the MyGFTN mobile app
-// (`lib/features/auth/data/auth_api.dart`, `lib/core/network/token_manager.dart`).
+// Sign-in with a GFTN account. The browser signs in against GFTN's auth service itself and keeps
+// the token pair (see client/src/gftn/session.js, ported from the MyGFTN mobile app). This server
+// holds no tokens: it only checks the one each request carries.
 //
-// The browser never holds a GFTN token. It sends email, password and a Cloudflare Turnstile token
-// here; this server calls GFTN's auth service, keeps the token pair, and gives the browser an
-// httpOnly session cookie. Every /api call and every media file then needs that session.
-//
-// Rules carried over from the app:
-//   * every auth body carries `source: "mygftn"`;
-//   * an unauthenticated auth call carries the Turnstile token as `x-api-token`;
-//   * the access token is refreshed once it is within 30 min of `exp` (clamped to half its life),
-//     one refresh at a time per session (the refresh token rotates on every use);
-//   * a refresh the server turns down ends the session; a network failure does not.
+// The browser mirrors its current access token into the `gftn_at` cookie, so every request
+// (fetch, <video src>, <img src>) carries it without code at each call site. A token is accepted
+// once GFTN's /users/profile answers it; that answer is remembered until the token's own `exp`
+// (re-checked every 10 min at most), so GFTN is not asked on every request.
 //
 // Settings (environment):
 //   GFTN_AUTH_URL        auth service origin (default dev: https://devauth.gftn.ai)
+//   GFTN_LIVE_API_URL    live-api origin: events, agenda, replays, Signals (default dev)
 //   TURNSTILE_PAGE_URL   hosted Turnstile page the sign-in form embeds (default dev web app's)
 //   TURNSTILE_SITE_KEY   optional; the hosted page has the GFTN key built in
 //   AUTH=off             no sign-in at all (the tests use this)
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 
-const SOURCE = "mygftn";
-const COOKIE = "clipforge_sid";
-const SESSION_DAYS = 30;
-const REFRESH_BUFFER_MS = 30 * 60 * 1000;
-const NETWORK_MESSAGE = "Network error. Please check your connection.";
-const GENERIC_MESSAGE = "An unexpected error occurred.";
+export const TOKEN_COOKIE = "gftn_at";
+const RECHECK_MS = 10 * 60 * 1000;
+
+const origin = (v, def) => String(v || def).replace(/\/+$/, "");
 
 export function authConfig(env = process.env) {
-  const base = String(env.GFTN_AUTH_URL || "https://devauth.gftn.ai").replace(/\/+$/, "");
+  const auth = origin(env.GFTN_AUTH_URL, "https://devauth.gftn.ai");
   return {
     required: String(env.AUTH || "").toLowerCase() !== "off",
-    authBase: `${base}/api/auth`,
-    usersBase: `${base}/api/users`,
+    // GFTN's own hosts (this server calls them; the browser goes through /gftn/<name>/…)
+    hosts: {
+      auth,
+      live: origin(env.GFTN_LIVE_API_URL, "https://devliveapi.gftn.ai"),
+      api: origin(env.GFTN_API_URL, "https://devapi.gftn.ai"),
+    },
+    usersBase: `${auth}/api/users`,
+    // the events API key: public client config (the web app ships it in its bundle as well)
+    dataApiKey: env.GFTN_DATA_API_KEY || "ASDfghLKJASDfghLKJ",
+    source: "mygftn",
     turnstilePageUrl: env.TURNSTILE_PAGE_URL ?? "https://devmy.gftn.ai/turnstile.html",
     turnstileSiteKey: env.TURNSTILE_SITE_KEY || "",
   };
 }
 
-// Seconds-since-epoch `exp` of a JWT, or null.
-export function jwtExp(token) {
+// What the browser is told. GFTN's APIs only allow a few browser origins (CORS), so the browser
+// calls them through this server's /gftn/<name>/ pass-through, with its own token.
+export function publicConfig(cfg) {
+  return {
+    required: cfg.required,
+    authBase: "/gftn/auth/api/auth",
+    usersBase: "/gftn/auth/api/users",
+    liveApi: "/gftn/live",
+    filesBase: "/gftn/api/api/files",
+    dataApiKey: cfg.dataApiKey,
+    source: cfg.source,
+    turnstilePageUrl: cfg.turnstilePageUrl,
+    turnstileSiteKey: cfg.turnstileSiteKey,
+  };
+}
+
+function claims(token) {
   try {
-    const payload = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"));
-    return typeof payload.exp === "number" ? payload.exp : null;
+    return JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8"));
   } catch {
     return null;
   }
 }
 
-// True while the token does not need a refresh yet: `exp` minus 30 min, but never more than half
-// of the token's lifetime (a 20-minute token would otherwise always look stale).
-export function isTokenFresh(token, now = Date.now()) {
-  const exp = jwtExp(token);
-  if (exp == null) return false;
-  const expMs = exp * 1000;
-  let buffer = REFRESH_BUFFER_MS;
-  try {
-    const iat = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString("utf8")).iat;
-    if (typeof iat === "number") buffer = Math.min(buffer, (expMs - iat * 1000) / 2);
-  } catch {}
-  return now < expMs - buffer;
-}
+// Seconds-since-epoch `exp` of a JWT, or null.
+export const jwtExp = (token) => (typeof claims(token)?.exp === "number" ? claims(token).exp : null);
 
-// The user fields the app shows, from GFTN's profile body.
-export function userFromProfile(u = {}) {
-  const first = String(u.first_name || "");
-  const last = String(u.last_name || "");
-  return {
-    id: String(u._id || u.id || ""),
-    email: String(u.email || ""),
-    firstName: first,
-    lastName: last,
-    name: String(u.display_name || `${first} ${last}`.trim() || u.email || ""),
-    avatarUrl: u.profile_image_url || null,
-  };
-}
-
-function readCookie(req, name) {
+export function readCookie(req, name) {
   for (const part of String(req.headers.cookie || "").split(";")) {
     const i = part.indexOf("=");
     if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
@@ -85,179 +74,85 @@ function readCookie(req, name) {
   return "";
 }
 
-class GftnError extends Error {
-  constructor(message, status, network = false) {
-    super(message);
-    this.status = status;
-    this.network = network;
-  }
+// The token a request carries: `Authorization: Bearer …`, else the cookie.
+export function requestToken(req) {
+  const h = String(req.headers.authorization || "");
+  if (/^Bearer\s+\S+/i.test(h)) return h.replace(/^Bearer\s+/i, "").trim();
+  return readCookie(req, TOKEN_COOKIE);
 }
 
-export function createGftnAuth({ workspace, env = process.env, fetchImpl = fetch }) {
+export function createGftnAuth({ env = process.env, fetchImpl = fetch } = {}) {
   const cfg = authConfig(env);
-  const file = path.join(workspace, "auth", "sessions.json");
-  const sessions = new Map(); // sid → { token, refreshToken, user, expires }
-  const refreshing = new Map(); // sid → Promise
+  const checked = new Map(); // sha256(token) → { ok, until, user }
 
-  try {
-    const saved = JSON.parse(fs.readFileSync(file, "utf8"));
-    for (const [sid, s] of Object.entries(saved)) if (s.expires > Date.now()) sessions.set(sid, s);
-  } catch {}
-
-  function persist() {
-    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(file, JSON.stringify(Object.fromEntries(sessions)), { mode: 0o600 });
-    fs.chmodSync(file, 0o600);
-  }
-
-  async function call(method, url, { body, headers = {} } = {}) {
+  async function verify(token) {
+    if (!token) return null;
+    const exp = jwtExp(token);
+    if (exp == null || exp * 1000 <= Date.now()) return null;
+    const key = crypto.createHash("sha256").update(token).digest("hex");
+    const hit = checked.get(key);
+    if (hit && hit.until > Date.now()) return hit.ok ? hit : null;
     let res;
     try {
-      res = await fetchImpl(url, {
-        method,
-        headers: { "Content-Type": "application/json", Accept: "application/json", ...headers },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(20000),
+      res = await fetchImpl(`${cfg.usersBase}/profile`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(15000),
       });
     } catch {
-      throw new GftnError(NETWORK_MESSAGE, 502, true);
+      // GFTN unreachable: a token it accepted before stays good until its own expiry
+      return hit?.ok ? hit : null;
     }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const msg = data.message || data.error_message || data.error;
-      throw new GftnError(typeof msg === "string" && msg ? msg : GENERIC_MESSAGE, res.status);
-    }
-    return data;
+    const ok = res.ok;
+    const body = ok ? await res.json().catch(() => ({})) : null;
+    const entry = { ok, until: Math.min(exp * 1000, Date.now() + RECHECK_MS), user: body?.data?.email || "" };
+    checked.set(key, entry);
+    if (checked.size > 500) for (const [k, v] of checked) if (v.until <= Date.now()) checked.delete(k);
+    return ok ? entry : null;
   }
 
-  async function profile(token) {
-    const data = await call("GET", `${cfg.usersBase}/profile`, { headers: { Authorization: `Bearer ${token}` } });
-    return userFromProfile(data.data || {});
-  }
-
-  async function signIn({ email, password, captchaToken }) {
-    email = String(email || "").trim().toLowerCase();
-    password = String(password || "");
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new GftnError("Enter a valid email address.", 400);
-    if (!password) throw new GftnError("Enter your password.", 400);
-    if (!captchaToken) throw new GftnError("Complete the verification first.", 400);
-    const data = await call("POST", `${cfg.authBase}/signin`, {
-      body: { email, password, source: SOURCE },
-      headers: { "x-api-token": String(captchaToken) },
-    });
-    const token = data?.data?.token;
-    const refreshToken = data?.data?.refresh_token;
-    if (!token || !refreshToken) throw new GftnError(GENERIC_MESSAGE, 502);
-    let user;
-    try {
-      user = await profile(token);
-    } catch {
-      user = userFromProfile({ email });
-    }
-    const sid = crypto.randomBytes(32).toString("base64url");
-    sessions.set(sid, { token, refreshToken, user, expires: Date.now() + SESSION_DAYS * 864e5 });
-    persist();
-    return { sid, user };
-  }
-
-  function destroy(sid) {
-    if (sessions.delete(sid)) persist();
-  }
-
-  // Single-flight refresh. Resolves to the live session or null when it was ended.
-  function refresh(sid) {
-    if (refreshing.has(sid)) return refreshing.get(sid);
-    const p = (async () => {
-      const s = sessions.get(sid);
-      if (!s) return null;
-      if (isTokenFresh(s.token)) return s;
-      try {
-        const data = await call("POST", `${cfg.authBase}/refresh-token`, { body: { refresh_token: s.refreshToken } });
-        const token = data?.data?.token;
-        const refreshToken = data?.data?.refresh_token;
-        if (!token || !refreshToken) {
-          destroy(sid);
-          return null;
-        }
-        Object.assign(s, { token, refreshToken });
-        persist();
-        return s;
-      } catch (e) {
-        if (!e.network) {
-          destroy(sid);
-          return null;
-        }
-        return s; // offline: keep the session, try again next time
-      }
-    })().finally(() => refreshing.delete(sid));
-    refreshing.set(sid, p);
-    return p;
-  }
-
-  function current(req) {
-    const sid = readCookie(req, COOKIE);
-    const s = sid && sessions.get(sid);
-    if (!s) return null;
-    if (s.expires <= Date.now()) {
-      destroy(sid);
-      return null;
-    }
-    return { sid, session: s };
-  }
-
-  const cookieHeader = (sid, maxAge) =>
-    `${COOKIE}=${encodeURIComponent(sid)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`;
-
-  // Paths that need a signed-in session (the client page and its assets stay public).
+  // Paths that need a signed-in user (the client page and its assets stay public).
   const PROTECTED = /^\/(api|files|chapter-files|shorts-files|shorts-tpl|shorts\d-files|music-library)(\/|$)/;
-  const OPEN = /^\/api\/auth(\/|$)/;
+  const OPEN = /^\/api\/auth\/config$/;
 
-  function guard(req, res, next) {
+  async function guard(req, res, next) {
     if (!cfg.required || OPEN.test(req.path) || !PROTECTED.test(req.path)) return next();
-    const c = current(req);
-    if (!c) return res.status(401).json({ error: "Sign in to continue.", signedOut: true });
-    if (!isTokenFresh(c.session.token)) refresh(c.sid).catch(() => {}); // in the background
+    const ok = await verify(requestToken(req)).catch(() => null);
+    if (!ok) return res.status(401).json({ error: "Sign in to continue.", signedOut: true });
+    req.gftnUser = ok.user;
     next();
   }
 
-  function mount(app) {
-    app.get("/api/auth/session", async (req, res) => {
-      const base = { required: cfg.required, turnstilePageUrl: cfg.turnstilePageUrl, turnstileSiteKey: cfg.turnstileSiteKey };
-      const c = current(req);
-      if (!c) return res.json({ ...base, signedIn: false });
-      const s = await refresh(c.sid);
-      if (!s) {
-        res.setHeader("Set-Cookie", cookieHeader("", 0));
-        return res.json({ ...base, signedIn: false });
-      }
-      res.json({ ...base, signedIn: true, user: s.user });
-    });
-
-    app.post("/api/auth/signin", async (req, res) => {
-      try {
-        const { sid, user } = await signIn(req.body || {});
-        res.setHeader("Set-Cookie", cookieHeader(sid, SESSION_DAYS * 86400));
-        res.json({ signedIn: true, user });
-      } catch (e) {
-        const status = e.status === 401 || e.status === 403 ? 401 : e.status >= 400 && e.status < 500 ? e.status : 502;
-        res.status(status).json({ error: e.message || GENERIC_MESSAGE, network: !!e.network });
-      }
-    });
-
-    app.post("/api/auth/signout", async (req, res) => {
-      const c = current(req);
-      if (c) {
-        destroy(c.sid);
-        // best effort, like the app
-        call("POST", `${cfg.authBase}/signout`, {
-          body: { refresh_token: c.session.refreshToken },
-          headers: { Authorization: `Bearer ${c.session.token}` },
-        }).catch(() => {});
-      }
-      res.setHeader("Set-Cookie", cookieHeader("", 0));
-      res.json({ signedIn: false });
-    });
+  // Pass-through to GFTN for the browser: only GFTN's own hosts, only the headers its calls use.
+  // The token stays the browser's: it is forwarded, never kept.
+  const FORWARD = ["authorization", "x-api-key", "x-api-token", "content-type", "accept"];
+  async function passThrough(req, res) {
+    const host = cfg.hosts[req.params.name];
+    if (!host) return res.status(404).json({ error: "Unknown GFTN service." });
+    const url = host + req.originalUrl.replace(/^\/gftn\/[a-z]+/, "");
+    const headers = Object.fromEntries(FORWARD.filter((h) => req.headers[h]).map((h) => [h, req.headers[h]]));
+    const hasBody = !["GET", "HEAD"].includes(req.method);
+    let r;
+    try {
+      r = await fetchImpl(url, {
+        method: req.method,
+        headers,
+        body: hasBody ? (typeof req.body === "object" ? JSON.stringify(req.body) : req.body) : undefined,
+        signal: AbortSignal.timeout(60000),
+      });
+    } catch {
+      return res.status(502).json({ message: "Network error. Please check your connection." });
+    }
+    res.status(r.status);
+    const type = r.headers.get("content-type");
+    if (type) res.setHeader("content-type", type);
+    res.send(Buffer.from(await r.arrayBuffer()));
   }
 
-  return { config: cfg, guard, mount, sessions };
+  function mount(app) {
+    // What the browser needs to sign in and to call GFTN itself. Public client config only.
+    app.get("/api/auth/config", (_req, res) => res.json(publicConfig(cfg)));
+    app.all("/gftn/:name/*rest", passThrough);
+  }
+
+  return { config: cfg, guard, mount, verify };
 }

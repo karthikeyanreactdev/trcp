@@ -1401,3 +1401,89 @@ video { background: #000; }
   font-size: 12.5px; color: var(--muted); margin: 0 0 10px;
 }
 .accountrow span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- Forums portal ---------- */
+.portal { min-height: 100vh; background: var(--bg); color: var(--text); }
+.portalbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 12px 28px; border-bottom: 1px solid var(--line); background: var(--side);
+}
+.portalbar .brand { text-decoration: none; color: inherit; }
+.portalbar .accountrow { margin: 0; gap: 10px; }
+.portalmain { max-width: 1180px; margin: 0 auto; padding: 24px 28px 60px; }
+.portalhead { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 6px; flex-wrap: wrap; }
+.portalhead h1 { margin: 4px 0 0; font: 600 26px/1.2 var(--cond); }
+.portalh2 { font: 600 15px/1.3 var(--cond); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 26px 0 10px; }
+.portalnote { color: var(--muted); font-size: 13.5px; margin: 6px 0 14px; display: flex; align-items: center; gap: 10px; }
+.portalerr { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 10px 0; }
+.backlink { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); text-decoration: none; }
+.backlink:hover { color: var(--text); }
+.linkbtn { background: none; border: 0; padding: 0; color: var(--accent); font-size: 13px; text-decoration: underline; }
+.linkbtn:hover:not(:disabled) { filter: none; }
+
+.forumgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+.forumcard {
+  display: flex; flex-direction: column; text-decoration: none; color: inherit;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--r); overflow: hidden;
+  transition: border-color 0.12s, transform 0.12s;
+}
+.forumcard:hover { border-color: var(--text); transform: translateY(-1px); }
+.forumimg { position: relative; aspect-ratio: 16 / 9; overflow: hidden; background: var(--field); display: grid; place-items: center; color: var(--faint); }
+.forumimg img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+.forumbody { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 5px; }
+.forumbody b { font-size: 15px; line-height: 1.3; }
+.forumbody > span { font-size: 12.5px; color: var(--muted); }
+.forumtags { display: flex; gap: 6px; }
+.pill { font: 600 10.5px/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; padding: 4px 7px; border-radius: 99px; border: 1px solid var(--line-strong); color: var(--muted); }
+.pill.live { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.pill.soft { border-color: transparent; background: var(--field); }
+
+.videogrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
+.videocard { display: flex; flex-direction: column; gap: 6px; background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 10px; }
+.videocard video { width: 100%; max-height: 340px; background: #000; border-radius: var(--r); }
+.videocard b { font-size: 14px; }
+.videocard > span { font-size: 12px; color: var(--muted); }
+.projlist { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+.projrow { display: flex; justify-content: space-between; gap: 12px; padding: 10px 14px; text-decoration: none; color: inherit; background: var(--card); border-bottom: 1px solid var(--line); }
+.projrow:last-child { border-bottom: 0; }
+.projrow:hover { background: var(--field); }
+.projrow span { color: var(--muted); font-size: 12.5px; }
+
+.filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0 4px; }
+.filters select { width: auto; min-width: 150px; }
+.searchbox { display: flex; align-items: center; gap: 8px; flex: 1 1 280px; background: var(--field); border: 1px solid var(--line-strong); border-radius: var(--r); padding: 0 10px; color: var(--muted); }
+.searchbox input { border: 0 !important; box-shadow: none !important; background: transparent !important; padding: 7px 0 !important; }
+.daytabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.daytabs button { background: transparent; color: var(--text); border-color: var(--line-strong); padding: 6px 11px; font-size: 13px; }
+.daytabs button small { color: var(--muted); font-size: 11.5px; }
+.daytabs button.on { background: var(--text); color: var(--bg); border-color: var(--text); }
+.daytabs button.on small { color: inherit; opacity: 0.75; }
+
+.sessionlist { display: flex; flex-direction: column; gap: 8px; }
+.sessionrow {
+  display: grid; grid-template-columns: auto 120px 1fr; gap: 14px; align-items: center;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; cursor: pointer;
+  font-weight: 400;
+}
+.sessionrow:hover { border-color: var(--line-strong); }
+.sessionrow.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.sessionrow.locked { opacity: 0.55; cursor: not-allowed; }
+.sessionrow input { accent-color: var(--accent); width: 16px; height: 16px; }
+.sessthumb { width: 120px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--r); background: var(--field); display: block; }
+.sessthumb.empty { display: grid; place-items: center; color: var(--faint); }
+.sessbody { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.sessionrow .sessbody b { font: 600 14.5px/1.35 var(--sans); color: var(--text); }
+.sessmeta { font: 500 11.5px/1.4 var(--mono); color: var(--muted); }
+.sesspeople { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sessvia { font-size: 12px; color: var(--accent); }
+
+.jobbox { background: var(--card); border: 1px solid var(--line); border-radius: var(--r); padding: 12px 14px; margin: 10px 0; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.jobbar { height: 4px; background: var(--field); border-radius: 2px; overflow: hidden; }
+.jobbar div { height: 100%; background: var(--accent); transition: width 0.3s; }
+.jobbox pre { margin: 0; font: 12px/1.5 var(--mono); color: var(--muted); white-space: pre-wrap; }
+
+@media (max-width: 640px) {
+  .sessionrow { grid-template-columns: auto 1fr; }
+  .sessthumb { display: none; }
+  .portalbar, .portalmain { padding-left: 16px; padding-right: 16px; }
+}

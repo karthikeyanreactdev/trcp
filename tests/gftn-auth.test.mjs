@@ -1,79 +1,117 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
-import { startServer } from "./helpers.mjs";
-import { isTokenFresh, userFromProfile } from "../server/gftn-auth.js";
+import path from "node:path";
+import { startServer, makeTestVideo } from "./helpers.mjs";
+import { jwtExp, requestToken } from "../server/gftn-auth.js";
+import { vttToSrt, signalToQuote } from "../server/gftn-import.js";
 
 const jwt = (claims) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.y`;
 const now = () => Math.floor(Date.now() / 1000);
+const GOOD = jwt({ iat: now(), exp: now() + 86400, sub: "good" });
+const REVOKED = jwt({ iat: now(), exp: now() + 86400, sub: "revoked" });
+const EXPIRED = jwt({ iat: now() - 7200, exp: now() - 60, sub: "good" });
 
-// A stand-in for GFTN's auth service.
+// A stand-in for GFTN: the profile call, a replay video and its subtitles.
 let upstream;
-const seen = [];
+let videoFile;
+let profileCalls = 0;
 before(async () => {
+  videoFile = makeTestVideo(path.join(fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "gftn-")), "replay.mp4"), 3);
   upstream = http.createServer((req, res) => {
-    let raw = "";
-    req.on("data", (d) => (raw += d));
-    req.on("end", () => {
-      const body = raw ? JSON.parse(raw) : {};
-      seen.push({ url: req.url, body, headers: req.headers });
-      const send = (status, data) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(data));
-      if (req.url === "/api/auth/signin") {
-        if (req.headers["x-api-token"] !== "captcha-ok") return send(401, { message: "Captcha failed" });
-        if (body.password !== "right") return send(401, { message: "Invalid email or password" });
-        return send(200, { data: { token: jwt({ iat: now(), exp: now() + 86400 }), refresh_token: "r1" } });
-      }
-      if (req.url === "/api/users/profile") return send(200, { data: { _id: "u1", email: "a@b.co", first_name: "Asha", last_name: "K" } });
-      if (req.url === "/api/auth/signout") return send(200, {});
-      send(404, {});
-    });
+    const send = (status, data, type = "application/json") => res.writeHead(status, { "content-type": type }).end(typeof data === "string" ? data : JSON.stringify(data));
+    if (req.url === "/api/users/profile") {
+      profileCalls++;
+      return req.headers.authorization === `Bearer ${GOOD}` ? send(200, { data: { email: "a@b.co" } }) : send(401, { message: "Unauthorized" });
+    }
+    if (req.url === "/replay.mp4") return res.writeHead(200, { "content-type": "video/mp4" }).end(fs.readFileSync(videoFile));
+    if (req.url === "/subs.vtt") return send(200, "WEBVTT\n\n00:00:00.200 --> 00:00:01.400\nHello there.\n\n00:00:01.400 --> 00:00:02.800\nGood to see you.\n", "text/vtt");
+    send(404, {});
   });
   await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
 });
 after(() => upstream?.close());
+const up = () => `http://127.0.0.1:${upstream.address().port}`;
 
-test("token freshness follows the app's rule", () => {
-  assert.equal(isTokenFresh(jwt({ iat: now(), exp: now() + 3600 })), true);
-  assert.equal(isTokenFresh(jwt({ iat: now() - 7000, exp: now() + 600 })), false);
-  // 20-minute token: buffer clamps to half its life, so it is fresh right after issue
-  assert.equal(isTokenFresh(jwt({ iat: now(), exp: now() + 1200 })), true);
-  assert.equal(isTokenFresh("garbage"), false);
-  assert.equal(userFromProfile({ first_name: "A", last_name: "B" }).name, "A B");
+test("helpers: token from header or cookie, VTT to SRT, Signal to line", () => {
+  assert.equal(requestToken({ headers: { authorization: "Bearer abc" } }), "abc");
+  assert.equal(requestToken({ headers: { cookie: "x=1; gftn_at=def" } }), "def");
+  assert.equal(jwtExp(GOOD) > now(), true);
+  assert.equal(jwtExp("nope"), null);
+  assert.equal(vttToSrt("WEBVTT\n\n00:01.000 --> 00:02.500 align:start\n<v Bob>Hi</v>\n"), "1\n00:00:01,000 --> 00:00:02,500\nHi\n");
+  const people = [{ name: "Asha Rao", title: "CEO", org: "Acme" }];
+  assert.deepEqual(signalToQuote({ kind: "fresh", text: " New  idea ", speakerName: "asha rao" }, people), { kind: "fresh", text: "New idea", speaker: "Asha Rao, CEO, Acme" });
+  assert.equal(signalToQuote({ kind: "weird", text: "x" }).kind, "insightful");
 });
 
-test("sign in, use the API, sign out", async () => {
-  const s = await startServer({ env: { AUTH: "on", GFTN_AUTH_URL: `http://127.0.0.1:${upstream.address().port}` } });
+test("the server lets in only a token GFTN accepts", async () => {
+  const s = await startServer({ env: { AUTH: "on", GFTN_AUTH_URL: up() } });
   try {
+    const cfg = await s.api("GET", "/api/auth/config");
+    assert.equal(cfg.status, 200);
+    assert.equal(cfg.data.required, true);
+    assert.equal(cfg.data.source, "mygftn");
+    assert.match(cfg.data.authBase, /\/api\/auth$/);
+
     assert.equal((await s.api("GET", "/api/voices")).status, 401);
-    const sess = await s.api("GET", "/api/auth/session");
-    assert.equal(sess.data.required, true);
-    assert.equal(sess.data.signedIn, false);
-    assert.ok(sess.data.turnstilePageUrl);
+    assert.equal((await s.api("GET", "/api/voices", undefined, { authorization: `Bearer ${REVOKED}` })).status, 401);
+    assert.equal((await s.api("GET", "/api/voices", undefined, { authorization: `Bearer ${EXPIRED}` })).status, 401);
+    const calls = profileCalls;
+    assert.equal((await s.api("GET", "/api/voices", undefined, { cookie: `gftn_at=${GOOD}` })).status, 200);
+    assert.equal((await s.api("GET", "/api/voices", undefined, { authorization: `Bearer ${GOOD}` })).status, 200);
+    assert.equal(profileCalls - calls, 1, "a token is checked with GFTN once, then remembered");
 
-    assert.equal((await s.api("POST", "/api/auth/signin", { email: "a@b.co", password: "right" })).status, 400); // no captcha
-    const bad = await s.api("POST", "/api/auth/signin", { email: "a@b.co", password: "wrong", captchaToken: "captcha-ok" });
-    assert.equal(bad.status, 401);
-    assert.equal(bad.data.error, "Invalid email or password");
+    // the browser reaches GFTN through this server, with its own token
+    const pass = await s.api("GET", "/gftn/auth/api/users/profile", undefined, { authorization: `Bearer ${GOOD}` });
+    assert.equal(pass.status, 200);
+    assert.equal(pass.data.data.email, "a@b.co");
+    assert.equal((await s.api("GET", "/gftn/auth/api/users/profile")).status, 401);
+    assert.equal((await s.api("GET", "/gftn/elsewhere/x")).status, 404);
+  } finally {
+    s.stop();
+  }
+});
 
-    const r = await fetch(`${s.base}/api/auth/signin`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ email: "A@B.co ", password: "right", captchaToken: "captcha-ok" }),
-    });
-    assert.equal(r.status, 200);
-    const signin = seen.find((x) => x.url === "/api/auth/signin" && x.body.password === "right");
-    assert.equal(signin.body.source, "mygftn");
-    assert.equal(signin.body.email, "a@b.co");
-    const cookie = r.headers.get("set-cookie");
-    assert.match(cookie, /HttpOnly/);
-    const auth = { cookie: cookie.split(";")[0] };
-    assert.equal((await r.json()).user.name, "Asha K");
+test("a GFTN session becomes a Shorts v5 project with subtitles, people and Signals", async () => {
+  const s = await startServer();
+  try {
+    const event = { id: "6a9e5c7c173e458f0ab39061", title: "Black Swan Summit India 2026", city: "Bhubaneswar", sdate: "2026-02-05", edate: "2026-02-06" };
+    const session = {
+      id: "6a9e5c7d173e458f0ab3907e",
+      event_id: event.id,
+      title: "Opening Remarks",
+      session_date: "2026-02-05",
+      stime: "10:10:00",
+      etime: "10:20:00",
+      stage: "Main",
+      has_video: true,
+      video: { id: "69a0fa1b438372056aa3f106", thumbnail_url: "https://example.com/t.jpg", insights: ["One"], topics: ["AI"], summary: "<p>Sum</p>" },
+      speakers: [{ name: "Asha Rao", job_title: "CEO", organization: "Acme" }],
+      moderators: [],
+    };
+    const items = [{ session, fileUrl: `${up()}/replay.mp4`, subtitleUrl: `${up()}/subs.vtt`, signals: [{ kind: "bold", text: "Hello there.", speakerName: "Asha Rao" }] }];
+    const { data } = await s.api("POST", "/api/gftn/import", { event, sessions: [session], items });
+    assert.ok(data.jobId, JSON.stringify(data));
+    const job = await s.waitJob(data.jobId, 60000);
+    assert.equal(job.status, "done", job.error);
+    const pid = job.result.projects[0];
+    const p = (await s.api("GET", `/api/shorts5/${pid}`)).data;
+    assert.equal(p.title, "Opening Remarks");
+    assert.equal(p.transcript.lines, 2);
+    assert.equal(p.agenda.session.id, session.id);
+    assert.equal(p.agenda.session.people[0].name, "Asha Rao");
+    assert.equal(p.short.quotes[0].kind, "bold");
+    assert.equal(p.short.quotes[0].speaker, "Asha Rao, CEO, Acme");
+    assert.equal(p.gftn.eventId, event.id);
+    assert.deepEqual(p.gftn.insights, ["One"]);
 
-    assert.equal((await s.api("GET", "/api/voices", undefined, auth)).status, 200);
-    assert.equal((await s.api("GET", "/api/auth/session", undefined, auth)).data.user.email, "a@b.co");
-
-    await s.api("POST", "/api/auth/signout", {}, auth);
-    assert.equal((await s.api("GET", "/api/voices", undefined, auth)).status, 401);
+    // the forum page lists it; importing the same session again reuses the project
+    const list = (await s.api("GET", `/api/gftn/events/${event.id}/projects`)).data;
+    assert.equal(list.length, 1);
+    assert.equal(list[0].sessionId, session.id);
+    const again = await s.waitJob((await s.api("POST", "/api/gftn/import", { event, items })).data.jobId, 60000);
+    assert.deepEqual(again.result.projects, [pid]);
   } finally {
     s.stop();
   }
