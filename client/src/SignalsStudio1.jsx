@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
@@ -43,6 +43,25 @@ const parseTime = (t) => {
 const newId = () => Math.random().toString(16).slice(2, 10);
 
 const MAX_SCENES = 10;
+
+// Several videos in one project: they sit one after another on one timeline (never joined into
+// one file: each clip is cut from its own video at render), and each
+// time on it belongs to one of them (p.sources: id, title, offset, duration).
+const Videos = createContext([]);
+const videoIndex = (list, t) => {
+  if (!list.length || !Number.isFinite(Number(t))) return -1;
+  const i = list.findIndex((v) => t >= v.offset && t < v.offset + v.duration);
+  return i >= 0 ? i : list.length - 1;
+};
+const shortTitle = (t, n = 28) => (String(t || "").length > n ? `${String(t).slice(0, n - 1)}…` : String(t || ""));
+// "V2 · Payments panel": which video a line or clip is from (nothing with one video)
+function VideoTag({ id: vid, t }) {
+  const list = useContext(Videos);
+  if (list.length < 2) return null;
+  const i = vid ? list.findIndex((v) => v.id === vid) : videoIndex(list, t);
+  if (i < 0) return null;
+  return <span className="s4chip vidtag" title={list[i].title}>V{i + 1} · {shortTitle(list[i].title)}</span>;
+}
 
 export function SignalsStudio1({ cfg, setCfg, engines, ollama, whisper, setError, setNotice }) {
   const [projects, setProjects] = useState([]);
@@ -91,7 +110,7 @@ export function SignalsStudio1({ cfg, setCfg, engines, ollama, whisper, setError
       <div className="card">
         <h3>Your Shorts projects</h3>
         {projects.length === 0 ? (
-          <p className="hint">Add a talk, pitch, panel or interview above. Each video becomes a project you can come back to.</p>
+          <p className="hint">Add a talk, pitch, panel or interview above, or start from a forum's sessions (several sessions make one project). Inside a project you can add more videos.</p>
         ) : (
           <ul className="chprojects">
             {projects.map((p) => (
@@ -99,7 +118,7 @@ export function SignalsStudio1({ cfg, setCfg, engines, ollama, whisper, setError
                 <button className="chproj" onClick={() => setOpenId(p.id)}>
                   <b>{p.title}</b>
                   <span>
-                    {fmt(p.duration)} · {p.clips ? `${p.clips} clip${p.clips > 1 ? "s" : ""}` : "no clips yet"}
+                    {p.videos > 1 ? `${p.videos} videos · ` : ""}{fmt(p.duration)} · {p.clips ? `${p.clips} clip${p.clips > 1 ? "s" : ""}` : "no clips yet"}
                     {p.renders ? ` · ${p.renders} Short${p.renders > 1 ? "s" : ""} made` : ""}
                   </span>
                 </button>
@@ -130,13 +149,16 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   useEffect(() => {
     if (!p?.transcript) return setCues([]);
     api.get(`/api/signals1/${id}/cues`).then(setCues).catch(() => setCues([]));
-  }, [id, p?.transcript?.name, p?.transcript?.lines]);
+  }, [id, p?.transcript?.name, p?.transcript?.lines, (p?.sources || []).map((v) => `${v.id}@${v.offset}`).join()]);
   const [templates, setTemplates] = useState([]);
   const loadTemplates = () => api.get("/api/shorts-templates").then(setTemplates).catch(() => {});
   const videoRef = useRef(null);
   const saveTimer = useRef(null);
   const latest = useRef(null);
   const stopAt = useRef(null);
+  const [vid, setVid] = useState(0); // several videos: which one the player shows
+  const vidOff = useRef(0); // where it starts on the timeline
+  const pendingSeek = useRef(null); // a jump into another video, made once it has loaded
   const queue = useRef([]); // v3: the next parts of a scene cut into parts
 
   async function load() {
@@ -155,7 +177,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     api.get("/api/voices").then(setVoices).catch(() => {});
     if (CANVAS_CARDS) loadTemplates();
     load().then((x) => {
-      if (x?.job) follow({ "shorts-draft": "draft", "shorts-render": "render", "shorts-check": "check", "shorts-event": "event" }[x.job.kind] || "transcribe", Promise.resolve({ jobId: x.job.id }));
+      if (x?.job) follow({ "shorts-draft": "draft", "shorts-render": "render", "shorts-check": "check", "shorts-event": "event", "shorts-sources": "sources" }[x.job.kind] || "transcribe", Promise.resolve({ jobId: x.job.id }));
     });
     return () => {
       // left with Back or a link just after a change: save it now
@@ -216,6 +238,11 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const runJob = async (kind, url, body) => {
     await flush();
     return follow(kind, api.post(url, body));
+  };
+  // a job started by another kind of request (PUT, DELETE)
+  const runReq = async (kind, request) => {
+    await flush();
+    return follow(kind, request());
   };
 
   async function pickSubs(f) {
@@ -337,25 +364,49 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     setP(await api.del(`/api/signals1/${id}/renders/${r.id}`).catch((e) => (setError(e.message), p)));
   }
 
-  // Player helpers: jump to a time, or play one clip and stop at its end.
-  const now = () => videoRef.current?.currentTime || 0;
-  function playClip(s) {
+  // Player helpers: jump to a time, or play one clip and stop at its end. Times are on the
+  // project's timeline; with several videos the player shows the one the time is in (its own
+  // file, switched when needed) and the time in it.
+  const vids = p?.sources || [];
+  const shownVid = Math.min(vid, Math.max(0, vids.length - 1));
+  vidOff.current = vids[shownVid]?.offset || 0;
+  const now = () => (videoRef.current?.currentTime || 0) + vidOff.current;
+  function seek(t, play = false) {
     const v = videoRef.current;
     if (!v) return;
+    const i = Math.max(0, videoIndex(vids, t));
+    const local = Math.max(0, t - (vids[i]?.offset || 0));
+    if (vids.length > 1 && i !== shownVid) {
+      // the other video loads first; the jump happens once it has (onLoadedMetadata)
+      pendingSeek.current = { local, play };
+      setVid(i);
+      return;
+    }
+    v.currentTime = local;
+    if (play) v.play().catch(() => {});
+  }
+  function onVideoLoaded() {
+    const v = videoRef.current;
+    const go = pendingSeek.current;
+    if (!v || !go) return;
+    pendingSeek.current = null;
+    v.currentTime = go.local;
+    if (go.play) v.play().catch(() => {});
+  }
+  function playClip(s) {
     const parts = s.parts?.length >= 2 ? s.parts : [s];
     queue.current = parts.slice(1);
-    v.currentTime = parts[0].start;
     stopAt.current = parts[0].end;
-    v.play().catch(() => {});
+    seek(parts[0].start, true);
   }
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
     const tick = () => {
-      if (stopAt.current != null && v.currentTime >= stopAt.current) {
+      if (stopAt.current != null && v.currentTime + vidOff.current >= stopAt.current) {
         const next = queue.current.shift();
         if (next) {
-          v.currentTime = next.start;
+          seek(next.start, true);
           stopAt.current = next.end;
         } else {
           v.pause();
@@ -384,7 +435,9 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const setMode = (m) => setShort({ ...short, look: { ...look, pickMode: m, ...(m === "summary" && seconds < 60 ? { pickSeconds: 60 } : {}) } });
   const setSeconds = (n) => setLook("pickSeconds", n);
   const assetUrl = (a) => (!a ? "" : a.startsWith("tpl/") ? `/shorts-tpl/${a.slice(4)}` : `${p.base}${a}`);
-  const frameUrl = (t) => `/api/signals1/${id}/frame?t=${(Number(t) || 0).toFixed(1)}`;
+  // the timeline changes when videos are added, moved or removed: frames asked for again then
+  const vkey = encodeURIComponent((p.sources || []).map((v) => v.id).join("."));
+  const frameUrl = (t) => `/api/signals1/${id}/frame?t=${(Number(t) || 0).toFixed(1)}&v=${vkey}`;
   // Use a design: its pictures are copied into this project first.
   const applyTemplate = async (t, prev) => {
     try {
@@ -429,11 +482,12 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     ["graphic", "Graphic video", "talk → animated scenes"],
   ];
   return (
+    <Videos.Provider value={p.sources || []}>
     <div className="s4">
       <div className="chtop">
         <button className="ghost sm" onClick={async () => { await flush().catch(() => {}); onClose(); }}>← All projects</button>
         <input className="chname" value={title} onChange={(e) => setTitle(e.target.value)} onBlur={rename} onKeyDown={(e) => e.key === "Enter" && e.target.blur()} />
-        <span className="muted">{fmt(p.duration)} · {p.width}×{p.height}</span>
+        <span className="muted">{p.sources?.length > 1 ? `${p.sources.length} videos · ` : ""}{fmt(p.duration)} · {p.width}×{p.height}</span>
         <span className={`savestate ${saved}`}>{saved === "saving" ? "Saving…" : saved === "error" ? "Not saved" : "Saved on this Mac"}</span>
         <span className="grow" />
         <button className="iconbtn danger" onClick={removeProject} disabled={!!busy} title="Delete this project" aria-label="Delete this project"><Icon name="trash" /></button>
@@ -452,6 +506,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
       {!p.videoOk && <p className="hint warn">The video file has moved or been deleted ({p.videoPath}). Add it again to keep editing.</p>}
 
       <div className="s4pane" hidden={curTab !== "source"}>
+      <VideosCard p={p} id={id} setP={setP} busy={busy} job={job} run={runReq} setError={setError} />
       <EventCard p={p} id={id} setP={setP} busy={busy} job={job} runJob={runJob} setError={setError} />
 
       <section className="card chstep">
@@ -488,8 +543,17 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
 
       <div className="shgrid" hidden={curTab !== "moments" && curTab !== "style"}>
         <div className="shplayer">
+          {vids.length > 1 && (
+            <div className="seg sm vidpick" role="group" aria-label="Video in the player">
+              {vids.map((v, i) => (
+                <button key={v.id} className={i === shownVid ? "on" : ""} onClick={() => seek(v.offset)} title={`${v.title} · starts at ${mmss(v.offset)} on the timeline`}>
+                  V{i + 1} · {shortTitle(v.title, 18)}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="player">
-            <video ref={videoRef} src={`/api/signals1/${id}/video`} controls preload="metadata" />
+            <video ref={videoRef} src={`/api/signals1/${id}/video?src=${vids[shownVid]?.id || ""}&v=${vkey}`} controls preload="metadata" onLoadedMetadata={onVideoLoaded} />
           </div>
           <p className="hint">Scrub here to find moments; use <b>⤓ now</b> next to a time to take the player's position.</p>
           <div className="card shtotal">
@@ -514,7 +578,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
               busy={busy}
               canRun={!!p.transcript}
               find={() => runJob("topics", `/api/signals1/${id}/topics`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel })}
-              play={(t) => { const v = videoRef.current; if (v) { v.currentTime = t.start; v.play().catch(() => {}); } }}
+              play={(t) => seek(t.start, true)}
             />
             {busy === "topics" && job && <JobStatus job={job} />}
             <div className="seg sm shmode">
@@ -955,6 +1019,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
       </section>
       </div>
     </div>
+    </Videos.Provider>
   );
 }
 
@@ -1265,6 +1330,7 @@ function ClipRow({ s, k, n, lines, max, now, play, set, snap, editing, setEditin
             {role.length > 0 && <span className="s4crole">{role.filter(Boolean).join(", ")}</span>}
           </div>
           <div className="s4cl2">
+            <VideoTag t={s.start} />
             <span className="s4chip mono">{fmt(s.start)} – {fmt(s.end)}</span>
             <span className="s4chip mono">{plen(s).toFixed(1)} s</span>
             {s.parts?.length >= 2 && <span className="s4chip">{s.parts.length} parts</span>}
@@ -2127,9 +2193,12 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
   const look = short.look;
   const quotes = short.quotes || [];
   const max = look.quoteMax || 20;
+  const vids = useContext(Videos);
+  const [vf, setVf] = useState(""); // several videos: only the lines of this one ("" = all)
+  const inView = (q) => !vf || q.source === vf;
   const [found, setFound] = useState({});
   const [again, setAgain] = useState(0); // v4: asks again once the video's pauses are found
-  const key = JSON.stringify([quotes.map((q) => [q.id, q.kind, q.text, q.refined, q.off, q.start, q.end, q.parts]), max, look.wholeSentences, look.tighten, look.silenceDb, look.silenceMin, look.silencePad, again]);
+  const key = JSON.stringify([vids.map((v) => [v.id, v.offset]), quotes.map((q) => [q.id, q.kind, q.text, q.refined, q.off, q.start, q.end, q.parts]), max, look.wholeSentences, look.tighten, look.silenceDb, look.silenceMin, look.silencePad, again]);
   useEffect(() => {
     if (!quotes.some((q) => q.text) || !hasTranscript) return setFound({});
     const t = setTimeout(() => {
@@ -2147,7 +2216,8 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
     return () => clearTimeout(t);
   }, [key, hasTranscript]);
   const setQuotes = (f) => setShort((s) => ({ ...s, quotes: f(s.quotes || []) }));
-  const add = (kind) => setQuotes((list) => [...list, { id: Math.random().toString(36).slice(2, 10), kind, text: "", off: false }]);
+  const add = (kind) => setQuotes((list) => [...list, { id: Math.random().toString(36).slice(2, 10), kind, text: "", off: false, ...(vf ? { source: vf } : {}) }]);
+  const showAll = (on) => setQuotes((list) => list.map((q) => (inView(q) ? { ...q, off: !on } : q)));
   const change = (id, part) => setQuotes((list) => list.map((q) => (q.id === id ? { ...q, ...part } : q)));
   const remove = (id) => setQuotes((list) => list.filter((q) => q.id !== id));
   const flag = (k) => ({ ...(look.flags?.[k] || {}) });
@@ -2169,7 +2239,7 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
         <label className="qmax">
           Up to{" "}
           <select value={max} onChange={(e) => setShort((s) => ({ ...s, look: { ...s.look, quoteMax: Number(e.target.value) } }))}>
-            {[5, 10, 15, 20, 25, 30].map((n) => <option key={n} value={n}>{n} seconds</option>)}
+            {[5, 10, 15, 20, 25, 30, 45, 60, 90, 120].map((n) => <option key={n} value={n}>{n} seconds</option>)}
           </select>
         </label>
       </div>
@@ -2198,6 +2268,17 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
         <span className="muted">Shows who speaks (name, role) and how the camera will frame them, before you render. Takes about a minute.</span>
       </div>
       {busy === "check" && job && <JobStatus job={job} />}
+      {vids.length > 1 && (
+        <div className="row wrap qvids">
+          <select value={vf} onChange={(e) => setVf(e.target.value)} title="Show the Signals of one video">
+            <option value="">All {vids.length} videos ({quotes.length} lines)</option>
+            {vids.map((v, i) => <option key={v.id} value={v.id}>V{i + 1} · {shortTitle(v.title, 60)} ({quotes.filter((q) => q.source === v.id).length})</option>)}
+          </select>
+          <button className="ghost sm" onClick={() => showAll(true)} title="Tick Show on every line listed">Show all{vf ? " of this video" : ""}</button>
+          <button className="ghost sm" onClick={() => showAll(false)} title="Untick Show on every line listed">Hide all{vf ? " of this video" : ""}</button>
+          <span className="muted">Each Signal is found only in its own video. Lines from every video play together, Bold → Fresh → Insightful.</span>
+        </div>
+      )}
       {quotes.some((q) => q.text) && (
         <p className="qsum">
           <b>{shown}</b> line{shown === 1 ? "" : "s"} in the video · <b>{found.seconds ?? 0} s</b> of {max} s
@@ -2205,7 +2286,7 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
       )}
       {KINDS.map(([k, name, color, text]) => {
         const f = flag(k);
-        const rows = quotes.filter((q) => q.kind === k);
+        const rows = quotes.filter((q) => q.kind === k && inView(q));
         return (
           <div key={k} className="qgroup">
             <div className="qghead">
@@ -2228,6 +2309,7 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
                   <input className="qinput" value={q.text} autoFocus={!q.text} onChange={(e) => change(q.id, { text: e.target.value, refined: "", start: null, end: null })} placeholder={`Type or paste a ${name} line, as it is said`} />
                   <button className="iconbtn danger" onClick={() => remove(q.id)} title="Delete this line"><Icon name="trash" /></button>
                   <div className="qmeta">
+                    <VideoTag id={q.source} t={m?.start} />
                     {m && m.start !== null && (
                       <button className="ghost xs" onClick={() => playClip({ start: m.start, end: m.end, parts: q.parts })} title="Play it in the player">
                         <Icon name="play" /> {plen({ ...m, parts: q.parts }).toFixed(1)} s
@@ -2661,6 +2743,82 @@ function FormCardRow({ c, k, n, now, upload, assetUrl, preview, accent, set, onM
 // v4: the event data (an agenda export): which session this video is, its people with their
 // photos, and a button to use them for the names, name straps, Speakers card and event name.
 const hm = (t) => String(t || "").slice(0, 5);
+// The project's videos: one, or several one after another on the timeline (each with where it
+// starts on it). Add sessions from the forum or video files, reorder, rename, remove.
+function VideosCard({ p, id, setP, busy, job, run, setError }) {
+  const list = p.sources || [];
+  const [names, setNames] = useState({});
+  const [adding, setAdding] = useState(false);
+  const order = (i, d) => {
+    const ids = list.map((v) => v.id);
+    [ids[i], ids[i + d]] = [ids[i + d], ids[i]];
+    return run("sources", () => api.put(`/api/signals1/${id}/sources/order`, { ids }));
+  };
+  const remove = (v) => {
+    if (!confirm(`Remove “${v.title}” from this project? Its clips and Signals lines are removed, and the clips of the videos after it move up. The video file itself is kept.`)) return;
+    return run("sources", () => api.del(`/api/signals1/${id}/sources/${v.id}`));
+  };
+  const addFile = (m) => {
+    if (!m) return;
+    setAdding(false);
+    return run("sources", () => api.post(`/api/signals1/${id}/sources`, { add: [{ path: m.path, name: m.name }] }));
+  };
+  const rename = async (v) => {
+    const title = (names[v.id] ?? v.title).trim();
+    if (!title || title === v.title) return;
+    setP(await api.patch(`/api/signals1/${id}/sources/${v.id}`, { title }).catch((e) => (setError(e.message), p)));
+  };
+  const ev = p.gftn?.eventId;
+  return (
+    <section className="card chstep vidcard">
+      <div className="chstephead">
+        <h3><span className="snum"><Icon name="film" size={14} /></span> Videos</h3>
+        <span className="hint">
+          {list.length > 1
+            ? `${list.length} videos one after another (${fmt(p.duration)}), each kept as its own file: every clip is cut from its own video when the Short is made. Their Signals are listed together in Moments.`
+            : "Add more sessions or videos to make one Short from several of them."}
+        </span>
+      </div>
+      <ol className="vidlist">
+        {list.map((v, i) => (
+          <li key={v.id} className={v.exists ? "" : "missing"}>
+            <span className="snum">{i + 1}</span>
+            {v.gftn?.thumbnail ? <img className="vidthumb" src={v.gftn.thumbnail} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <span className="vidthumb empty"><Icon name="film" /></span>}
+            <div className="vidbody">
+              <input className="vidname" value={names[v.id] ?? v.title} onChange={(e) => setNames((n) => ({ ...n, [v.id]: e.target.value }))} onBlur={() => rename(v)} onKeyDown={(e) => e.key === "Enter" && e.target.blur()} disabled={!!busy} />
+              <span className="muted">
+                {list.length > 1 && <>starts at {mmss(v.offset)} · </>}
+                {fmt(v.duration)} · {v.lines ? `${v.lines} subtitle lines` : "no subtitles"}
+                {v.gftn?.signals ? ` · ${v.gftn.signals} Signals` : ""}
+                {v.session ? ` · ${v.session.people} people` : ""}
+              </span>
+              {!v.exists && <span className="hint warn">The video file is missing ({v.path}).</span>}
+            </div>
+            <span className="row tightrow">
+              <button className="iconbtn" onClick={() => order(i, -1)} disabled={!!busy || i === 0} title="Move up"><Icon name="up" /></button>
+              <button className="iconbtn" onClick={() => order(i, 1)} disabled={!!busy || i === list.length - 1} title="Move down"><Icon name="down" /></button>
+              <button className="iconbtn danger" onClick={() => remove(v)} disabled={!!busy || list.length < 2} title={list.length < 2 ? "The project's only video" : "Remove this video from the project"}><Icon name="trash" /></button>
+            </span>
+          </li>
+        ))}
+      </ol>
+      <div className="row wrap">
+        {ev && (
+          <a className={`btn ghost sm${busy ? " disabled" : ""}`} href={`/forums/${ev}/add/${id}`} onClick={(e) => busy && e.preventDefault()}>
+            <Icon name="plus" size={14} /> Add sessions from {p.gftn.eventTitle || "the forum"}
+          </a>
+        )}
+        <button className="ghost sm" onClick={() => setAdding((x) => !x)} disabled={!!busy}>
+          <Icon name="folder" /> {adding ? "Cancel" : "Add a video file"}
+        </button>
+      </div>
+      {adding && <MovieSource movie={null} setMovie={addFile} meta={{ title: "x" }} setMeta={() => {}} setError={setError} heading="Another video" what="video" />}
+      {busy === "sources" && job && <JobStatus job={job} />}
+      {list.length > 1 && <p className="hint">Removing or reordering videos moves the clips with their video. The Graphic video plans its scenes on the timeline: plan them again after such a change.</p>}
+    </section>
+  );
+}
+
 function EventCard({ p, id, setP, busy, job, runJob, setError }) {
   const [events, setEvents] = useState(null);
   const [eid, setEid] = useState(p.agenda?.event?.id || "");
@@ -2709,15 +2867,39 @@ function EventCard({ p, id, setP, busy, job, runJob, setError }) {
     </label>
   );
 
+  const multi = (p.sources || []).length > 1;
   return (
     <section className="card chstep evcard">
       <div className="chstephead">
         <h3><span className="snum">★</span> Event</h3>
         <span className="hint">
-          {ag ? <>{ag.event.title}</> : "Load the event file to get speaker names and photos."}
+          {ag ? <>{ag.event.title}{multi && ag.sessions?.length ? ` · the people of ${ag.sessions.length} sessions together` : ""}</> : multi ? "None of the videos has its session in the event data." : "Load the event file to get speaker names and photos."}
         </span>
       </div>
-      {events === null ? null : !events.length ? (
+      {multi ? (
+        ag && (
+          <>
+            <div className="evpeople">
+              {ag.session.people.map((x) => (
+                <div key={x.name} className="evperson">
+                  {x.image ? <img src={x.image} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <span className="evnoimg"><Icon name="mic" /></span>}
+                  <div>
+                    <b>{x.name}{x.role === "moderator" && <span className="evrole">Moderator</span>}</b>
+                    <span>{x.title}</span>
+                    <span className="muted">{x.org}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="row wrap">
+              <button className="primary sm" disabled={!!busy} onClick={() => runJob("event", `/api/signals1/${id}/agenda/apply`, {})}>
+                <Icon name="wand" /> {busy === "event" ? "Applying…" : "Use these names and photos"}
+              </button>
+            </div>
+            {busy === "event" && job && <JobStatus job={job} />}
+          </>
+        )
+      ) : events === null ? null : !events.length ? (
         <div className="row wrap">{filePick("Load event data (.json)…")}</div>
       ) : (
         <>

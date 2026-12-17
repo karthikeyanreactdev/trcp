@@ -711,11 +711,11 @@ app.use("/shorts-files", express.static(shortsStore.root));
 mountShorts3(app, { root: path.join(WORKSPACE, "shorts3"), jobs, startJob, chapterRoute, cardTemplates });
 // Shorts v4: a copy of v3 with its own projects and code (v2 and v3 are unchanged)
 mountShorts4(app, { root: path.join(WORKSPACE, "shorts4"), jobs, startJob, chapterRoute, cardTemplates });
-const shorts5Store = mountShorts5(app, { root: path.join(WORKSPACE, "shorts5"), jobs, startJob, chapterRoute, cardTemplates });
+mountShorts5(app, { root: path.join(WORKSPACE, "shorts5"), jobs, startJob, chapterRoute, cardTemplates });
 // Signals v1: a copy of v5 with its own projects and code (v5 is unchanged)
-mountSignals1(app, { root: path.join(WORKSPACE, "signals1"), jobs, startJob, chapterRoute, cardTemplates });
-// GFTN forums: replays and Signals of the chosen sessions become Shorts v5 projects
-mountGftnImport(app, { store: shorts5Store, eventsRoot: path.join(WORKSPACE, "shorts5-events"), uploads: UPLOADS, startJob, chapterRoute });
+const signals1Store = mountSignals1(app, { root: path.join(WORKSPACE, "signals1"), jobs, startJob, chapterRoute, cardTemplates });
+// GFTN sessions become Signals v1 projects (several sessions in one project)
+mountGftnImport(app, { store: signals1Store, eventsRoot: path.join(WORKSPACE, "signals1-events"), uploads: UPLOADS, startJob, chapterRoute });
 
 // Production: serve the built React app.
 const dist = path.join(ROOT, "dist");

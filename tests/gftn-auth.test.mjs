@@ -87,7 +87,7 @@ test("the server lets in only a token GFTN accepts", async () => {
   }
 });
 
-test("a GFTN session becomes a Shorts v5 project with subtitles, people and Signals", async () => {
+test("GFTN sessions become one Signals v1 project: subtitles, people and Signals of each, more sessions added later", async () => {
   const s = await startServer();
   try {
     const event = { id: "6a9e5c7c173e458f0ab39061", title: "Black Swan Summit India 2026", city: "Bhubaneswar", sdate: "2026-02-05", edate: "2026-02-06" };
@@ -104,19 +104,22 @@ test("a GFTN session becomes a Shorts v5 project with subtitles, people and Sign
       speakers: [{ name: "Asha Rao", job_title: "CEO", organization: "Acme" }],
       moderators: [],
     };
+    const second = { ...session, id: "6a9e5c7d173e458f0ab3907f", title: "Closing Panel", video: { ...session.video, id: "69a0fa1b438372056aa3f107" }, speakers: [{ name: "Asha Rao", job_title: "CEO", organization: "Acme" }, { name: "Li Wei", job_title: "CTO", organization: "Beta" }] };
     const items = [{ session, fileUrl: `${up()}/replay.mp4`, subtitleUrl: `${up()}/subs.vtt`, signals: [{ kind: "bold", text: "Hello there.", speakerName: "Asha Rao" }] }];
-    const { data } = await s.api("POST", "/api/gftn/import", { event, sessions: [session], items });
+    const { data } = await s.api("POST", "/api/gftn/import", { event, sessions: [session, second], items });
     assert.ok(data.jobId, JSON.stringify(data));
     const job = await s.waitJob(data.jobId, 60000);
     assert.equal(job.status, "done", job.error);
     const pid = job.result.projects[0];
-    const p = (await s.api("GET", `/api/shorts5/${pid}`)).data;
+    const p = (await s.api("GET", `/api/signals1/${pid}`)).data;
     assert.equal(p.title, "Opening Remarks");
     assert.equal(p.transcript.lines, 2);
+    assert.equal(p.sources.length, 1);
     assert.equal(p.agenda.session.id, session.id);
     assert.equal(p.agenda.session.people[0].name, "Asha Rao");
     assert.equal(p.short.quotes[0].kind, "bold");
     assert.equal(p.short.quotes[0].speaker, "Asha Rao, CEO, Acme");
+    assert.equal(p.short.quotes[0].source, p.sources[0].id);
     assert.equal(p.gftn.eventId, event.id);
     assert.deepEqual(p.gftn.insights, ["One"]);
 
@@ -126,6 +129,33 @@ test("a GFTN session becomes a Shorts v5 project with subtitles, people and Sign
     assert.equal(list[0].sessionId, session.id);
     const again = await s.waitJob((await s.api("POST", "/api/gftn/import", { event, items })).data.jobId, 60000);
     assert.deepEqual(again.result.projects, [pid]);
+
+    // a second session added to the project: joined after the first, its Signals listed too
+    const more = [{ session: second, fileUrl: `${up()}/replay.mp4`, subtitleUrl: `${up()}/subs.vtt`, signals: [{ kind: "fresh", text: "Good to see you.", speakerName: "Li Wei" }] }];
+    const added = await s.waitJob((await s.api("POST", "/api/gftn/import", { event, items: more, projectId: pid })).data.jobId, 120000);
+    assert.equal(added.status, "done", added.error);
+    const q = (await s.api("GET", `/api/signals1/${pid}`)).data;
+    assert.equal(q.sources.length, 2);
+    assert.ok(Math.abs(q.sources[1].offset - q.sources[0].duration) < 0.01);
+    assert.ok(Math.abs(q.duration - q.sources[0].duration * 2) < 0.05, q.duration);
+    assert.equal(q.transcript.lines, 4);
+    assert.equal(q.videoPath, q.sources[0].path); // nothing joined: each video stays its own file
+    assert.equal(fs.readdirSync(path.dirname(q.sources[1].path)).filter((f) => /joined/.test(f)).length, 0);
+    assert.deepEqual(q.short.quotes.map((x) => [x.kind, x.source]), [["bold", q.sources[0].id], ["fresh", q.sources[1].id]]);
+    assert.deepEqual(q.agenda.session.people.map((x) => x.name), ["Asha Rao", "Li Wei"]);
+    assert.equal(q.gftn.sessions.length, 2);
+    // each Signal is found in its own video
+    const m = (await s.api("POST", `/api/signals1/${pid}/match-quotes`, { quotes: q.short.quotes, max: 30 })).data;
+    assert.ok(m.quotes[0].start < q.sources[1].offset && m.quotes[1].start >= q.sources[1].offset, JSON.stringify(m.quotes.map((x) => x.start)));
+
+    // removing the first video moves the second to the start
+    const gone = await s.waitJob((await s.api("DELETE", `/api/signals1/${pid}/sources/${q.sources[0].id}`)).data.jobId, 60000);
+    assert.equal(gone.status, "done", gone.error);
+    const r = (await s.api("GET", `/api/signals1/${pid}`)).data;
+    assert.equal(r.sources.length, 1);
+    assert.equal(r.short.quotes.length, 1);
+    assert.equal(r.transcript.lines, 2);
+    assert.equal(r.videoPath, r.sources[0].path);
   } finally {
     s.stop();
   }

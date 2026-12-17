@@ -25,6 +25,7 @@ import { cached } from "./analysis-cache.js";
 import { cachedPiece, prunePieces, fileStamp, fileHash, codeStamp } from "./piece-cache.js";
 import { calmTrack } from "./calm.js";
 import { rulePunch, findPunch, keyWord, punchAss, quietCaptions, pushInFilter, sfxCues } from "./signals1-flair.js";
+import { sourcesOf, sourcesView, cuesWithin, keepInOwnVideo, splitSrt, videosBrief, videoRef, partAt, inputAt, boundsAt, refFiles, refExists, perVideo } from "./signals1-sources.js";
 import { measure as measureLoudness, gainTo, normalizeFile, DEFAULTS as LOUD } from "./loudness.js";
 // v4: every program a job starts is tracked, so Stop can end it at once
 const spawn = (...a) => track(spawnRaw(...a));
@@ -281,6 +282,7 @@ function quote(q = {}) {
     kind: TAGS.includes(q.kind) ? q.kind : "bold",
     text: String(q.text || "").replace(/\s+/g, " ").trim().slice(0, 600),
     off: q.off === true, // unticked: kept in the list, never shown
+    source: q.source ? String(q.source).replace(/[^\w-]/g, "").slice(0, 40) : undefined, // the video it is from (several videos)
     speaker: String(q.speaker || "").replace(/\s+/g, " ").trim().slice(0, 160), // "Name, role, company"
     parts: tidyParts(q.parts), // several pieces cut together (hand-set)
     // the line as it should play, edited from the words said (trimmed at the start or end);
@@ -428,7 +430,7 @@ async function heardIn(videoPath, t0, len) {
   await fsp.mkdir(tmp, { recursive: true });
   try {
     const wav = path.join(tmp, "w.wav");
-    await run("ffmpeg", ["-y", "-v", "error", "-ss", t0.toFixed(2), "-t", String(len), "-i", videoPath, "-ar", "16000", "-ac", "1", wav]);
+    await run("ffmpeg", ["-y", "-v", "error", ...inputAt(videoPath, t0, len), "-ar", "16000", "-ac", "1", wav]);
     await run(whisperCli, ["-m", st.modelPath, "-f", wav, "-l", "auto", "-oj", "-of", path.join(tmp, "w"), "-np"]);
     const j = JSON.parse(await fsp.readFile(path.join(tmp, "w.json"), "utf8"));
     const words = (j.transcription || []).map((x) => String(x.text || "")).join(" ").split(/\s+/).map(norm).filter(Boolean);
@@ -607,7 +609,7 @@ async function heardTimed(videoPath, a, b) {
   await fsp.mkdir(tmp, { recursive: true });
   try {
     const wav = path.join(tmp, "c.wav");
-    await run("ffmpeg", ["-y", "-v", "error", "-ss", a.toFixed(2), "-t", (b - a + 0.3).toFixed(2), "-i", videoPath, "-ar", "16000", "-ac", "1", wav]);
+    await run("ffmpeg", ["-y", "-v", "error", ...inputAt(videoPath, a, b - a + 0.3), "-ar", "16000", "-ac", "1", wav]);
     await run(whisperCli, ["-m", st.modelPath, "-f", wav, "-l", "auto", "-ojf", "-of", path.join(tmp, "c"), "-np", "-nfa", ...(dtwPreset(st.modelPath) ? ["-dtw", dtwPreset(st.modelPath)] : [])]);
     const j = JSON.parse(await fsp.readFile(path.join(tmp, "c.json"), "utf8"));
     const words = [];
@@ -729,9 +731,9 @@ export async function alignClip(p, sg, words, env, look) {
   const after = words.slice(i1 + 1, i1 + 4).map((w) => w.text); // the start of what is said after
   let start = a;
   let end = b;
-  const c1 = await cutByEar(p.videoPath, env, look, a, inside.slice(0, 3), "start", before);
+  const c1 = await cutByEar(videoRef(p), env, look, a, inside.slice(0, 3), "start", before);
   if (c1 !== null) start = Math.max(0, c1);
-  const c2 = await cutByEar(p.videoPath, env, look, b, inside.slice(-3), "end", after);
+  const c2 = await cutByEar(videoRef(p), env, look, b, inside.slice(-3), "end", after);
   if (c2 !== null) end = Math.min(p.duration || c2, c2);
   // an edge the check above couldn't settle (no pause between the sentences, or Whisper spells a
   // word differently: "1" / "one", "other" / "another"): Whisper listens a little past the edge,
@@ -741,16 +743,16 @@ export async function alignClip(p, sg, words, env, look) {
   // clip ran on into the next sentence.
   let e1 = null;
   let e2 = null;
-  if (c1 === null && env) e1 = await edgeByWords(p.videoPath, env, look, start, end, inside, "start");
+  if (c1 === null && env) e1 = await edgeByWords(videoRef(p), env, look, start, end, inside, "start");
   if (e1 !== null) start = Math.max(0, e1);
-  if (c2 === null && env) e2 = await edgeByWords(p.videoPath, env, look, start, end, inside, "end");
+  if (c2 === null && env) e2 = await edgeByWords(videoRef(p), env, look, start, end, inside, "end");
   if (e2 !== null) end = Math.min(p.duration || e2, e2);
   // v4: a scene doesn't open on a reply or filler word ("Right.", "Yeah,", "You know, so"): the
   // cut moves to just before the next word (as Whisper hears it), and the captions drop them too
   let dropLead = 0;
   let dropHeard = "";
   if (!multi && env) {
-    const f = await skipFillers(p.videoPath, env, look, start, end, inside);
+    const f = await skipFillers(videoRef(p), env, look, start, end, inside);
     if (f) (start = f.start), (dropLead = f.drop), (dropHeard = f.heard);
   }
   const moved = Math.abs(start - a) + Math.abs(end - b);
@@ -765,18 +767,18 @@ export async function alignClip(p, sg, words, env, look) {
     sg = { ...sg, captionText: capWords.join(" ") };
   }
   const startsAt = async (t, w1, w2) => {
-    const h = await heardIn(p.videoPath, t - 0.03, 1.6);
+    const h = await heardIn(videoRef(p), t - 0.03, 1.6);
     if (!h || !h.length) return false;
     const a1 = norm(w1 || "");
     const a2 = norm(w2 || "");
     return sameWord(h[0], a1) && (!a2 || h.length < 2 || sameWord(h[1], a2));
   };
-  const sayTimed = multi ? null : (await timeByEar(p.videoPath, capWords, start, end)) || (await timeBySound(capWords, start, end, env, look, startsAt));
+  const sayTimed = multi ? null : (await timeByEar(videoRef(p), capWords, start, end)) || (await timeBySound(capWords, start, end, env, look, startsAt));
   if (sayTimed) sg = { ...sg, sayTimed };
   // a clip in several parts: each part's words timed by the voice on their own
   if (multi && !sg.captionText) {
     const parts = sg.parts.map((x, k) => ({ ...x, ...(k === 0 ? { start } : {}), ...(k === sg.parts.length - 1 ? { end } : {}) }));
-    const timed = await timePartsByEar(p.videoPath, parts, words);
+    const timed = await timePartsByEar(videoRef(p), parts, words);
     if (timed) sg = { ...sg, sayTimed: timed };
   }
   const out = multi ? { ...sg, start, end, parts: sg.parts.map((x, k) => ({ ...x, ...(k === 0 ? { start } : {}), ...(k === sg.parts.length - 1 ? { end } : {}) })) } : { ...sg, start, end };
@@ -924,21 +926,31 @@ export function lastSentenceEndIn(words, a, b) {
 // own background and speech levels (rooms and microphones differ across a talk).
 const SILENCE_DIR = path.join(WORKSPACE, "silence");
 const STEP = 0.01;
-function silenceFile(videoPath) {
-  let size = 0;
-  let mtime = 0;
-  try {
-    const st = fs.statSync(videoPath);
-    size = st.size;
-    mtime = Math.round(st.mtimeMs);
-  } catch {}
-  // the file's time is part of the key: a video replaced by another of the same size is measured again
-  return path.join(SILENCE_DIR, `${crypto.createHash("sha1").update(`${videoPath}|${size}|${mtime}`).digest("hex").slice(0, 16)}.env`);
+function silenceFile(v) {
+  // several videos: the key of each, joined (one video: the same key as before)
+  const stamp = refFiles(v).map((f) => {
+    let size = 0;
+    let mtime = 0;
+    try {
+      const st = fs.statSync(f);
+      size = st.size;
+      mtime = Math.round(st.mtimeMs);
+    } catch {}
+    // the file's time is part of the key: a video replaced by another of the same size is measured again
+    return `${f}|${size}|${mtime}`;
+  }).join("+");
+  return path.join(SILENCE_DIR, `${crypto.createHash("sha1").update(stamp).digest("hex").slice(0, 16)}.env`);
 }
 const envs = new Map();
 // the loudness envelope (dB, one value per 10 ms) when the video was measured already, else null
 export function cachedSilence(p) {
-  const f = silenceFile(p.videoPath);
+  const v = videoRef(p);
+  if (typeof v !== "string") {
+    // several videos: each measured on its own, put one after another on the timeline
+    const each = v.parts.map((x) => cachedSilence({ videoPath: x.path }));
+    return each.every(Boolean) ? stitchEnvs(v, each) : null;
+  }
+  const f = silenceFile(v);
   if (envs.has(f)) return envs.get(f);
   try {
     const buf = fs.readFileSync(f);
@@ -950,15 +962,36 @@ export function cachedSilence(p) {
   }
 }
 const scanning = new Map();
-export function silenceMap(p, look, update = () => {}) {
+// several videos: their envelopes one after another, each exactly as long as its video
+function stitchEnvs(v, each) {
+  const f = silenceFile(v);
+  if (envs.has(f)) return envs.get(f);
+  const lens = v.parts.map((x) => Math.round(x.duration / STEP));
+  const db = new Int8Array(lens.reduce((a, n) => a + n, 0)).fill(-100);
+  let at = 0;
+  v.parts.forEach((x, i) => {
+    db.set(each[i].db.subarray(0, lens[i]), at);
+    at += lens[i];
+  });
+  const env = { db };
+  envs.set(f, env);
+  return env;
+}
+export async function silenceMap(p, look, update = () => {}) {
   const have = cachedSilence(p);
-  if (have) return Promise.resolve(have);
-  const f = silenceFile(p.videoPath);
+  if (have) return have;
+  const v = videoRef(p);
+  if (typeof v !== "string") {
+    const each = [];
+    for (const x of v.parts) each.push(await silenceMap({ videoPath: x.path }, look, update));
+    return stitchEnvs(v, each);
+  }
+  const f = silenceFile(v);
   if (!scanning.has(f)) {
     update({ step: "Measuring the sound, to find the pauses" });
     scanning.set(f, new Promise((resolve, reject) => {
       const per = 80; // 8000 samples a second: 80 per 10 ms
-      const pr = spawn("ffmpeg", ["-v", "error", "-i", p.videoPath, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], { stdio: ["ignore", "pipe", "pipe"] });
+      const pr = spawn("ffmpeg", ["-v", "error", "-i", v, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"], { stdio: ["ignore", "pipe", "pipe"] });
       const out = [];
       let sum = 0;
       let n = 0;
@@ -1087,7 +1120,8 @@ export function matchQuote(text, cues) {
 // then every clip lands on the wrong words. Returns { info, text }: `text` is the subtitles
 // moved into step when the check is sure (null otherwise).
 export async function syncTranscript(p, update = () => {}) {
-  if (!p.srtText || /^whisper/i.test(p.subtitlesName || "") || !fs.existsSync(p.videoPath)) return null;
+  // several videos: each video's subtitles are its own (a single offset can't fit them all)
+  if (!p.srtText || /^whisper/i.test(p.subtitlesName || "") || typeof videoRef(p) !== "string" || !fs.existsSync(p.videoPath)) return null;
   const cues = parseSrt(p.srtText);
   update({ step: "Checking the subtitles' timing against the sound" });
   const segs = await vadSegments(p.videoPath).catch(() => null);
@@ -1120,8 +1154,16 @@ export function checkQuote(quote, start, end, cues) {
 
 // Every line with where it was found, and which ones play: Bold first, then Fresh, then
 // Insightful (each kind in the order given), while they fit in quoteMax seconds.
-export function placeQuotes(quotes, cues, max, look = {}, silences = null) {
+export function placeQuotes(quotes, cues, max, look = {}, silences = null, sources = null) {
   const words = cues.flatMap((c) => timeWords(c.text, c.start, c.end));
+  // several videos: a Signal is looked for only in its own video's lines
+  const byVideo = new Map();
+  const cuesOf = (q) => {
+    const src = q.source && sources?.length > 1 ? sources.find((x) => x.id === q.source) : null;
+    if (!src) return cues;
+    if (!byVideo.has(src.id)) byVideo.set(src.id, cuesWithin(cues, src));
+    return byVideo.get(src.id);
+  };
   // the subtitle words said between two times (a word counts when its middle is inside)
   const said = (a, b) => words.filter((w) => (w.start + w.end) / 2 >= a && (w.start + w.end) / 2 <= b).map((w) => w.text).join(" ");
   const found = quotes.map((q) => {
@@ -1131,7 +1173,7 @@ export function placeQuotes(quotes, cues, max, look = {}, silences = null) {
       return { ...q, start: pt[0].start, end: pt[pt.length - 1].end, edited: true, score: 1, said: pt.map((x) => said(x.start, x.end)).filter(Boolean).join(" … ") };
     }
     const hand = !q.refined && q.start !== null && q.end !== null && q.end > q.start + 0.3;
-    const m = q.refined ? matchQuote(q.refined, cues) : hand ? { start: q.start, end: q.end, score: 1 } : (q.text && matchQuote(q.text, cues)) || null;
+    const m = q.refined ? matchQuote(q.refined, cuesOf(q)) : hand ? { start: q.start, end: q.end, score: 1 } : (q.text && matchQuote(q.text, cuesOf(q))) || null;
     // v4: found from its words: on to the end of the sentence (never cut mid-sentence)
     let finish = null;
     if (m && !hand && look.wholeSentences !== false) {
@@ -1269,7 +1311,7 @@ export function tidyShort(short = {}, total = Infinity) {
   look.sceneMax = Math.max(4, Math.min(30, Number(look.sceneMax) || 12));
   if (!["insights", "summary"].includes(look.pickMode)) look.pickMode = "insights";
   look.pickSeconds = Math.max(15, Math.min(180, Number(look.pickSeconds) || 45));
-  look.quoteMax = Math.max(5, Math.min(30, Math.round((Number(look.quoteMax) || 20) / 5) * 5));
+  look.quoteMax = Math.max(5, Math.min(120, Math.round((Number(look.quoteMax) || 20) / 5) * 5));
   look.wholeSentences = look.wholeSentences !== false;
   look.wordTimes = look.wordTimes !== false;
   look.tighten = look.tighten !== false;
@@ -1292,7 +1334,7 @@ export function tidyShort(short = {}, total = Infinity) {
   return {
     title: String(short.title || "").slice(0, 120),
     intro: (short.intro || []).slice(0, 6).map(card),
-    quotes: (short.quotes || []).slice(0, 30).map(quote),
+    quotes: (short.quotes || []).slice(0, 120).map(quote),
     // the last "Check speakers": per line / scene id, where the speaker sits and their voice
     speakerCheck: tidyCheck(short.speakerCheck),
     speakersCard: tidySpeakersCard(short.speakersCard),
@@ -1413,7 +1455,8 @@ export function createShortsStore(root) {
       short: tidyShort(rest.short, rest.duration),
       transcript: srtText ? { name: p.subtitlesName || "transcript.srt", lines } : null,
       base: `/signals1-files/${p.id}/`,
-      videoOk: fs.existsSync(p.videoPath),
+      videoOk: refExists(videoRef(p)),
+      sources: sourcesView(p),
     };
   }
 
@@ -1431,12 +1474,16 @@ export function createShortsStore(root) {
         .filter((d) => fs.existsSync(fileOf(d)))
         .map((d) => {
           const p = load(d);
-          return { id: p.id, title: p.title, duration: p.duration, clips: p.short?.segments?.length || 0, renders: p.renders?.length || 0, updatedAt: p.updatedAt };
+          return { id: p.id, title: p.title, duration: p.duration, videos: p.sources?.length || 1, clips: p.short?.segments?.length || 0, renders: p.renders?.length || 0, updatedAt: p.updatedAt };
         })
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     },
     get: (id) => view(load(id)),
     load,
+    // several videos: a change made by signals1-sources.js (fn changes the project and returns it)
+    replace(id, fn) {
+      return view(save(fn(load(id))));
+    },
     async create(videoPath, name) {
       videoPath = videoPath && path.resolve(String(videoPath));
       if (!videoPath || !fs.existsSync(videoPath)) throw new Error("Load the video first.");
@@ -1456,6 +1503,12 @@ export function createShortsStore(root) {
       p.srtText = srtText;
       p.subtitlesName = name;
       p.syncCheck = null; // new subtitles: their timing is checked again
+      // several videos: each keeps its part of the new transcript, for when videos change
+      if (p.sources?.length > 1) {
+        const parts = splitSrt(srtText, sourcesOf(p));
+        p.sources = p.sources.map((x, i) => ({ ...x, srtText: parts[i], subtitlesName: parts[i] ? name : null }));
+        p.syncCheck = { joined: true, applied: 0, at: new Date().toISOString() };
+      } else if (p.sources?.length === 1) p.sources = [{ ...p.sources[0], srtText, subtitlesName: name }];
       return view(save(p));
     },
     // the last timing check of the subtitles against the sound (see syncTranscript)
@@ -1473,7 +1526,7 @@ export function createShortsStore(root) {
       const p = load(id);
       const { topics, ...rest } = short || {};
       if (Array.isArray(topics)) p.topics = topics;
-      p.short = withRosterNames(tidyShort(rest, p.duration), p);
+      p.short = withRosterNames(tidyShort(keepInOwnVideo(rest, sourcesOf(p)), p.duration), p);
       if (asDefault) saveDefaults(id, p.short.look);
       return view(save(p));
     },
@@ -1799,7 +1852,7 @@ export async function proposeEdges(p, { engine, ollamaModel }, update) {
   const mid = (x) => (x.start + x.end) / 2;
   // the Lines' moments (they play first): a scene may not move into them
   const sil = sh.look.tighten || sh.look.wholeSentences ? cachedSilence(p) : null;
-  const lineRanges = usedRanges(placeQuotes(sh.quotes, all, sh.look.quoteMax, sh.look, sil).quotes.filter((q) => q.use));
+  const lineRanges = usedRanges(placeQuotes(sh.quotes, all, sh.look.quoteMax, sh.look, sil, sourcesOf(p)).quotes.filter((q) => q.use));
   const items = [];
   sh.segments.forEach((sg, i) => {
     if (sg.audio === "voice" || sg.parts?.length >= 2) return;
@@ -1906,7 +1959,7 @@ export async function draftShort(p, { engine, ollamaModel, seconds = 45, focus =
   // reuse a moment a line already plays
   const sh0 = tidyShort(p.short, p.duration);
   const sil0 = sh0.look.tighten || sh0.look.wholeSentences ? cachedSilence(p) : null;
-  const linesUsed = placeQuotes(sh0.quotes, all, sh0.look.quoteMax, sh0.look, sil0).quotes.filter((q) => q.use);
+  const linesUsed = placeQuotes(sh0.quotes, all, sh0.look.quoteMax, sh0.look, sil0, sourcesOf(p)).quotes.filter((q) => q.use);
   const linesSec = linesUsed.reduce((a, q) => a + q.len, 0);
   const lineRanges = usedRanges(linesUsed);
   const target = Math.max(10, Math.min(300, Math.round((Number(seconds) || 45) - linesSec)));
@@ -1936,7 +1989,7 @@ export async function draftShort(p, { engine, ollamaModel, seconds = 45, focus =
   const prompt = `You are a short-form video editor. From the timed transcript of this video, ${task}.
 
 Video: ${p.title}
-${focus ? `The creator wants it to be about: ${focus}\n` : ""}${chosen.length ? `Only use moments from the chosen topic${chosen.length > 1 ? "s" : ""}; the transcript below is cut to ${chosen.length > 1 ? "them" : "it"}.\n` : ""}
+${videosBrief(p)}${focus ? `The creator wants it to be about: ${focus}\n` : ""}${chosen.length ? `Only use moments from the chosen topic${chosen.length > 1 ? "s" : ""}; the transcript below is cut to ${chosen.length > 1 ? "them" : "it"}.\n` : ""}
 Rules:
 ${pick}${cutRule}${lineRanges.length ? `\n- These moments are ALREADY in the Short (the creator's own lines). Do NOT pick them, any part of them, or anything that says the same thing: ${lineRanges.map((r) => `${hms(r.start)}-${hms(r.end)}`).join(", ")}. Every segment must be a different moment and a different point.` : ""}
 - Segments must not overlap each other or repeat the same words or point.
@@ -2157,35 +2210,46 @@ const SPEAKER_RULES = `- Who is speaking: work it out from the transcript (the m
 // The text shown on screen (slides, name captions), read once per video and kept: it gives full
 // names and roles that talks rarely say out loud. Empty when the video shows none.
 const SCREEN_DIR = path.join(WORKSPACE, "screen-text");
-async function screenText(p, update = () => {}) {
-  if (!p.videoPath || !fs.existsSync(p.videoPath)) return "";
-  const st = fs.statSync(p.videoPath);
-  const key = crypto.createHash("sha1").update(`${p.videoPath}|${st.size}|${st.mtimeMs}`).digest("hex").slice(0, 16);
+// the text blocks shown on screen in one video, read once and kept (null: reading failed)
+async function screenBlocks(videoPath, duration, update) {
+  if (!videoPath || !fs.existsSync(videoPath)) return null;
+  const st = fs.statSync(videoPath);
+  const key = crypto.createHash("sha1").update(`${videoPath}|${st.size}|${st.mtimeMs}`).digest("hex").slice(0, 16);
   const file = path.join(SCREEN_DIR, `${key}.json`);
-  let blocks = null;
   try {
-    blocks = JSON.parse(fs.readFileSync(file, "utf8")).blocks;
+    return JSON.parse(fs.readFileSync(file, "utf8")).blocks;
   } catch {}
-  if (!blocks) {
-    update({ step: "Reading names and titles shown on screen… (once per video, about a minute)" });
-    blocks = await new Promise((resolve) => {
-      const pr = spawn(PY, [path.join(ROOT, "scripts", "screentext.py")], { stdio: ["pipe", "pipe", "pipe"] });
-      let out = "";
-      pr.stdout.on("data", (d) => (out += d));
-      pr.on("error", () => resolve(null));
-      pr.on("close", () => {
-        try {
-          resolve(JSON.parse(out).blocks || []);
-        } catch {
-          resolve(null);
-        }
-      });
-      pr.stdin.end(JSON.stringify({ video: p.videoPath, duration: p.duration || 0 }));
+  update({ step: "Reading names and titles shown on screen… (once per video, about a minute)" });
+  const blocks = await new Promise((resolve) => {
+    const pr = spawn(PY, [path.join(ROOT, "scripts", "screentext.py")], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    pr.stdout.on("data", (d) => (out += d));
+    pr.on("error", () => resolve(null));
+    pr.on("close", () => {
+      try {
+        resolve(JSON.parse(out).blocks || []);
+      } catch {
+        resolve(null);
+      }
     });
-    if (!blocks) return ""; // reading failed: carry on with the transcript alone
-    fs.mkdirSync(SCREEN_DIR, { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ video: p.videoPath, blocks }));
+    pr.stdin.end(JSON.stringify({ video: videoPath, duration: duration || 0 }));
+  });
+  if (!blocks) return null; // reading failed: carry on with the transcript alone
+  fs.mkdirSync(SCREEN_DIR, { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ video: videoPath, blocks }));
+  return blocks;
+}
+async function screenText(p, update = () => {}) {
+  // several videos: each read on its own (and kept per video), their pieces together
+  const v = videoRef(p);
+  const blocks = [];
+  for (const [i, f] of refFiles(v).entries()) {
+    const dur = typeof v === "string" ? p.duration || 0 : v.parts[i].duration;
+    const got = await screenBlocks(f, dur, update);
+    const off = typeof v === "string" ? 0 : v.parts[i].offset; // its times onto the timeline
+    if (got) blocks.push(...got.map((b) => ({ ...b, t: (Number(b.t) || 0) + off })));
   }
+  if (!blocks.length) return "";
   // the pieces that look like people (a name with a role/company), the most often seen first
   const useful = blocks
     .filter((b) => b.text.split(",").length >= 2 || /^[A-Z][\w'’.-]+( [A-Z][\w'’.-]+){1,3}$/.test(b.text.trim()) || /\b(CEO|CTO|CFO|COO|founder|president|director|head|manager|officer|advisor|adviser|governor|minister|partner|chair|professor|lead|vice|senior|chief|moderator|host)\b/i.test(b.text))
@@ -2365,15 +2429,17 @@ async function seatsFromAround(p, spans, tracks, update) {
     const s = spans[k];
     const e = s.start + s.len;
     all.push({ start: s.start, len: s.len, speaker: "", k });
-    if (s.start > 3) all.push({ start: Math.max(0, s.start - CTX), len: Math.min(CTX, s.start), speaker: "" });
-    const room = (p.duration || e + CTX) - e;
+    // the context stays inside the span's own video
+    const [lo, hi] = boundsAt(videoRef(p), s.start, p.duration || e + CTX);
+    if (s.start - lo > 3) all.push({ start: Math.max(lo, s.start - CTX), len: Math.min(CTX, s.start - lo), speaker: "" });
+    const room = hi - e;
     if (room > 3) all.push({ start: e, len: Math.min(CTX, room), speaker: "" });
   }
   update({ step: "Finding who sits where in the wide shots" });
-  const v = await findVoicesSaved(p.videoPath, all);
+  const v = await findVoicesSaved(videoRef(p), all);
   if (!v?.clips) return 0;
   all.forEach((c, j) => (c.turns = v.clips[j] || []));
-  const tr = await findFaces4(p.videoPath, all, FACE_OPTS);
+  const tr = await findFaces4(videoRef(p), all, FACE_OPTS);
   let n = 0;
   all.forEach((c, j) => {
     if (c.k !== undefined && tr[j] && !tr[j].wide) (tracks[c.k] = tr[j]), (n += 1);
@@ -2384,7 +2450,7 @@ async function seatsFromAround(p, spans, tracks, update) {
 export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   const cues = p.srtText ? parseSrt(p.srtText) : [];
   const short = tidyShort(p.short, p.duration);
-  const placed = placeQuotes(short.quotes, cues, short.look.quoteMax, short.look, short.look.tighten || short.look.wholeSentences ? cachedSilence(p) : null);
+  const placed = placeQuotes(short.quotes, cues, short.look.quoteMax, short.look, short.look.tighten || short.look.wholeSentences ? cachedSilence(p) : null, sourcesOf(p));
   const items = [
     ...placed.quotes.filter((q) => q.start !== null && q.text).map((q) => ({ id: q.id, kind: "line", start: q.start, end: q.end, speaker: q.speaker })),
     ...short.segments.map((s) => ({ id: s.id, kind: "scene", start: s.start, end: s.end, speaker: s.speaker })),
@@ -2392,7 +2458,7 @@ export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   if (!items.length) throw new Error("Add some lines or scenes first.");
   const spans = items.map((it) => ({ start: it.start, len: Math.max(0.5, it.end - it.start), speaker: it.speaker || "" }));
   update({ step: `Listening for who speaks in ${items.length} lines and scenes`, progress: 0.1 });
-  const voices = await findVoicesSaved(p.videoPath, spans);
+  const voices = await findVoicesSaved(videoRef(p), spans);
   const main = spans.map((s, k) => {
     s.turns = voices?.clips?.[k] || [];
     const tot = {};
@@ -2463,7 +2529,7 @@ export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   update({ step: "Finding where each speaker sits", progress: 0.6 });
   let tracks = [];
   try {
-    tracks = await findFaces4Shots(p.videoPath, spans, FACE_OPTS);
+    tracks = await findFaces4Shots(videoRef(p), spans, FACE_OPTS);
     const w = await seatsFromAround(p, spans, tracks, update);
     if (w) update({ log: `Found the speaker in ${w} wide shot(s) from the half minute around them.` });
   } catch (e) {
@@ -2656,7 +2722,7 @@ function clipVideo(inLabel, outLabel, framing, W, H, track, z = 1) {
 async function renderClipPiece({ video, info, it, W, H, look, track, out, framing, grade = "", gain = 0, voiceGain = null }) {
   const s = it.seg;
   const dur = it.t1 - it.t0;
-  const args = ["-y", "-v", "error", "-ss", s.start.toFixed(3), "-t", dur.toFixed(3), "-i", video];
+  const args = ["-y", "-v", "error", ...inputAt(video, s.start, dur)];
   if (it.voiceWav) args.push("-i", it.voiceWav);
   const f = [clipVideo("0:v", "v", framing || look.framing, W, H, track, speakerZoom(look.zoom, track, info, framing === "split" && W > H ? W - even(W * 0.6) : W, framing === "split" && W <= H ? H - Math.round((H * 0.42) / 2) * 2 : H))];
   // v3: no dip to black at a cut inside a scene (between its parts); a quick sound fade only
@@ -2752,7 +2818,7 @@ async function renderLayeredCard({ video, dir, it, W, H, out }) {
     args.push("-f", "lavfi", "-t", dur.toFixed(3), "-i", `color=c=${c.bg.color}:s=${W}x${H}:r=30`);
     f.push(`[0:v]setsar=1[bg]`);
   } else {
-    args.push("-ss", (c.bg.at || 0).toFixed(3), "-t", dur.toFixed(3), "-i", video);
+    args.push(...inputAt(video, c.bg.at || 0, dur));
     const blur = c.bg.blur ? `,boxblur=${Math.max(4, Math.round((18 * W) / 1080))}:3` : "";
     f.push(`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}${blur},eq=brightness=${(-dim).toFixed(2)},fps=30,setsar=1[bg]`);
   }
@@ -2773,7 +2839,7 @@ export async function frameAt(p, dir, t) {
   const file = path.join(dir, name);
   if (!fs.existsSync(file)) {
     await fsp.mkdir(path.dirname(file), { recursive: true });
-    await run("ffmpeg", ["-y", "-v", "error", "-ss", at.toFixed(2), "-i", p.videoPath, "-frames:v", "1", "-vf", "scale=-2:960", "-q:v", "3", file]);
+    await run("ffmpeg", ["-y", "-v", "error", ...inputAt(videoRef(p), at), "-frames:v", "1", "-vf", "scale=-2:960", "-q:v", "3", file]);
   }
   return file;
 }
@@ -2812,7 +2878,7 @@ async function ownNameCard(videoPath, t, len, speaker, dir) {
   for (const o of [0.5, 2, 3.5].filter((x) => x < len - 0.3)) {
     const png = path.join(dir, `card-${uid()}.png`);
     try {
-      await run("ffmpeg", ["-v", "error", "-y", "-ss", (t + o).toFixed(2), "-i", videoPath, "-frames:v", "1", "-vf", "crop=iw:ih*0.45:0:ih*0.55", png]);
+      await run("ffmpeg", ["-v", "error", "-y", ...inputAt(videoPath, t + o), "-frames:v", "1", "-vf", "crop=iw:ih*0.45:0:ih*0.55", png]);
       const words = new Set((await ocr(png)).toLowerCase().split(/[^\p{L}]+/u));
       if (names.filter((w) => words.has(w)).length >= need) return true;
     } catch {
@@ -2840,14 +2906,29 @@ function shotCutsRaw(videoPath, start, len) {
   });
 }
 // who speaks when (scripts/voices.py), saved per video and clips; null (models missing) is not saved
+// several videos: each listened to for its own clips; voice numbers are kept apart per video
 async function findVoicesSaved(video, clips) {
+  let base = 0;
+  return perVideo(video, clips, async (file, cs) => {
+    const r = await findVoicesOne(file, cs);
+    if (!r?.clips) return r;
+    const b = base;
+    base += r.voices || 0;
+    return b ? { ...r, clips: r.clips.map((ts) => (ts || []).map(([x, y, v]) => [x, y, v + b])) } : r;
+  }, { items: (r) => r.clips, whole: (list) => ({ clips: list.map((x) => x || []), voices: base }) });
+}
+async function findVoicesOne(video, clips) {
   const question = clips.map((c) => ({ start: c.start, len: c.len }));
   return (await cached("voices", { video, question, code: path.join(ROOT, "scripts", "voices.py") }, () => findVoices(video, clips))).value;
 }
 
 // v4: the speaker per shot: a clip that cuts from a close-up to the wide stage shot (or a slide)
 // is looked at shot by shot, so each shot gets its own framing instead of one for the whole clip
-async function findFaces4Shots(moviePath, spans, opts = {}, extra = null) {
+// several videos: each looked at for its own clips (in its own times; the tracks are clip-relative)
+async function findFaces4Shots(video, spans, opts = {}) {
+  return perVideo(video, spans, (file, sp) => findFaces4ShotsOne(file, sp, opts));
+}
+async function findFaces4ShotsOne(moviePath, spans, opts = {}, extra = null) {
   const parts = [];
   const cutsOf = [];
   for (const [k, s] of spans.entries()) {
@@ -2865,7 +2946,7 @@ async function findFaces4Shots(moviePath, spans, opts = {}, extra = null) {
     const turns = (s.turns || []).map(([x, y, v]) => [Math.max(0, x - a), Math.min(b - a, y - a), v]).filter(([x, y]) => y - x > 0.05);
     return { ...s, start: s.start + a, len: b - a, turns };
   });
-  const tr = await findFaces4(moviePath, parts.length === spans.length ? spans : sub, opts);
+  const tr = await findFaces4One(moviePath, parts.length === spans.length ? spans : sub, opts);
   // a layout change with no hard cut (one camera zooming in and out): looked at again in pieces
   if (!extra) {
     const more = spans.map(() => []);
@@ -2878,7 +2959,7 @@ async function findFaces4Shots(moviePath, spans, opts = {}, extra = null) {
     });
     if (any) {
       opts.onLayout?.(more.reduce((a, m) => a + m.length, 0));
-      return findFaces4Shots(moviePath, spans, opts, more);
+      return findFaces4ShotsOne(moviePath, spans, opts, more);
     }
   }
   if (parts.length === spans.length) return tr;
@@ -2898,7 +2979,10 @@ async function findFaces4Shots(moviePath, spans, opts = {}, extra = null) {
 
 // v4: the speaker finder on full-size frames (scripts/signals1-faces.py); v2/v3 keep scripts/faces.py.
 // Saved per video and question (analysis-cache.js): a second shape or a render again reads it back.
-async function findFaces4(moviePath, clips, opts = {}) {
+async function findFaces4(video, clips, opts = {}) {
+  return perVideo(video, clips, (file, cs) => findFaces4One(file, cs, opts));
+}
+async function findFaces4One(moviePath, clips, opts = {}) {
   const { onLayout, ...o } = opts;
   const question = { clips: clips.map((c) => ({ start: c.start, len: c.len, speaker: c.speaker || "", turns: c.turns || [] })), opts: o };
   return (await cached("signals1-faces", { video: moviePath, question, code: path.join(ROOT, "scripts", "signals1-faces.py") }, () => findFaces4Raw(moviePath, clips, opts))).value;
@@ -2959,10 +3043,13 @@ function montagePeople(short, photos = {}) {
 async function facePhoto(p, dir, x, S, vw, vh, f) {
   const own = x.photo && fs.existsSync(path.join(dir, x.photo)) ? path.join(dir, x.photo) : "";
   if (own) return run("ffmpeg", ["-y", "-v", "error", "-i", own, "-vf", `scale=${S}:${S}:force_original_aspect_ratio=increase,crop=${S}:${S}`, "-frames:v", "1", f]);
+  // several videos: the size of the one the face is in
+  const src = p.sources?.length > 1 ? p.sources.find((s) => s.id === partAt(videoRef(p), x.t).id) : null;
+  if (src?.width) (vw = src.width), (vh = src.height);
   const side = Math.round(Math.min(vh, Math.max(0.05, x.fw * 2.6) * vw) / 2) * 2;
   const cx = Math.round(Math.max(0, Math.min(vw - side, x.x * vw - side / 2)));
   const cy = Math.round(Math.max(0, Math.min(vh - side, x.y * vh - side / 2)));
-  return run("ffmpeg", ["-y", "-v", "error", "-ss", x.t.toFixed(2), "-i", p.videoPath, "-frames:v", "1", "-vf", `crop=${side}:${side}:${cx}:${cy},scale=${S}:${S}`, f]);
+  return run("ffmpeg", ["-y", "-v", "error", ...inputAt(videoRef(p), x.t), "-frames:v", "1", "-vf", `crop=${side}:${side}:${cx}:${cy},scale=${S}:${S}`, f]);
 }
 
 // v3: the speaker montage: one person after another, their round photo swinging in from the
@@ -3013,7 +3100,7 @@ async function renderMontagePiece({ p, dir, W, H, info, look, people, bgAt, len,
   const assFile = path.join(sd, "montage.ass");
   await fsp.writeFile(assFile, ass.join("\n") + "\n");
   const esc = (f) => f.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
-  const args = ["-y", "-v", "error", "-ss", Math.max(0, bgAt).toFixed(2), "-t", len.toFixed(3), "-i", p.videoPath];
+  const args = ["-y", "-v", "error", ...inputAt(videoRef(p), Math.max(0, bgAt), len)];
   for (const f of faces) args.push("-loop", "1", "-t", len.toFixed(3), "-i", f);
   const f = [`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=28:2,eq=brightness=-0.32:saturation=0.6,setsar=1,fps=30[bg]`];
   const r = S / 2;
@@ -3121,7 +3208,7 @@ async function renderSpeakersPiece({ p, dir, W, H, info, look, sc, bgAt, len, wo
   const assFile = path.join(sd, "speakers.ass");
   await fsp.writeFile(assFile, ass.join("\n") + "\n");
   const esc = (f) => f.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
-  const args = ["-y", "-v", "error", "-ss", Math.max(0, bgAt).toFixed(2), "-t", len.toFixed(3), "-i", p.videoPath];
+  const args = ["-y", "-v", "error", ...inputAt(videoRef(p), Math.max(0, bgAt), len)];
   for (const f of faces) args.push("-loop", "1", "-t", len.toFixed(3), "-i", f);
   const f = [`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=24:2,eq=brightness=-0.28:saturation=0.7,setsar=1,fps=30[bg]`];
   let last = "bg";
@@ -3173,12 +3260,12 @@ async function renderCardPiece({ video, dir, it, W, H, out, accent, hasAudio = f
     f.push(`[0:v]setsar=1[bg]`);
   } else if (c.bg.type === "video") {
     // a part of the uploaded video plays behind the card, sharp and a little darker
-    args.push("-ss", (c.bg.at || 0).toFixed(3), "-t", dur.toFixed(3), "-i", video);
+    args.push(...inputAt(video, c.bg.at || 0, dur));
     const dim = c.bg.dim ?? 0.22;
     f.push(clipVideo("0:v", "bv", c.bg.fit === "whole" ? "full" : "crop", W, H, null).replace(/\[bv\]$/, `,eq=brightness=${(-dim).toFixed(2)}[bg]`));
   } else {
     // a blurred, darkened moment of the video itself
-    args.push("-ss", (c.bg.at || 0).toFixed(3), "-t", dur.toFixed(3), "-i", video);
+    args.push(...inputAt(video, c.bg.at || 0, dur));
     f.push(`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=${Math.max(4, Math.round((18 * W) / 1080))}:3,eq=brightness=-0.22:saturation=0.8,fps=30,setsar=1[bg]`);
   }
   let last = "bg";
@@ -3314,7 +3401,7 @@ ${texts.map((t, k) => `Clip ${k + 1}: ${t}`).join("\n")}
 
 Reply with ONLY JSON: {"clips": [{"n": 1, "punch": "..."}]}`;
     try {
-      const r = await cached("punch", { video: p.videoPath, question: texts }, async () => {
+      const r = await cached("punch", { video: refFiles(videoRef(p)).join("+"), question: texts }, async () => {
         update({ step: "The AI is picking the punch lines" });
         return parseJson(await askAI(ai, prompt, punchSchema, () => {}));
       });
@@ -3461,7 +3548,7 @@ async function renderBrandPiece({ video, dir, it, W, H, st, look = {}, logo, wor
   const args = ["-y", "-v", "error"];
   const f = [];
   if (bg.type === "video") {
-    args.push("-ss", Math.max(0, at).toFixed(3), "-t", dur.toFixed(3), "-i", video);
+    args.push(...inputAt(video, Math.max(0, at), dur));
     f.push(`[0:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},boxblur=${Math.max(4, Math.round((14 * W) / 1080))}:2,eq=brightness=-${bg.dim}:saturation=0.7,fps=30,setsar=1[bg]`);
   } else if (bg.type === "gradient") {
     args.push("-f", "lavfi", "-t", dur.toFixed(3), "-i", `gradients=s=${W}x${H}:c0=${hex(bg.c0)}:c1=${hex(bg.c1)}:x0=0:y0=0:x1=${W}:y1=${H}:speed=0.004:r=30`);
@@ -3524,9 +3611,17 @@ function metaFor(short, p) {
 export async function renderShort(p, dir, update, opts = {}) {
   const short = withRosterNames(tidyShort(p.short, p.duration), p);
   if (!short.segments.length && !short.quotes.some((q) => q.text)) throw new Error("Add at least one line or clip (or let the AI pick them).");
-  if (!fs.existsSync(p.videoPath)) throw new Error("The video file is missing.");
+  // several videos: each clip is cut from its own video (videoRef / partAt), never from a join
+  const V = videoRef(p);
+  if (!refExists(V)) throw new Error("A video file of this project is missing.");
   const [W, H] = frameSize(short.look);
-  const info = await probe(p.videoPath);
+  const infos = new Map();
+  for (const f of refFiles(V)) infos.set(f, await probe(f));
+  const info = { ...infos.get(refFiles(V)[0]), hasAudio: [...infos.values()].some((x) => x.hasAudio) };
+  const partOf = (t) => {
+    const x = partAt(V, t);
+    return { ...x, info: infos.get(x.path) || info };
+  };
   const cues = p.srtText ? parseSrt(p.srtText) : [];
   const rid = new Date().toISOString().replace(/[:.]/g, "-");
   const out = opts.outDir || path.join(dir, "renders", rid);
@@ -3553,7 +3648,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     }
   }
   const silences = look.tighten ? sound : null;
-  const placed = placeQuotes(short.quotes, cues, look.quoteMax, look, sound);
+  const placed = placeQuotes(short.quotes, cues, look.quoteMax, look, sound, sourcesOf(p));
   for (const q of placed.quotes.filter((x) => x.use && x.finish)) {
     const what = `${q.kind[0].toUpperCase()}${q.kind.slice(1)} line`;
     if (q.finish.added >= 0.3) update({ log: `${what}: extended ${q.finish.added} s to finish the sentence.` });
@@ -3635,7 +3730,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     const timeOne = async (sg) => {
       if (sg.audio === "voice" || sg.captionText || sg.sayTimed) return sg;
       const parts = sg.parts?.length >= 2 ? sg.parts : [{ start: sg.start, end: sg.end }];
-      const t = await timePartsByEar(p.videoPath, parts, ws);
+      const t = await timePartsByEar(videoRef(p), parts, ws);
       if (t) n += 1;
       return t ? { ...sg, sayTimed: t } : sg;
     };
@@ -3779,7 +3874,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     // listen first: who is heard when (the clips only), so the frame follows the voice
     update({ step: "Listening for who speaks in each clip", progress: 0.3 });
     const t0 = Date.now();
-    const voices = await findVoicesSaved(p.videoPath, spans);
+    const voices = await findVoicesSaved(videoRef(p), spans);
     if (voices?.clips) {
       spans.forEach((s, k) => (s.turns = voices.clips[k] || []));
       update({ log: `Heard ${voices.voices} voice${voices.voices === 1 ? "" : "s"} in the clips (${Math.round((Date.now() - t0) / 1000)} s).` });
@@ -3819,7 +3914,7 @@ export async function renderShort(p, dir, update, opts = {}) {
       const faceId = look.faceId ? faceIdFor(p, dir, spans) : null;
       if (faceId) update({ log: `Telling the speakers apart by face: ${Object.keys(faceId.photos).length} photo(s) from the event data.` });
       const fopts = { ...FACE_OPTS, ...(faceId ? { faceId } : {}), onLayout: (n) => update({ log: `The camera zooms between a close-up and the panel with no cut: ${n} change(s) looked at as separate shots.` }) };
-      tracks = await findFaces4Shots(p.videoPath, spans, fopts);
+      tracks = await findFaces4Shots(videoRef(p), spans, fopts);
       const byFace = tracks.filter((x) => x?.why === "face" || x?.shots?.some((sh) => sh.why === "face")).length;
       if (byFace) update({ log: `Found ${byFace} speaker(s) by their photo.` });
       // v4: a clip with no face found (a very wide shot: tiny faces are caught in some frames
@@ -3830,13 +3925,13 @@ export async function renderShort(p, dir, update, opts = {}) {
         const PADS = [2, 2.25, 1, 1.25, 3, 0.25];
         const wider = miss.flatMap((k) =>
           PADS.map((pad) => {
-            const a = Math.max(0, spans[k].start - pad);
+            const a = Math.max(boundsAt(V, spans[k].start)[0], spans[k].start - pad); // inside its own video
             const off = spans[k].start - a;
             return { ...spans[k], start: a, len: spans[k].len + off + pad, turns: (spans[k].turns || []).map(([x, y, v]) => [x + off, y + off, v]), off, k };
           }),
         );
         try {
-          const again = await findFaces4(p.videoPath, wider, { ...fopts, onLayout: undefined });
+          const again = await findFaces4(videoRef(p), wider, { ...fopts, onLayout: undefined });
           // per clip, the place most windows agree on (a tie: seat / voice / still evidence
           // before lip movement, which another person's gestures can fake)
           const mean = (tr) => tr.x.reduce((t, y) => t + y, 0) / tr.x.length;
@@ -3920,10 +4015,10 @@ export async function renderShort(p, dir, update, opts = {}) {
     let file = path.join(work, `piece_${String(k).padStart(2, "0")}.mkv`);
     if (it.kind === "opener" || it.kind === "closer") {
       const at = it.kind === "opener" ? clipsInPlan[0].seg.start : Math.max(0, clipsInPlan[clipsInPlan.length - 1].seg.end - it.len);
-      await renderBrandPiece({ video: p.videoPath, dir, it, W, H, st, look, logo: it.kind === "opener" ? look.eventLogo : look.endLogo || look.eventLogo, work, out: file, at });
+      await renderBrandPiece({ video: V, dir, it, W, H, st, look, logo: it.kind === "opener" ? look.eventLogo : look.endLogo || look.eventLogo, work, out: file, at });
     } else if (it.kind === "montage") await renderMontagePiece({ p, dir, W, H, info, look, people: montage, bgAt: clipsInPlan[0]?.seg.start || 0, len: it.t1 - it.t0, work, out: file, tag: it.t0 < 1 ? "open" : "close" });
     else if (it.kind === "speakers") await renderSpeakersPiece({ p, dir, W, H, info, look, sc: short.speakersCard, bgAt: clipsInPlan[0]?.seg.start || 0, len: it.t1 - it.t0, work, out: file });
-    else if (it.kind === "card") await renderCardPiece({ video: p.videoPath, dir, it, W, H, out: file, accent: look.cardAccent, hasAudio: info.hasAudio });
+    else if (it.kind === "card") await renderCardPiece({ video: V, dir, it, W, H, out: file, accent: look.cardAccent, hasAudio: info.hasAudio });
     else {
       const head = it.tightOf || it;
       // the push-in carries on through a scene's pieces (pauses taken out)
@@ -3934,18 +4029,20 @@ export async function renderShort(p, dir, update, opts = {}) {
       let voiceGain = null;
       if (look.voiceLevel) {
         const whole = head.tight ? head.tight.seg : head.seg;
-        if (info.hasAudio && !it.voiceWav) gain = await levelOf(`clip|${whole.start}|${whole.end}`, () => measureLoudness(p.videoPath, { start: whole.start, dur: whole.end - whole.start }));
+        const wp = partOf(whole.start);
+        if (wp.info.hasAudio && !it.voiceWav) gain = await levelOf(`clip|${whole.start}|${whole.end}`, () => measureLoudness(wp.path, { start: whole.start - wp.offset, dur: whole.end - whole.start }));
         if (it.voiceWav) voiceGain = await levelOf(`voice|${it.voiceWav}`, () => measureLoudness(it.voiceWav));
       }
       // the same clip, framed and mixed the same way, is read back from the piece cache
       const grade = gradeFilter(st);
+      const part = partOf(it.seg.start); // the clip's own video, and the time in it
       const key = {
         code: codeStamp(path.join(ROOT, "server", "signals1.js"), path.join(ROOT, "server", "signals1-graphics.js")),
-        video: fileStamp(p.videoPath), start: it.seg.start, dur: +(it.t1 - it.t0).toFixed(6), hold: it.hold || 0, cont: !!it.seg.cont, more: !!it.seg.more,
+        video: fileStamp(part.path), start: +(it.seg.start - part.offset).toFixed(6), dur: +(it.t1 - it.t0).toFixed(6), hold: it.hold || 0, cont: !!it.seg.cont, more: !!it.seg.more,
         voice: it.voiceWav ? await fileHash(it.voiceWav) : null, voiceDur: it.voiceDur || 0,
-        W, H, framing, zoom: look.zoom, underVoice: look.underVoice, track: track || null, grade, gain, voiceGain, audio: info.hasAudio, push: look.pushIn ? it.pushFrom || 0 : null,
+        W, H, framing, zoom: look.zoom, underVoice: look.underVoice, track: track || null, grade, gain, voiceGain, audio: part.info.hasAudio, push: look.pushIn ? it.pushFrom || 0 : null,
       };
-      const r = await cachedPiece("clip", key, (o) => renderClipPiece({ video: p.videoPath, info, it, W, H, look, track, out: o, framing, grade, gain, voiceGain }));
+      const r = await cachedPiece("clip", key, (o) => renderClipPiece({ video: V, info: part.info, it, W, H, look, track, out: o, framing, grade, gain, voiceGain }));
       file = r.file;
       if (r.hit) reused += 1;
       usedPieces.add(file);
@@ -3967,7 +4064,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     for (const it of plan) {
       if (it.kind !== "clip" || it.tightOf || !it.seg.speaker || it.seg.cont || it.seg.audio === "voice") continue;
       const whole = it.tight ? it.tight.seg : it.seg; // a scene with its pauses out: all of it
-      if (await ownNameCard(p.videoPath, whole.start, whole.end - whole.start, it.seg.speaker, work)) {
+      if (await ownNameCard(V, whole.start, whole.end - whole.start, it.seg.speaker, work)) {
         it.seg = { ...it.seg, ownCard: true };
         own.push(it.seg.speaker.split(",")[0]);
       }
@@ -4115,7 +4212,7 @@ export async function previewCard(p, dir, rawCard, rawLook) {
   try {
     const it = { kind: "card", card: { ...c, seconds: Math.min(c.seconds, 2) }, t0: 0, t1: Math.min(c.seconds, 2), voiceDur: 0 };
     const clip = path.join(work, "card.mkv");
-    await renderCardPiece({ video: p.videoPath, dir, it, W, H, out: clip, accent: look.cardAccent });
+    await renderCardPiece({ video: videoRef(p), dir, it, W, H, out: clip, accent: look.cardAccent });
     const { ass } = buildOverlay({ W, H, items: [it], look: { ...look, captions: false }, st: resolveStyle(look), cardText: cardText(W, H, { ...look, captions: false }) });
     const assFile = path.join(work, "card.ass");
     await fsp.writeFile(assFile, ass);
@@ -4154,7 +4251,7 @@ export async function previewStrap(p, dir, rawLook) {
     const esc = (f) => f.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
     const x = Math.max(0, Math.min(1, at.x ?? 0.5));
     await run("ffmpeg", [
-      "-y", "-v", "error", "-ss", Math.max(0, at.t - 0.5).toFixed(2), "-t", "3", "-i", p.videoPath,
+      "-y", "-v", "error", ...inputAt(videoRef(p), Math.max(0, at.t - 0.5), 3),
       "-vf", `scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}:'max(0,min(iw-ow,${x.toFixed(3)}*iw-ow/2))':(ih-oh)/2,setsar=1,ass='${esc(assFile)}':fontsdir='${esc(FONTS_DIR)}'`,
       "-ss", "1.7", "-frames:v", "1", "-q:v", "3", path.join(dir, name),
     ]);
@@ -4169,7 +4266,7 @@ export async function previewStrap(p, dir, rawLook) {
 export async function previewStyle(p, dir, look) {
   const short = tidyShort({ ...p.short, look: { ...(p.short?.look || {}), ...look, resolution: 720 } }, p.duration);
   // the first clip; with lines only, the first line that plays
-  const line = short.segments.length ? null : placeQuotes(short.quotes, p.srtText ? parseSrt(p.srtText) : [], short.look.quoteMax, short.look, cachedSilence(p)).quotes.find((q) => q.use);
+  const line = short.segments.length ? null : placeQuotes(short.quotes, p.srtText ? parseSrt(p.srtText) : [], short.look.quoteMax, short.look, cachedSilence(p), sourcesOf(p)).quotes.find((q) => q.use);
   const seg = short.segments[0] || (line && segment({ id: line.id, start: line.start, end: line.end, parts: line.parts, speaker: line.speaker, focus: line.focus }, p.duration));
   if (!seg) throw new Error("Add a clip, or show a line that is found in the subtitles, first: the preview uses the first one.");
   const st = resolveStyle(short.look);

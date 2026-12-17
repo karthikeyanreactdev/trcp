@@ -1532,3 +1532,16 @@ html { scroll-padding-top: var(--bar); }
   .appbarend { gap: 8px; }
   .accountbtn { padding: 4px; }
 }
+
+/* Signals v1: several videos in one project */
+.vidlist { list-style: none; margin: 4px 0 12px; padding: 0; display: grid; gap: 8px; }
+.vidlist li { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.vidlist li.missing { opacity: 0.7; }
+.vidthumb { width: 88px; height: 50px; object-fit: cover; border-radius: 6px; flex: none; background: var(--bg); }
+.vidthumb.empty { display: grid; place-items: center; color: var(--muted); border: 1px solid var(--line); }
+.vidbody { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.vidbody .vidname { font-weight: 600; font-size: 13px; width: 100%; }
+.s4chip.vidtag, .qrow .vidtag { color: var(--text); border-color: var(--line); white-space: nowrap; }
+.qvids { margin: 6px 0 10px; gap: 8px; align-items: center; }
+.qvids select { max-width: 100%; }
+.vidpick { display: flex; flex-wrap: wrap; margin-bottom: 6px; }

@@ -14,6 +14,7 @@ import { probe, run } from "./ffmpeg.js";
 import { track, onStop } from "./jobctx.js";
 import { parseSrt } from "./srt.js";
 import { askAI } from "./signals1.js";
+import { sourcesOf, videoRef, inputAt, partAt, refExists } from "./signals1-sources.js";
 import { rosterLine, dateline, toRoster, saveHeadshot } from "./signals1-events.js";
 import { concatSession, concatBin } from "./signals1-concat.js";
 import { parseJsonText, num as numIn } from "./safe.js";
@@ -136,7 +137,14 @@ export function sourceInfo(p, g, dir) {
   }
   const ranges = clipRanges(p, g);
   const kind = g.source !== "whole" && g.source !== "short" && ranges.length ? "clips" : "whole";
-  if (kind === "whole") return { kind, key: "whole", duration: p.duration, clips: shortClips(p).length };
+  if (kind === "whole") {
+    // several videos: the whole talk is every video, one after another (cut from each, like clips)
+    const list = sourcesOf(p);
+    if (list.length < 2) return { kind, key: "whole", duration: p.duration, clips: shortClips(p).length };
+    const whole = list.map((x) => ({ start: x.offset, end: x.offset + x.duration }));
+    const wkey = `whole-${crypto.createHash("sha1").update(JSON.stringify(list.map((x) => [x.id, x.offset]))).digest("hex").slice(0, 10)}`;
+    return { kind, key: wkey, ranges: whole, duration: p.duration, clips: shortClips(p).length };
+  }
   const key = `clips-${crypto.createHash("sha1").update(JSON.stringify(ranges)).digest("hex").slice(0, 10)}`;
   return { kind, key, ranges, duration: +ranges.reduce((a, r) => a + r.end - r.start, 0).toFixed(3), clips: shortClips(p).length };
 }
@@ -146,9 +154,10 @@ const srtTime = (t) => {
   return `${z(Math.floor(ms / 3600000))}:${z(Math.floor(ms / 60000) % 60)}:${z(Math.floor(ms / 1000) % 60)},${z(ms % 1000, 3)}`;
 };
 // The project as seen from the chosen source: videoPath, srtText and duration of the clips video.
-export async function withSource(p, dir, update = () => {}) {
+// video: false when only the transcript is needed (planning): nothing is cut then.
+export async function withSource(p, dir, update = () => {}, { video = true } = {}) {
   const src = sourceInfo(p, loadGraphic(dir), dir);
-  if (src.kind === "whole") return { ...p, graphicSource: src };
+  if (src.kind === "whole" && (!src.ranges || !video)) return { ...p, graphicSource: src };
   if (src.kind === "short") {
     // the finished Short from its first clip to its last: its own intro / outro cards are left out
     // (the Graphic video has its own intro, opener and closer); its captions and straps stay
@@ -173,17 +182,32 @@ export async function withSource(p, dir, update = () => {}) {
     if (g.shortLens?.[r.id] !== duration) saveGraphic(dir, { ...g, shortLens: { ...(g.shortLens || {}), [r.id]: duration } }); // its length without the cards
     return { ...p, videoPath: out, srtText, duration, graphicSource: { ...src, duration, speakers: tl.speakers, cards: { file, start: tl.start, end: tl.end, total: info.duration || tl.end } } };
   }
-  if (!fs.existsSync(p.videoPath)) throw new Error("The project's video file is missing.");
+  // each range is cut from its own video (several videos: the one it is in), then put together
+  const V = videoRef(p);
+  if (!refExists(V)) throw new Error("A video file of this project is missing.");
   const out = path.join(gdir(dir), `source-${src.key}.mp4`);
   if (!fs.existsSync(out)) {
-    update({ step: `Cutting the Short's ${src.clips} clips from the talk`, log: `Graphic video uses the Short's ${src.clips} clips (${src.duration.toFixed(1)} s), not the whole talk.` });
+    if (src.kind === "whole") update({ step: "Putting the project's videos one after another", log: `Graphic video uses the whole talk: ${sourcesOf(p).length} videos (${src.duration.toFixed(1)} s).` });
+    else update({ step: `Cutting the Short's ${src.clips} clips from the talk`, log: `Graphic video uses the Short's ${src.clips} clips (${src.duration.toFixed(1)} s), not the whole talk.` });
     fs.mkdirSync(gdir(dir), { recursive: true });
-    for (const f of fs.readdirSync(gdir(dir))) if (/^source-clips-.*\.mp4$/.test(f)) fs.rmSync(path.join(gdir(dir), f), { force: true });
-    const info = await probe(p.videoPath);
-    const hasAudio = info.hasAudio !== false;
-    const ins = src.ranges.flatMap((r) => ["-ss", r.start.toFixed(3), "-t", (r.end - r.start).toFixed(3), "-i", p.videoPath]);
+    for (const f of fs.readdirSync(gdir(dir))) if (/^source-(clips|whole)-.*\.mp4$/.test(f)) fs.rmSync(path.join(gdir(dir), f), { force: true });
+    const infos = new Map();
+    for (const r of src.ranges) {
+      const f = partAt(V, r.start).path;
+      if (!infos.has(f)) infos.set(f, await probe(f));
+    }
+    const first = infos.values().next().value;
+    const [FW, FH] = [Math.round((first.width || 1920) / 2) * 2, Math.round((first.height || 1080) / 2) * 2];
+    const hasAudio = [...infos.values()].some((x) => x.hasAudio !== false);
+    const ins = src.ranges.flatMap((r) => inputAt(V, r.start, r.end - r.start));
     const n = src.ranges.length;
-    const norm = src.ranges.map((_, i) => `[${i}:v]setpts=PTS-STARTPTS,fps=30,format=yuv420p[v${i}];` + (hasAudio ? `[${i}:a]aresample=48000,asetpts=PTS-STARTPTS[a${i}];` : "")).join("");
+    // videos of other sizes are fitted to the first one's frame; one without sound gets silence
+    const norm = src.ranges.map((r, i) => {
+      const own = infos.get(partAt(V, r.start).path);
+      const fit = own.width === first.width && own.height === first.height ? "" : `scale=${FW}:${FH}:force_original_aspect_ratio=decrease,pad=${FW}:${FH}:(ow-iw)/2:(oh-ih)/2,setsar=1,`;
+      const a = !hasAudio ? "" : own.hasAudio !== false ? `[${i}:a]aresample=48000,asetpts=PTS-STARTPTS[a${i}];` : `anullsrc=r=48000:cl=stereo,atrim=duration=${(r.end - r.start).toFixed(3)}[a${i}];`;
+      return `[${i}:v]setpts=PTS-STARTPTS,${fit}fps=30,format=yuv420p[v${i}];` + a;
+    }).join("");
     const cat = src.ranges.map((_, i) => `[v${i}]` + (hasAudio ? `[a${i}]` : "")).join("") + `concat=n=${n}:v=1:a=${hasAudio ? 1 : 0}[v]` + (hasAudio ? "[a]" : "");
     const tmp = `${out}.part.mp4`;
     await run("ffmpeg", ["-y", "-v", "error", ...ins, "-filter_complex", norm + cat, "-map", "[v]", ...(hasAudio ? ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] : []), "-c:v", "libx264", "-crf", "16", "-preset", "veryfast", "-movflags", "+faststart", tmp]);
@@ -205,7 +229,7 @@ export async function withSource(p, dir, update = () => {}) {
   const off = new Set(loadGraphic(dir).clipsOff || []);
   const speakers = [];
   let t = 0;
-  for (const x of shortClips(p).filter((x) => !off.has(x.id))) {
+  for (const x of src.kind === "whole" ? [] : shortClips(p).filter((x) => !off.has(x.id))) {
     const len = (x.parts?.length >= 2 ? x.parts : [{ start: x.start, end: x.end }]).reduce((a, q) => a + Number(q.end) - Number(q.start), 0);
     if (len > 0.2) speakers.push({ t0: +t.toFixed(3), t1: +(t + len).toFixed(3), speaker: x.speaker || "" });
     t += Math.max(0, len);
@@ -657,7 +681,7 @@ export async function addSessionScene(p, dir) {
 }
 
 export async function planScenes(p, dir, ai, update) {
-  p = await withSource(p, dir, update);
+  p = await withSource(p, dir, update, { video: false });
   const cues = parseSrt(p.srtText || "");
   if (cues.length < 2) throw new Error("This project has no transcript yet. Add or make one in Source first.");
   const spk = p.graphicSource?.speakers || [];

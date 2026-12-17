@@ -1,4 +1,5 @@
-// GFTN sessions → Shorts v5 projects.
+// GFTN sessions → a Signals v1 project (one project for all the picked sessions, or more
+// sessions added to one; see signals1-sources.js for how several videos are kept).
 //
 // The browser (signed in to GFTN) gathers what a session has: the forum and its agenda (speakers,
 // moderators, stage, day), the replay's signed video and subtitle links, and the session's Signals.
@@ -8,8 +9,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { downloadMovie } from "./download.js";
-import { createEventStore, slimEvent, rosterLine } from "./events5.js";
+import { createEventStore, slimEvent, rosterLine } from "./signals1-events.js";
 import { parseSrt } from "./srt.js";
+import { sourcesOf, makeSource, setSources } from "./signals1-sources.js";
 
 const TAGS = ["bold", "fresh", "insightful"];
 const clean = (v, n = 400) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, n);
@@ -43,12 +45,13 @@ export function vttToSrt(vtt) {
   return out.join("\n");
 }
 
-// A GFTN Signal → a Shorts v5 line (kind fresh / bold / insightful, the quote, who said it).
-export function signalToQuote(sig, people = []) {
+// A GFTN Signal → a Signals line (kind fresh / bold / insightful, the quote, who said it, and
+// the project video it is from).
+export function signalToQuote(sig, people = [], source = undefined) {
   const kind = TAGS.includes(sig?.kind) ? sig.kind : "insightful";
   const name = clean(sig?.speakerName, 80);
   const who = name ? people.find((x) => x.name.toLowerCase() === name.toLowerCase()) : null;
-  return { kind, text: clean(sig?.text, 600), speaker: who ? rosterLine(who) : name };
+  return { kind, text: clean(sig?.text, 600), speaker: who ? rosterLine(who) : name, ...(source ? { source } : {}) };
 }
 
 async function fetchText(url) {
@@ -104,51 +107,53 @@ export function mountGftnImport(app, { store, eventsRoot, uploads, startJob, cha
         duration: p.duration,
         thumbnail: p.gftn.thumbnail || "",
         updatedAt: p.updatedAt,
-        renders: (p.renders || []).map((r) => ({ id: r.id, title: r.title, duration: r.duration, aspect: r.aspect, createdAt: r.createdAt, url: `/shorts5-files/${p.id}/${r.file}` })),
+        videos: (p.sources || []).length || 1,
+        sessions: (p.gftn.sessions || []).map((x) => x.title),
+        renders: (p.renders || []).map((r) => ({ id: r.id, title: r.title, duration: r.duration, aspect: r.aspect, createdAt: r.createdAt, url: `/signals1-files/${p.id}/${r.file}` })),
       }))
       .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   }));
 
-  // { event, sessions: [all of the forum's sessions], items: [{ session, fileUrl, subtitleUrl, signals }] }
+  // { event, sessions: [all of the forum's sessions], items: [{ session, fileUrl, subtitleUrl, signals }],
+  //   projectId? } → one project with every picked session as a video (or them added to projectId)
   app.post("/api/gftn/import", chapterRoute((req) => {
-    const { event, sessions, items } = req.body || {};
+    const { event, sessions, items, projectId } = req.body || {};
     if (!event?.id) throw new Error("Which forum?");
     if (!Array.isArray(items) || !items.length) throw new Error("Pick at least one session.");
     if (items.length > 10) throw new Error("Pick at most 10 sessions at a time.");
+    const into = projectId ? store.load(String(projectId)) : null; // 404 when it is gone
+    // the very same sessions picked again: their project, as it is
+    const want = items.map((x) => clean(x.session?.id, 40)).sort().join(",");
+    const same = !into && store.list().map((x) => store.load(x.id)).find((p) => (p.gftn?.sessions || []).map((x) => x.sessionId).sort().join(",") === want && fs.existsSync(p.videoPath));
+    if (same) return { jobId: startJob("gftn-import", async (update) => (update({ log: "These sessions are a project already: opened as it is." }), { projects: [same.id] })) };
     const all = Array.isArray(sessions) && sessions.length ? sessions : items.map((x) => x.session);
     return {
       jobId: startJob("gftn-import", async (update) => {
         const forum = saveForum(event, all.map((s) => ({ ...s, event_id: s.event_id || event.id })));
-        const made = [];
+        const had = new Set(into ? sourcesOf(store.load(into.id)).map((x) => x.gftn?.sessionId).filter(Boolean) : []);
+        const added = [];
+        const quotes = [];
         for (let k = 0; k < items.length; k++) {
           const it = items[k];
           const s = it.session || {};
           const label = `${k + 1}/${items.length} · ${clean(s.title, 60)}`;
           const step = (u) => update({ ...u, step: u.step ? `${label}: ${u.step}` : undefined, progress: u.progress != null ? (k + u.progress) / items.length : undefined });
-          const existing = store.list().map((x) => store.load(x.id)).find((p) => p.gftn?.sessionId === s.id && fs.existsSync(p.videoPath));
-          if (existing) {
-            update({ log: `${label}: already a project, opened as it is.` });
-            made.push(existing.id);
+          if (had.has(clean(s.id, 40))) {
+            update({ log: `${label}: in the project already.` });
             continue;
           }
           const file = await videoFor(it, step);
-          step({ step: "Creating the project" });
-          let p = await store.create(file, clean(s.title, 120) || "Session");
+          let srt = null;
           if (it.subtitleUrl) {
             try {
-              const srt = vttToSrt(await fetchText(it.subtitleUrl));
-              if (parseSrt(srt).length >= 2) p = store.setTranscript(p.id, "gftn-subtitles.srt", srt);
+              srt = vttToSrt(await fetchText(it.subtitleUrl));
+              if (parseSrt(srt).length < 2) srt = null;
             } catch (e) {
               update({ log: `${label}: no subtitles (${e.message}). Transcribe it in the studio.` });
             }
           }
           const picked = events.pick(forum.id, clean(s.id, 40), "GFTN");
-          p = store.setAgenda(p.id, picked);
-          const quotes = (Array.isArray(it.signals) ? it.signals : []).filter((x) => x?.text).slice(0, 30).map((x) => signalToQuote(x, picked.session.people));
-          if (quotes.length) p = store.setShort(p.id, { ...store.load(p.id).short, quotes });
-          store.setGftn(p.id, {
-            eventId: forum.id,
-            eventTitle: forum.title,
+          const gftn = {
             sessionId: clean(s.id, 40),
             sessionTitle: clean(s.title, 200),
             videoId: clean(s.video?.id, 40),
@@ -156,13 +161,37 @@ export function mountGftnImport(app, { store, eventsRoot, uploads, startJob, cha
             summary: clean(String(s.video?.summary || "").replace(/<[^>]+>/g, " "), 4000),
             insights: (s.video?.insights || []).map((x) => clean(x, 400)).slice(0, 10),
             topics: (s.video?.topics || []).map((x) => clean(x, 60)).slice(0, 12),
-            signals: quotes.length,
-            importedAt: new Date().toISOString(),
-          });
-          update({ log: `${label}: project ready${p.transcript ? "" : " (no subtitles)"}${quotes.length ? `, ${quotes.length} Signals as lines` : ""}.` });
-          made.push(p.id);
+          };
+          step({ step: "Reading the video" });
+          const src = await makeSource(file, { title: clean(s.title, 200) || "Session", srtText: srt, subtitlesName: "gftn-subtitles.srt", agenda: picked, gftn });
+          const mine = (Array.isArray(it.signals) ? it.signals : []).filter((x) => x?.text).slice(0, 30).map((x) => signalToQuote(x, picked.session.people, src.id));
+          src.gftn.signals = mine.length;
+          quotes.push(...mine);
+          added.push(src);
+          update({ log: `${label}: ready${srt ? "" : " (no subtitles)"}${mine.length ? `, ${mine.length} Signals` : ""}.` });
         }
-        return { projects: made };
+        if (!added.length) return { projects: into ? [into.id] : [] };
+        let p = into;
+        if (!p) {
+          const title = added.length === 1 ? added[0].title : `${forum.title} · ${added.length} sessions`;
+          p = await store.create(added[0].path, title.slice(0, 120));
+        }
+        const before = into ? sourcesOf(store.load(p.id)) : [];
+        p = await setSources(store, p.id, [...before, ...added], { quotes, update });
+        const g = store.load(p.id).gftn || {};
+        const list = sourcesOf(store.load(p.id)).filter((x) => x.gftn?.sessionId);
+        store.setGftn(p.id, {
+          ...g,
+          ...(list[0]?.gftn || {}),
+          eventId: forum.id,
+          eventTitle: forum.title,
+          sessions: list.map((x) => ({ sessionId: x.gftn.sessionId, title: x.gftn.sessionTitle, videoId: x.gftn.videoId })),
+          signals: list.reduce((a, x) => a + (x.gftn.signals || 0), 0),
+          importedAt: g.importedAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        });
+        update({ log: `Project ready: ${list.length} session${list.length === 1 ? "" : "s"}, ${quotes.length} new Signals.` });
+        return { projects: [p.id] };
       }),
     };
   }));

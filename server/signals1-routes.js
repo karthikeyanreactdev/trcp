@@ -7,6 +7,7 @@ import { createShortsStore, syncTranscript, draftShort, findTopics, fillGraphics
 import { createEventStore } from "./signals1-events.js";
 import { graphicView, setGraphic, planScenes, addSessionScene, exportToConcat, openInConcat, loadGraphic, renderGraphic, removeGraphicRender, LAYOUTS, SCENE_TYPES } from "./signals1-graphic.js";
 import { parseSrt } from "./srt.js";
+import { sourcesOf, makeSource, setSources, videoRef, refExists, joinedSrt } from "./signals1-sources.js";
 import { transcribeMovie } from "./transcribe.js";
 
 export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTemplates }) {
@@ -70,6 +71,45 @@ export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTem
     const p = await store.create(req.body.path, req.body.name);
     return autoMatch(p);
   }));
+  // several videos in one project (signals1-sources.js): add files, remove, reorder, rename
+  const sourcesJob = (id, fn) => start(id, "shorts-sources", async (update) => {
+    const p = store.load(id);
+    const next = await fn(sourcesOf(p), p, update);
+    const r = await setSources(store, id, next, { update });
+    update({ log: `${r.sources.length} video${r.sources.length === 1 ? "" : "s"} in the project (${Math.round(r.duration / 60)} min). Nothing was re-encoded: each clip is cut from its own video when you make the Short.` });
+    return r;
+  });
+  app.post(`${B}/:id/sources`, chapterRoute((req) => {
+    const add = (Array.isArray(req.body?.add) ? req.body.add : []).filter((x) => x?.path).slice(0, 10);
+    if (!add.length) throw new Error("Which video?");
+    return sourcesJob(store.load(req.params.id).id, async (list, p, update) => {
+      const known = new Set(list.map((s) => s.path));
+      const more = [];
+      for (const x of add) {
+        update({ step: `Reading ${x.name || x.path}` });
+        const s = await makeSource(x.path, { title: x.name });
+        if (known.has(s.path)) update({ log: `${s.title} is in the project already.` });
+        else more.push(s), known.add(s.path);
+      }
+      return [...list, ...more];
+    });
+  }));
+  app.delete(`${B}/:id/sources/:sid`, chapterRoute((req) => sourcesJob(store.load(req.params.id).id, async (list) => {
+    if (!list.some((s) => s.id === req.params.sid)) throw new Error("That video isn't in the project.");
+    if (list.length < 2) throw new Error("It's the project's only video: delete the project instead.");
+    return list.filter((s) => s.id !== req.params.sid);
+  })));
+  app.put(`${B}/:id/sources/order`, chapterRoute((req) => sourcesJob(store.load(req.params.id).id, async (list) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String) : [];
+    const byId = new Map(list.map((s) => [s.id, s]));
+    if (ids.length !== list.length || !ids.every((x) => byId.has(x))) throw new Error("The order must name every video once.");
+    return ids.map((x) => byId.get(x));
+  })));
+  app.patch(`${B}/:id/sources/:sid`, chapterRoute((req) => store.replace(req.params.id, (p) => {
+    const title = String(req.body?.title || "").replace(/\s+/g, " ").trim().slice(0, 200);
+    p.sources = sourcesOf(p).map((s) => (s.id === req.params.sid && title ? { ...s, title } : s));
+    return p;
+  })));
   app.get(`${B}/:id/cues`, chapterRoute((req) => store.cues(req.params.id)));
   app.get(`${B}/:id`, chapterRoute((req) => {
     const p = autoMatch(store.get(req.params.id));
@@ -105,10 +145,23 @@ export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTem
   app.delete(`${B}/:id/renders/:rid`, chapterRoute((req) => store.removeRender(req.params.id, req.params.rid)));
   app.post(`${B}/:id/transcribe`, chapterRoute((req) => {
     const p = store.load(req.params.id);
-    if (!fs.existsSync(p.videoPath)) throw new Error("The video file is missing.");
+    if (!refExists(videoRef(p))) throw new Error("A video file of this project is missing.");
     return start(p.id, "shorts-transcribe", async (update) => {
-      const r = await transcribeMovie(p.videoPath, { language: req.body.language || "", update });
-      return store.setTranscript(p.id, `Whisper (${r.language})`, r.srtText);
+      const list = sourcesOf(p);
+      if (list.length < 2) {
+        const r = await transcribeMovie(p.videoPath, { language: req.body.language || "", update });
+        return store.setTranscript(p.id, `Whisper (${r.language})`, r.srtText);
+      }
+      // several videos: each heard on its own, the lines put on the timeline
+      const done = [];
+      let lang = "";
+      for (const [i, s] of list.entries()) {
+        const tag = `Video ${i + 1} of ${list.length}: `;
+        const r = await transcribeMovie(s.path, { language: req.body.language || "", update: (u) => update({ ...u, ...(u.step ? { step: tag + u.step } : {}), ...(Number.isFinite(u.progress) ? { progress: (i + u.progress) / list.length } : {}) }) });
+        lang ||= r.language;
+        done.push({ ...s, srtText: r.srtText });
+      }
+      return store.setTranscript(p.id, `Whisper (${lang})`, joinedSrt(done));
     });
   }));
   // subtitles from a file are checked once against the sound (and moved into step when they are
@@ -171,11 +224,14 @@ export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTem
       return last;
     });
   }));
+  // the player's video: ?src=<id> picks one of the project's videos (default: the first)
   app.get(`${B}/:id/video`, (req, res) => {
     try {
       const p = store.load(req.params.id);
-      if (!fs.existsSync(p.videoPath)) return res.status(404).end();
-      res.sendFile(p.videoPath);
+      const list = sourcesOf(p);
+      const file = (list.find((s) => s.id === req.query.src) || list[0])?.path;
+      if (!file || !fs.existsSync(file)) return res.status(404).end();
+      res.sendFile(file);
     } catch {
       res.status(404).end();
     }
@@ -222,11 +278,11 @@ export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTem
     // the first time: the answer says so, and the page asks again)
     let sil = null;
     let scanning = false;
-    if ((short.look.tighten || short.look.wholeSentences) && fs.existsSync(p.videoPath)) {
+    if ((short.look.tighten || short.look.wholeSentences) && refExists(videoRef(p))) {
       sil = cachedSilence(p);
       if (!sil) (scanning = true), silenceMap(p, short.look).catch(() => {});
     }
-    return { ...placeQuotes(short.quotes, p.srtText ? parseSrt(p.srtText) : [], short.look.quoteMax, short.look, sil), scanning };
+    return { ...placeQuotes(short.quotes, p.srtText ? parseSrt(p.srtText) : [], short.look.quoteMax, short.look, sil, sourcesOf(p)), scanning };
   }));
   // the music library (workspace/music-library)
   app.get("/api/signals1-music", chapterRoute(() => musicLibrary()));

@@ -1,7 +1,9 @@
 // The studio's front door after sign-in: GFTN forums → a forum's videos → pick sessions → editor.
 //   /forums             forums (past and ongoing, only those with replays)
 //   /forums/<id>        the videos made for that forum, and "Create video"
-//   /forums/<id>/new    the forum's sessions with replays: search and filters (day, stage, topic, access, Signals)
+//   /forums/<id>/new    the forum's sessions with replays: search and filters (day, stage, topic, access, Signals);
+//                       the picked sessions become one Signals v1 project (one video each, on one timeline)
+//   /forums/<id>/add/<project>   the same, adding the picked sessions to that project
 import { useEffect, useMemo, useState } from "react";
 import Icon from "./Icon.jsx";
 import { go, onRoute } from "./route.js";
@@ -121,7 +123,7 @@ function Forum({ id }) {
     const n = p.renders.length;
     if (!confirm(`Delete the project “${p.title}”${n ? ` and its ${n} finished video${n === 1 ? "" : "s"}` : ""}? This can't be undone. The session's original video is kept.`)) return;
     try {
-      await api.del(`/api/shorts5/${p.id}`);
+      await api.del(`/api/signals1/${p.id}`);
       setProjects((list) => list.filter((x) => x.id !== p.id));
     } catch (e) {
       setError(e.message);
@@ -155,7 +157,7 @@ function Forum({ id }) {
               {r.aspect} · {fmt(r.duration || 0)} · {new Date(r.createdAt).toLocaleDateString()}
             </span>
             <div className="row">
-              <a className="btn ghost sm" href={`/shorts5/${r.project.id}`}>
+              <a className="btn ghost sm" href={`/signals/${r.project.id}`}>
                 <Icon name="edit" size={14} /> Edit
               </a>
               <a className="btn ghost sm" href={r.url} download>
@@ -172,10 +174,10 @@ function Forum({ id }) {
           <div className="projlist">
             {projects.map((p) => (
               <div key={p.id} className="projitem">
-                <a className="projrow" href={`/shorts5/${p.id}`}>
+                <a className="projrow" href={`/signals/${p.id}`}>
                   <b>{p.title}</b>
                   <span>
-                    {p.renders.length} video{p.renders.length === 1 ? "" : "s"} · {fmt(p.duration || 0)} · edited {new Date(p.updatedAt).toLocaleString()}
+                    {p.videos > 1 ? `${p.videos} sessions · ` : ""}{p.renders.length} video{p.renders.length === 1 ? "" : "s"} · {fmt(p.duration || 0)} · edited {new Date(p.updatedAt).toLocaleString()}
                   </span>
                 </a>
                 <button className="iconbtn danger" onClick={() => remove(p)} title="Delete this project" aria-label={`Delete the project ${p.title}`}><Icon name="trash" /></button>
@@ -244,9 +246,14 @@ function FilterMenu({ label, all, options, value, onChange }) {
   );
 }
 
-function PickSessions({ id }) {
+function PickSessions({ id, into }) {
   const [agenda, setAgenda] = useState(null);
+  const [target, setTarget] = useState(null); // adding to a project: it, and the sessions it has
   const [error, setError] = useState("");
+  const inProject = useMemo(() => new Set((target?.sources || []).map((v) => v.gftn?.sessionId).filter(Boolean)), [target]);
+  useEffect(() => {
+    if (into) api.get(`/api/signals1/${into}`).then(setTarget).catch((e) => setError(e.message));
+  }, [into]);
   const [filters, setFilters] = useState(NO_FILTERS);
   const set = (patch) => setFilters((f) => ({ ...f, ...patch }));
   const [picked, setPicked] = useState([]);
@@ -283,7 +290,7 @@ function PickSessions({ id }) {
   const filtered = Object.keys(NO_FILTERS).some((k) => (k === "query" ? filters.query.trim() : filters[k]));
   const byId = useMemo(() => new Map(withReplay.map((s) => [s.id, s])), [withReplay]);
   const toggle = (sid) => setPicked((p) => (p.includes(sid) ? p.filter((x) => x !== sid) : [...p, sid]));
-  const locked = (s) => !canFetchReplay(s);
+  const locked = (s) => !canFetchReplay(s) || inProject.has(s.id);
 
   async function start() {
     const chosen = picked.map((sid) => byId.get(sid)).filter(Boolean);
@@ -300,10 +307,10 @@ function PickSessions({ id }) {
         if (!links.fileUrl) throw new Error(`“${s.title}” has no replay video link.`);
         items.push({ session: s, fileUrl: links.fileUrl, subtitleUrl: links.subtitleUrl, signals: signals.map((x) => ({ kind: x.category, text: x.quote, speakerName: x.speakerName })) });
       }
-      const { jobId } = await api.post("/api/gftn/import", { event: { ...agenda.event, id }, sessions: agenda.sessions, items });
+      const { jobId } = await api.post("/api/gftn/import", { event: { ...agenda.event, id }, sessions: agenda.sessions, items, ...(into ? { projectId: into } : {}) });
       const result = await waitForJob(jobId, (j) => setJob(j));
       const first = result?.projects?.[0];
-      if (first) go(`/shorts5/${first}`);
+      if (first) go(`/signals/${first}`);
     } catch (e) {
       setError(e.message);
       setJob(null);
@@ -312,16 +319,20 @@ function PickSessions({ id }) {
 
   return (
     <Shell
-      title="Create video"
-      back={{ href: `/forums/${id}`, label: agenda?.event?.title || "Forum" }}
+      title={into ? `Add sessions to “${target?.title || "the project"}”` : "Create video"}
+      back={into ? { href: `/signals/${into}`, label: target?.title || "Project" } : { href: `/forums/${id}`, label: agenda?.event?.title || "Forum" }}
       actions={
         <button className="big" disabled={!picked.length || !!job} onClick={start}>
-          {job ? "Preparing…" : picked.length ? `Continue with ${picked.length} session${picked.length === 1 ? "" : "s"}` : "Pick sessions"}
+          {job ? "Preparing…" : picked.length ? `${into ? "Add" : "Continue with"} ${picked.length} session${picked.length === 1 ? "" : "s"}` : "Pick sessions"}
           {!job && <Icon name="next" />}
         </button>
       }
     >
-      <p className="portalnote">Pick one or more sessions. Their replay, subtitles, speakers and Signals are brought into the editor, one project per session.</p>
+      <p className="portalnote">
+        {into
+          ? "Pick the sessions to add. Their replays go after the project's videos, and their Signals are added to its list."
+          : "Pick one or more sessions. They become one project: their replays sit one after another (each clip is cut from its own replay), and the Signals of every session are listed together, so one video can use lines from all of them."}
+      </p>
       {error && <Failed error={error} />}
       {job && (
         <div className="jobbox">
@@ -383,7 +394,7 @@ function PickSessions({ id }) {
               const no = locked(s);
               return (
                 <div key={s.id}>
-                <label className={`sessionrow${on ? " on" : ""}${no ? " locked" : ""}`} title={no ? "Your account can't open this replay." : undefined}>
+                <label className={`sessionrow${on ? " on" : ""}${no ? " locked" : ""}`} title={inProject.has(s.id) ? "Already in the project." : no ? "Your account can't open this replay." : undefined}>
                   <input type="checkbox" checked={on} disabled={no || !!job} onChange={() => toggle(s.id)} />
                   <Thumb src={s.video?.thumbnail_url} icon={no ? "lock" : "play"} />
                   <div className="sessbody">
@@ -393,7 +404,7 @@ function PickSessions({ id }) {
                     <b>{s.title}</b>
                     {ppl.length > 0 && <span className="sesspeople">{ppl.map((p) => p.name).join(", ")}</span>}
                     {via.length > 0 && <span className="sessvia">With {via.join(", ")}</span>}
-                    {no && <span className="sessvia">Replay locked for this account</span>}
+                    {no && <span className="sessvia">{inProject.has(s.id) ? "In the project already" : "Replay locked for this account"}</span>}
                   </div>
                 </label>
                 {on && <SessionSignals eventId={id} session={s} />}
@@ -411,6 +422,8 @@ function PickSessions({ id }) {
 export default function Portal() {
   const [path, setPath] = useState(location.pathname);
   useEffect(() => onRoute(() => setPath(location.pathname)), []);
+  const add = /^\/forums\/([\w-]+)\/add\/([\w-]+)$/.exec(path);
+  if (add) return <PickSessions key={path} id={add[1]} into={add[2]} />;
   const m = /^\/forums\/([\w-]+)(\/new)?$/.exec(path);
   if (m && m[2]) return <PickSessions key={m[1]} id={m[1]} />;
   if (m) return <Forum key={m[1]} id={m[1]} />;
