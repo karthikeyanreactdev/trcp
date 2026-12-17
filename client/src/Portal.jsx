@@ -8,7 +8,7 @@ import { go, onRoute } from "./route.js";
 import { AppBar } from "./AppBar.jsx";
 import { api, fmt, waitForJob } from "./api.js";
 import {
-  accessOf, accessOptions, canFetchReplay, dayOptions, filterSessions, forumAgenda, hasReplay, hasSignals, hhmm, lastAgenda, listForums, people,
+  accessOf, accessOptions, canFetchReplay, dayOptions, filterSessions, forumAgenda, hasReplay, hasSignals, hhmm, listForums, people,
   replayLinks, sessionSignals, stageOptions, topicOptions, topicWord,
 } from "./gftn/api.js";
 import { getConfig } from "./gftn/session.js";
@@ -65,7 +65,7 @@ function Forums() {
     setState({ loading: true });
     listForums()
       .then(async (forums) => {
-        // only forums with at least one replay (asked per forum; the agenda is cached for later)
+        // only forums with at least one replay (asked per forum)
         const withCounts = await Promise.all(
           forums.map((f) =>
             forumAgenda(f.id)
@@ -107,13 +107,13 @@ function Forums() {
 // ---------- one forum: our videos ----------
 
 function Forum({ id }) {
-  const [agenda, setAgenda] = useState(() => lastAgenda(id));
+  const [agenda, setAgenda] = useState(null);
   const [projects, setProjects] = useState(null);
   const [error, setError] = useState("");
   const load = () => {
     setError("");
-    // asked from GFTN every time the forum is opened; what was loaded before shows meanwhile
-    forumAgenda(id, { fresh: true }).then(setAgenda).catch((e) => setError(e.message));
+    // asked from GFTN every time the forum is opened
+    forumAgenda(id).then(setAgenda).catch((e) => setError(e.message));
     api.get(`/api/gftn/events/${id}/projects`).then(setProjects).catch((e) => setError(e.message));
   };
   useEffect(load, [id]);

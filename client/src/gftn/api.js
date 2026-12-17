@@ -37,22 +37,13 @@ export async function listForums() {
 export const hasReplay = (s) => (s.has_video != null && s.has_video !== "" ? truthy(s.has_video) : !!(s.video?.id || s.link));
 export const canFetchReplay = (s) => !!s.video?.id;
 
-const agendaCache = new Map();
-const agendaSeen = new Map(); // the last agenda that arrived, to show while a fresh one loads
-export const lastAgenda = (eventId) => agendaSeen.get(eventId) || null;
-export async function forumAgenda(eventId, { fresh = false } = {}) {
-  if (!fresh && agendaCache.has(eventId)) return agendaCache.get(eventId);
-  const p = gftnFetch(`${getConfig().liveApi}/api/events/${encodeURIComponent(eventId)}/sessions/?include_speakers=true&include_moderators=true`, { headers: keyHeaders() }).then((body) => {
-    const d = body?.data || {};
-    const sessions = (Array.isArray(d.sessions) ? d.sessions : []).map((s) => ({ ...s, id: s.id || s._id, speakers: s.speakers || [], moderators: s.moderators || [] }));
-    sessions.sort((a, b) => String(a.session_date).localeCompare(String(b.session_date)) || String(a.stime).localeCompare(String(b.stime)));
-    const agenda = { event: d.event || {}, sessions };
-    agendaSeen.set(eventId, agenda);
-    return agenda;
-  });
-  agendaCache.set(eventId, p);
-  p.catch(() => agendaCache.get(eventId) === p && agendaCache.delete(eventId));
-  return p;
+// Asked from GFTN every time (nothing is cached).
+export async function forumAgenda(eventId) {
+  const body = await gftnFetch(`${getConfig().liveApi}/api/events/${encodeURIComponent(eventId)}/sessions/?include_speakers=true&include_moderators=true`, { headers: keyHeaders() });
+  const d = body?.data || {};
+  const sessions = (Array.isArray(d.sessions) ? d.sessions : []).map((s) => ({ ...s, id: s.id || s._id, speakers: s.speakers || [], moderators: s.moderators || [] }));
+  sessions.sort((a, b) => String(a.session_date).localeCompare(String(b.session_date)) || String(a.stime).localeCompare(String(b.stime)));
+  return { event: d.event || {}, sessions };
 }
 
 // ---------- replay ----------
@@ -80,15 +71,12 @@ async function signalPages(path, query) {
 
 // The Signals of one session: GFTN's search with the session's name. When that finds none (or
 // fails), the event's list for the session's id. A search hit must name this session; one that names
-// none (Chatham House) comes with the list instead. Asked once per session (a failed try is asked again).
-const signalCache = new Map();
+// none (Chatham House) comes with the list instead. Asked from GFTN every time (nothing is cached).
 export function sessionSignals(eventId, session) {
-  const key = `${eventId}/${session.id}`;
-  if (signalCache.has(key)) return signalCache.get(key);
   const ev = encodeURIComponent(eventId);
   const byId = () => signalPages(`${ev}/signals`, { limit: "100", sessionId: session.id }).then((all) => all.filter((x) => !x.sessionId || x.sessionId === session.id));
   const title = searchText(session.title);
-  const p = !title
+  return !title
     ? byId()
     : signalPages(`${ev}/signals/search`, { q: title, limit: "20" }).then(
         (all) => {
@@ -97,9 +85,6 @@ export function sessionSignals(eventId, session) {
         },
         (e) => byId().catch(() => { throw e; }),
       );
-  signalCache.set(key, p);
-  p.catch(() => signalCache.delete(key));
-  return p;
 }
 
 // ---------- filters (agenda_filter.dart) ----------

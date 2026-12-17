@@ -89,6 +89,7 @@ async function send(url, { method = "GET", body, headers = {}, signal } = {}) {
       headers: { Accept: "application/json", ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...headers },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
+      cache: "no-store", // GFTN answers are never kept by the browser
     });
   } catch (e) {
     if (e?.name === "AbortError") throw e;

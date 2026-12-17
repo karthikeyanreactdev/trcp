@@ -166,6 +166,7 @@ export function createGftnAuth({ env = process.env, fetchImpl = fetch } = {}) {
       return res.status(502).json({ message: "Network error. Please check your connection." });
     }
     res.status(r.status);
+    res.setHeader("Cache-Control", "no-store"); // GFTN answers are never kept
     const type = r.headers.get("content-type");
     if (type) res.setHeader("content-type", type);
     res.send(Buffer.from(await r.arrayBuffer()));
