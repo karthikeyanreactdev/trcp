@@ -214,17 +214,47 @@ function SessionSignals({ eventId, session }) {
   if (state.loading) return <p className="sesssignals" role="status">Getting this session's Signals…</p>;
   if (state.error) return <p className="sesssignals err" role="alert">Signals didn't load: {state.error} <button className="linkbtn" onClick={load}>Try again</button></p>;
   if (!state.list.length) return <p className="sesssignals">No Signals for this session.</p>;
+  // two Signals that say nearly the same thing: show which is a near-copy of which
+  const words = (q) => new Set((q || "").toLowerCase().match(/[a-z0-9']+/g) || []);
+  const ws = state.list.map((x) => words(x.quote));
+  const sameAs = state.list.map((x, i) => {
+    for (let j = 0; j < state.list.length; j++) {
+      if (j === i) continue;
+      const a = ws[i], b = ws[j];
+      let n = 0;
+      for (const w of a) if (b.has(w)) n++;
+      if (n / Math.min(a.size, b.size || 1) > 0.6) return state.list[j];
+    }
+    return null;
+  });
+  const kinds = Object.entries(state.list.reduce((m, x) => ((m[x.category] = (m[x.category] || 0) + 1), m), {}));
+  const num = (x) => x.number && `#${String(x.number).padStart(4, "0")}`;
   return (
     <div className="sesssignals">
-      <div className="sigtitle">{state.list.length} Signal{state.list.length === 1 ? "" : "s"} come with this session <small>· you can use them as lines in the Short</small></div>
-      <ul>
-        {state.list.map((x) => (
-          <li key={x.id} className={`k-${x.category}`}>
-            <span className="sigkind">{CATEGORY_LABEL[x.category]}</span>
-            <div>
-              <q>{x.quote}</q>
-              {(x.speakerName || x.number || x.topic) && <small>{[x.speakerName, x.topic && TOPIC_LABEL[x.topic], x.number && `#${String(x.number).padStart(4, "0")}`].filter(Boolean).join(" · ")}</small>}
-            </div>
+      <div className="sigtitle">
+        <span><b>{state.list.length} Signal{state.list.length === 1 ? "" : "s"}</b> from this session</span>
+        <span className="sigcounts">
+          {kinds.map(([k, n]) => (
+            <span key={k} className={`sigcount k-${k}`}>{n} {CATEGORY_LABEL[k] || k}</span>
+          ))}
+        </span>
+        <small>Each one can be a line in the Short.</small>
+      </div>
+      <ul className="siglist">
+        {state.list.map((x, i) => (
+          <li key={x.id} className={`sigcard k-${x.category}`}>
+            <header>
+              <span className="sigkind">{CATEGORY_LABEL[x.category] || x.category}</span>
+              {num(x) && <span className="signum">{num(x)}</span>}
+            </header>
+            <q>{x.quote}</q>
+            {(x.speakerName || x.topic || sameAs[i]) && (
+              <footer>
+                {x.speakerName && <span className="sigwho"><Icon name="mic" size={12} /> {x.speakerName}</span>}
+                {x.topic && TOPIC_LABEL[x.topic] && <span>{TOPIC_LABEL[x.topic]}</span>}
+                {sameAs[i] && <span className="sigdup" title="These two say nearly the same thing: you probably want only one in the Short">Similar to {num(sameAs[i]) || "another"}</span>}
+              </footer>
+            )}
           </li>
         ))}
       </ul>
