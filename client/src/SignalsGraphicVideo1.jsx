@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
-import { EnginePicker, JobStatus } from "./App.jsx";
+import { AiChip, JobStatus } from "./App.jsx";
 import "./signals1-graphic.css";
 
 const TYPE_INFO = {
@@ -353,7 +353,7 @@ export function SignalsGraphicVideo1({ id, p, cfg, setCfg, engines, ollama, setE
         ) : (
           <p className="hint">Tip: pick this video's session from the event data in step 1 (Source), and the scenes get the speakers' real names, photos and an event intro.</p>
         )}
-        <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={{}} exclude={["chat"]} />
+        <AiChip cfg={cfg} engines={engines} ollama={ollama} />
         <div className="row wrap">
           <button onClick={plan} disabled={locked || !p.transcript}>
             <Icon name="wand" /> {busy === "plan" ? "Planning…" : scenes.length ? "Plan again with AI" : "Plan scenes with AI"}

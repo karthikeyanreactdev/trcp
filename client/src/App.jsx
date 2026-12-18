@@ -11,8 +11,19 @@ import { ShortsStudio4 } from "./ShortsStudio4.jsx";
 import { ShortsStudio5 } from "./ShortsStudio5.jsx";
 import { SignalsStudio1 } from "./SignalsStudio1.jsx";
 import { LanguagePicker } from "./LanguagePicker.jsx";
-import { AppBar } from "./AppBar.jsx";
+import { AppBar, ThemeSwitch } from "./AppBar.jsx";
 import { go, inStudio, onRoute, toolOf, toolPath } from "./route.js";
+
+const SETTINGS_TAB = "settings.tab";
+// Opens Settings at one of its sections (general, ai, models, storage).
+export function openSettings(section) {
+  try {
+    sessionStorage.setItem(SETTINGS_TAB, section);
+  } catch {
+    /* no sessionStorage */
+  }
+  go("/settings");
+}
 
 export const WPS = 1.6; // Tamil words spoken per second at normal speed (estimate)
 export const wpsFor = (langStyle) => (langStyle === "english" ? 2.4 : WPS); // English is faster in words
@@ -97,7 +108,8 @@ function bytes(n) {
   return `${Math.round(n / 1e3)} KB`;
 }
 
-// The side menu shows only Signals v1, Models and Storage. true brings back the others (Movie recap,
+// Without the other tools there is no side menu: the studio fills the page, and Models, Storage, the AI
+// and the theme are on the Settings page (/settings). true brings back the side menu and the others (Movie recap,
 // Chapters, Shorts v2-v5, Library); their pages still open from a link such as /shorts5/<id>.
 const ALL_TOOLS = false;
 
@@ -383,8 +395,8 @@ export default function App() {
   return (
     <>
     <AppBar />
-    <div className="shell">
-      <aside className="side">
+    <div className={`shell${ALL_TOOLS ? "" : " noside"}`}>
+      {ALL_TOOLS && <aside className="side">
         {ALL_TOOLS && <>
         <button className="ghost newbtn" onClick={newProject} disabled={!!busy}>
           <Icon name="new" /> New project
@@ -483,7 +495,7 @@ export default function App() {
             ))}
           </details>
         )}
-      </aside>
+      </aside>}
 
       {dialog && <ConfirmDialog {...dialog} onClose={closeDialog} />}
       {modelsOpen && (
@@ -535,8 +547,25 @@ export default function App() {
           </Panel>
         )}
 
+        {mode === "settings" && (
+          <SettingsPage
+            cfg={cfg}
+            setCfg={setCfg}
+            engines={engines}
+            ollama={ollama}
+            whisper={whisper}
+            storage={storage}
+            busy={busy}
+            clearStorage={clearStorage}
+            onModelsChanged={() => {
+              fetch("/api/ollama/models").then((r) => r.json()).then(setOllama).catch(() => {});
+              fetch("/api/whisper").then((r) => r.json()).then(setWhisper).catch(() => {});
+            }}
+          />
+        )}
+
         {mode === "signals1" && (
-          <Panel title="Signals v1" sub="Everything in Shorts v5, Graphic video included, with its own projects. Saved on this Mac.">
+          <Panel title="Studio" sub="Turn a talk, pitch, panel or interview into short videos. Add a video to start, or open one of your projects.">
             <SignalsStudio1 cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} whisper={whisper} setError={setError} setNotice={setNotice} />
           </Panel>
         )}
@@ -833,10 +862,12 @@ export default function App() {
           </Panel>
         )}
 
-        <footer className="foot">
-          Runs on this Mac: script by your chosen AI, subtitles by Whisper, Tamil voice by Microsoft Edge, video by ffmpeg.
-          Movie footage is copyrighted; YouTube may claim recaps with long clips.
-        </footer>
+        {mode === "recap" && (
+          <footer className="foot">
+            Runs on this Mac: script by your chosen AI, subtitles by Whisper, Tamil voice by Microsoft Edge, video by ffmpeg.
+            Movie footage is copyrighted; YouTube may claim recaps with long clips.
+          </footer>
+        )}
       </main>
     </div>
     </>
@@ -917,8 +948,25 @@ function HfTokenBox({ onSaved }) {
   );
 }
 
-// Every model the app uses: on this Mac or not, where it comes from, and download with progress.
+// The Models list in a dialog (the side menu's Models, shown only with ALL_TOOLS).
 function ModelsDialog({ onClose }) {
+  useEffect(() => {
+    const onKey = (e) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  return (
+    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="dialog models" role="dialog" aria-modal="true" aria-labelledby="models-title">
+        <ModelsList onClose={onClose} />
+      </div>
+    </div>
+  );
+}
+
+// Every model the app uses: on this Mac or not, where it comes from, and download with progress.
+// onClose: shown in a dialog (with a close button); without it, on the Settings page.
+function ModelsList({ onClose, onChanged }) {
   const [list, setList] = useState(null);
   const [err, setErr] = useState("");
   const [waitingHf, setWaitingHf] = useState(false);
@@ -934,11 +982,13 @@ function ModelsDialog({ onClose }) {
   }, [waitingHf, hfStep]);
   useEffect(() => {
     load();
-    const onKey = (e) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
   }, []);
   const running = !!list?.some((m) => m.download?.running);
+  // A download finished: the tools are told what is on this Mac now.
+  const have = list?.filter((m) => m.present).length ?? 0;
+  useEffect(() => {
+    if (list) onChanged?.();
+  }, [have]);
   useEffect(() => {
     if (!running) return;
     const t = setInterval(load, 1500);
@@ -953,16 +1003,14 @@ function ModelsDialog({ onClose }) {
       setErr(e.message);
     }
   }
-  const have = list?.filter((m) => m.present).length ?? 0;
   return (
-    <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="dialog models" role="dialog" aria-modal="true" aria-labelledby="models-title">
+    <>
         <div className="modelshead">
           <div>
             <h2 id="models-title">Models</h2>
             <p>{list ? `${have} of ${list.length} on this Mac` : "Checking…"}</p>
           </div>
-          <button className="iconbtn" onClick={onClose} aria-label="Close"><Icon name="x" /></button>
+          {onClose && <button className="iconbtn" onClick={onClose} aria-label="Close"><Icon name="x" /></button>}
         </div>
         <ul className="modellist">
           {(list || []).map((m) => {
@@ -1028,9 +1076,8 @@ function ModelsDialog({ onClose }) {
           })}
         </ul>
         {err && <p className="merr">{err}</p>}
-        <p className="mfoot">Downloads keep going if you close this window. Models are shared with other apps that use the same folders.</p>
-      </div>
-    </div>
+        <p className="mfoot">Downloads keep going if you leave this page. Models are shared with other apps that use the same folders.</p>
+    </>
   );
 }
 
@@ -1067,6 +1114,131 @@ function ScriptCheck({ script, setScript, srtText, movieDuration, style }) {
         </ul>
       )}
     </section>
+  );
+}
+
+const SETTINGS_SECTIONS = [
+  { id: "general", icon: "monitor", label: "General", sub: "Appearance" },
+  { id: "ai", icon: "sparkle", label: "AI assistant", sub: "Who picks the moments" },
+  { id: "models", icon: "download", label: "Models", sub: "Speech and AI on this Mac" },
+  { id: "storage", icon: "disk", label: "Storage", sub: "Space used by the app" },
+];
+
+// One place for what applies to every project: the theme, the AI, the models on this Mac and storage.
+function SettingsPage({ cfg, setCfg, engines, ollama, whisper, storage, busy, clearStorage, onModelsChanged }) {
+  const [tab, setTab] = useState(() => {
+    try {
+      const t = sessionStorage.getItem(SETTINGS_TAB);
+      sessionStorage.removeItem(SETTINGS_TAB);
+      if (SETTINGS_SECTIONS.some((x) => x.id === t)) return t;
+    } catch {
+      /* no sessionStorage */
+    }
+    return "general";
+  });
+  const total = storage ? storage.videos.bytes + storage.uploads.bytes + storage.subtitles.bytes : 0;
+  return (
+    <section className="panel settings">
+      <header className="panelhead">
+        <h1>Settings</h1>
+        <p>These apply to every project. Changes are saved straight away.</p>
+      </header>
+      <div className="setgrid">
+        <nav className="setnav" aria-label="Settings sections" role="tablist">
+          {SETTINGS_SECTIONS.map((x) => (
+            <button key={x.id} role="tab" aria-selected={tab === x.id} className={tab === x.id ? "on" : ""} onClick={() => setTab(x.id)}>
+              <Icon name={x.icon} size={17} />
+              <span>
+                <b>{x.label}</b>
+                <small>{x.sub}</small>
+              </span>
+            </button>
+          ))}
+        </nav>
+        <div className="setbody">
+          {tab === "general" && (
+            <div className="setcard">
+              <h2>Appearance</h2>
+              <p className="hint">How the app looks on this computer.</p>
+              <ThemeSwitch />
+            </div>
+          )}
+
+          {tab === "ai" && (
+            <>
+              <div className="setcard">
+                <h2>AI assistant</h2>
+                <p className="hint">Picks the best moments, writes titles and plans graphics. Local Gemma runs on this Mac for free; the others use your own account.</p>
+                <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={{}} exclude={["chat"]} />
+              </div>
+              <div className="setcard">
+                <h2>Subtitles</h2>
+                <p className="hint">Whisper writes the transcript of a video, with times, on this Mac.</p>
+                {whisper.installed && whisper.model ? (
+                  <span className="pill ok"><Icon name="check" /> Ready</span>
+                ) : (
+                  <div className="row tightrow">
+                    <span className="pill">Not set up yet</span>
+                    <button className="ghost sm" onClick={() => setTab("models")}>Open Models</button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {tab === "models" && (
+            <div className="setcard models">
+              <ModelsList onChanged={onModelsChanged} />
+            </div>
+          )}
+
+          {tab === "storage" && (
+            <div className="setcard">
+              <h2>Storage</h2>
+              <p className="hint">{storage ? `The app uses ${bytes(total)} on this Mac.` : "Checking…"} Clearing can't be undone.</p>
+              {storage && (
+                <ul className="storelist">
+                  {[
+                    ["videos", "finished videos", storage.videos],
+                    ["uploads", "uploaded movie copies", storage.uploads],
+                    ["subtitles", "made subtitles", storage.subtitles],
+                  ].map(([k, label, x]) => (
+                    <li key={k}>
+                      <span>
+                        <b>{label[0].toUpperCase() + label.slice(1)}</b>
+                        <small>{x.count} file{x.count === 1 ? "" : "s"} · {bytes(x.bytes)}</small>
+                      </span>
+                      <button className="ghost sm" onClick={() => clearStorage(k, label)} disabled={!x.count || !!busy}>Clear</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// In the studio: which AI is in use, and a link to change it in Settings.
+export function AiChip({ cfg, engines, ollama }) {
+  const label =
+    cfg.engine === "ollama"
+      ? `Local Gemma${cfg.ollamaModel ? ` · ${cfg.ollamaModel}` : ""}`
+      : cfg.engine === "api"
+        ? "Claude API"
+        : engines.find((e) => e.id === cfg.engine)?.label || cfg.engine;
+  const warn = cfg.engine === "ollama" && !ollama.running ? "Ollama isn't running" : "";
+  return (
+    <div className={`aichip${warn ? " warn" : ""}`}>
+      <Icon name="sparkle" size={14} />
+      <span>
+        AI: <b>{label}</b>
+        {warn && <em> · {warn}</em>}
+      </span>
+      <button type="button" className="linkbtn" onClick={() => openSettings("ai")}>Change</button>
+    </div>
   );
 }
 

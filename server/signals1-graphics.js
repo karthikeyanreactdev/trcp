@@ -213,8 +213,11 @@ export function buildOverlay({ W, H, items, look, st, meta = {}, cardText }) {
   const F = st.font;
   const HF = st.headFont;
   const capVariant = st.captions;
-  const capSize = { bold: px(92), clean: px(56), boxed: px(56), kinetic: px(96), minimal: px(42), editorial: px(60), doc: px(44) }[capVariant] || px(50);
-  const capFont = { bold: "Arial Black", kinetic: HF, editorial: "Georgia", doc: "Georgia" }[capVariant] || F;
+  // your caption size (% of the style's), font and text colour, when set
+  const capScale = Number.isFinite(look.captionScale) && look.captionScale > 0 ? look.captionScale / 100 : 1;
+  const capSize = Math.round(({ bold: px(92), clean: px(56), boxed: px(56), kinetic: px(96), minimal: px(42), editorial: px(60), doc: px(44) }[capVariant] || px(50)) * capScale);
+  const capFont = look.captionFont || { bold: "Arial Black", kinetic: HF, editorial: "Georgia", doc: "Georgia" }[capVariant] || F;
+  const capInk = /^#[0-9a-f]{6}$/i.test(look.captionColor || "") ? look.captionColor : "";
   // the caption background: the style's own, always a box, or none (outlined text instead)
   const capBgMode = ["box", "none"].includes(look.captionBg) ? look.captionBg : "style";
   const capBgColor = /^#[0-9a-f]{6}$/i.test(look.captionBgColor || "") ? look.captionBgColor : "#000000";
@@ -223,7 +226,7 @@ export function buildOverlay({ W, H, items, look, st, meta = {}, cardText }) {
     ? Math.round((1 - Math.max(0, Math.min(100, look.captionBgOpacity)) / 100) * 255).toString(16).padStart(2, "0").toUpperCase()
     : capVariant === "boxed" ? "30" : "50";
   // dark text on a light, mostly solid box
-  const capText = lightBg(capBgColor) && 100 - parseInt(capBgAlpha, 16) / 2.55 > 45 ? "#141414" : "#FFFFFF";
+  const capText = capInk || (lightBg(capBgColor) && 100 - parseInt(capBgAlpha, 16) / 2.55 > 45 ? "#141414" : "#FFFFFF");
   const capStyle = (def) => (capBgMode === "box" ? "CapBox" : capBgMode === "none" ? (def === "CapBox" ? "CapLine" : def) : def);
   const capMax = { bold: 4, clean: 7, boxed: 6, kinetic: 3, minimal: 7, editorial: 5, doc: 8 }[capVariant] || 6;
   const dark = C.ink;
@@ -239,9 +242,9 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 Style: Title,Arial Black,${px(92)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,0,0,0,0,100,100,0,0,1,${px(4)},${px(4)},5,${px(70)},${px(70)},0,1
 Style: Text,Arial,${px(48)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,${px(3)},0,5,${px(80)},${px(80)},0,1
 Style: Box,Arial,10,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
-Style: Cap,${capFont},${capSize},&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,${capVariant === "bold" ? 0 : -1},${capVariant === "doc" ? -1 : 0},0,0,100,100,0,0,1,${capVariant === "bold" ? Math.round(capSize * 0.07) : capVariant === "kinetic" ? Math.round(capSize * 0.05) : 0},${capVariant === "minimal" || capVariant === "doc" ? Math.max(1, Math.round(capSize * 0.06)) : capVariant === "bold" ? Math.round(capSize * 0.06) : 0},5,${px(70)},${px(70)},0,1
+Style: Cap,${capFont},${capSize},${capInk ? col(capInk) : "&H00FFFFFF"},&H00FFFFFF,&H00000000,&H90000000,${capVariant === "bold" ? 0 : -1},${capVariant === "doc" ? -1 : 0},0,0,100,100,0,0,1,${capVariant === "bold" ? Math.round(capSize * 0.07) : capVariant === "kinetic" ? Math.round(capSize * 0.05) : 0},${capVariant === "minimal" || capVariant === "doc" ? Math.max(1, Math.round(capSize * 0.06)) : capVariant === "bold" ? Math.round(capSize * 0.06) : 0},5,${px(70)},${px(70)},0,1
 Style: CapBox,${capFont},${capSize},${col(capText)},&H00FFFFFF,${col(capBgColor, capBgAlpha)},&H00000000,-1,0,0,0,100,100,0,0,3,${Math.round(capSize * 0.28)},0,5,${px(70)},${px(70)},0,1
-Style: CapLine,${capFont},${capSize},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,${Math.max(2, Math.round(capSize * 0.07))},${Math.max(1, Math.round(capSize * 0.05))},5,${px(70)},${px(70)},0,1
+Style: CapLine,${capFont},${capSize},${capInk ? col(capInk) : "&H00FFFFFF"},&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,${Math.max(2, Math.round(capSize * 0.07))},${Math.max(1, Math.round(capSize * 0.05))},5,${px(70)},${px(70)},0,1
 Style: Head,${HF},${px(80)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 Style: Body,${F},${px(40)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
 Style: BodyB,${F},${px(40)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
@@ -542,6 +545,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   // The word being said can light up (look.wordHighlight: none | color | pop).
   const hl = look.wordHighlight === "color" || look.wordHighlight === "pop" ? look.wordHighlight : "";
   const hlCol = col(/^#[0-9a-f]{6}$/i.test(look.highlightColor || "") ? look.highlightColor : "#FFD400");
+  // words already said take the caption colour; words still to come can have their own
+  const saidCol = col(capInk || "#FFFFFF");
+  const unsaidCol = /^#[0-9a-f]{6}$/i.test(look.unsaidColor || "") ? col(look.unsaidColor) : saidCol;
+  const oneWord = look.captionWords === true;
   // one word's text with its timing tags; a = the line's start, next = when the next word starts
   const wordTags = (w, a, next, { appear = false, upper = false, box = false } = {}) => {
     const s0 = Math.max(0, Math.round((w.start - a) * 1000));
@@ -549,7 +556,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     let tags = "";
     if (appear) tags += `\\alpha&HFF&\\t(${s0},${s0 + 1},\\alpha&H00&)`;
     if (hl) {
-      tags += `\\1c&HFFFFFF&\\t(${s0},${s0 + 1},\\1c${hlCol})\\t(${e0},${e0 + 1},\\1c&HFFFFFF&)`;
+      const said = box ? col(capText) : saidCol;
+      const before = look.unsaidColor ? unsaidCol : said;
+      tags += `\\1c${before}\\t(${s0},${s0 + 1},\\1c${hlCol})\\t(${e0},${e0 + 1},\\1c${said})`;
       if (hl === "pop" && !box) tags += `\\fscx100\\fscy100\\t(${s0},${s0 + 90},\\fscx114\\fscy114)\\t(${e0},${e0 + 90},\\fscx100\\fscy100)`;
     }
     const t = assText(upper ? w.text.toUpperCase() : w.text);
@@ -566,6 +575,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       srt.push({ start: a, end: b, text: plain });
       const k = emphasis(line);
       const pos = `\\an5\\pos(${W / 2},${capY})`;
+      if (oneWord) {
+        // only the word being said, each on its own until the next one starts
+        const sty = capStyle(capVariant === "clean" || capVariant === "boxed" || capVariant === "editorial" ? "CapBox" : "Cap");
+        line.forEach((w, j) => {
+          const e = j + 1 < line.length ? line[j + 1].start : b;
+          if (e - w.start < 0.06) return;
+          const ink = hl ? `\\1c${hlCol}` : "";
+          const pop = hl === "pop" || capVariant === "kinetic" ? "\\fscx80\\fscy80\\t(0,90,\\fscx100\\fscy100)" : "";
+          add(1, w.start, e, sty, `{${pos}${ink}${pop}}${assText(capVariant === "kinetic" ? w.text.toUpperCase() : w.text)}`);
+        });
+        continue;
+      }
       // the words, each lit up while it is said (the last one until the line goes)
       const timed = (opts) => line.map((w, j) => wordTags(w, a, j + 1 < line.length ? line[j + 1].start : b, opts)).join(" ");
       if (capVariant === "bold") {

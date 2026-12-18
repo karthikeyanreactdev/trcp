@@ -215,18 +215,20 @@ function SessionSignals({ eventId, session }) {
   if (state.error) return <p className="sesssignals err" role="alert">Signals didn't load: {state.error} <button className="linkbtn" onClick={load}>Try again</button></p>;
   if (!state.list.length) return <p className="sesssignals">No Signals for this session.</p>;
   return (
-    <details className="sesssignals" open>
-      <summary>{state.list.length} Signal{state.list.length === 1 ? "" : "s"}</summary>
+    <div className="sesssignals">
+      <div className="sigtitle">{state.list.length} Signal{state.list.length === 1 ? "" : "s"} come with this session <small>· you can use them as lines in the Short</small></div>
       <ul>
         {state.list.map((x) => (
-          <li key={x.id}>
-            <span className="pill soft">{CATEGORY_LABEL[x.category]}</span>
-            {x.topic && <span className="pill soft">{TOPIC_LABEL[x.topic]}</span>} {x.quote}
-            {(x.speakerName || x.number) && <small> {[x.speakerName, x.number && `Signal #${String(x.number).padStart(4, "0")}`].filter(Boolean).join(" · ")}</small>}
+          <li key={x.id} className={`k-${x.category}`}>
+            <span className="sigkind">{CATEGORY_LABEL[x.category]}</span>
+            <div>
+              <q>{x.quote}</q>
+              {(x.speakerName || x.number || x.topic) && <small>{[x.speakerName, x.topic && TOPIC_LABEL[x.topic], x.number && `#${String(x.number).padStart(4, "0")}`].filter(Boolean).join(" · ")}</small>}
+            </div>
           </li>
         ))}
       </ul>
-    </details>
+    </div>
   );
 }
 
@@ -393,16 +395,22 @@ function PickSessions({ id, into }) {
               const ppl = people(s);
               const no = locked(s);
               return (
-                <div key={s.id}>
+                <div key={s.id} className={`sesscard${on ? " on" : ""}${no ? " locked" : ""}`}>
                 <label className={`sessionrow${on ? " on" : ""}${no ? " locked" : ""}`} title={inProject.has(s.id) ? "Already in the project." : no ? "Your account can't open this replay." : undefined}>
-                  <input type="checkbox" checked={on} disabled={no || !!job} onChange={() => toggle(s.id)} />
-                  <Thumb src={s.video?.thumbnail_url} icon={no ? "lock" : "play"} />
+                  <input type="checkbox" className="sesscheck" checked={on} disabled={no || !!job} onChange={() => toggle(s.id)} />
+                  <Thumb src={s.video?.thumbnail_url} icon={no ? "lock" : "film"} />
                   <div className="sessbody">
-                    <span className="sessmeta">
-                      {[s.session_date && new Date(`${s.session_date.slice(0, 10)}T00:00:00`).toLocaleDateString(undefined, { day: "numeric", month: "short" }), s.stime && `${hhmm(s.stime)}–${hhmm(s.etime)}`, s.stage, s.category, accessOf(s), hasSignals(s) && "Signals"].filter(Boolean).join(" · ")}
+                    <span className="sesswhen">
+                      {[s.session_date && new Date(`${s.session_date.slice(0, 10)}T00:00:00`).toLocaleDateString(undefined, { day: "numeric", month: "short" }), s.stime && `${hhmm(s.stime)}–${hhmm(s.etime)}`].filter(Boolean).join(" · ")}
                     </span>
                     <b>{s.title}</b>
-                    {ppl.length > 0 && <span className="sesspeople">{ppl.map((p) => p.name).join(", ")}</span>}
+                    {ppl.length > 0 && <span className="sesspeople"><Icon name="mic" size={13} /> {ppl.map((p) => p.name).join(", ")}</span>}
+                    <span className="sesschips">
+                      {s.stage && <span className="chip">{s.stage}</span>}
+                      {s.category && <span className="chip">{s.category}</span>}
+                      {accessOf(s) && <span className={`chip${/premium/i.test(accessOf(s)) ? " gold" : ""}`}>{accessOf(s)}</span>}
+                      {hasSignals(s) && <span className="chip sig"><Icon name="sparkle" size={12} /> Signals</span>}
+                    </span>
                     {via.length > 0 && <span className="sessvia">With {via.join(", ")}</span>}
                     {no && <span className="sessvia">{inProject.has(s.id) ? "In the project already" : "Replay locked for this account"}</span>}
                   </div>

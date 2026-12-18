@@ -1,9 +1,9 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
 import { useOpenId } from "./route.js";
-import { EnginePicker, JobStatus, MovieSource } from "./App.jsx";
+import { AiChip, JobStatus, MovieSource } from "./App.jsx";
 import { toSrt } from "./subs.js";
 import { CardEditor, TemplateGallery, cardFromTemplate } from "./CardCanvas.jsx";
 import { SignalsGraphicVideo1 } from "./SignalsGraphicVideo1.jsx";
@@ -139,6 +139,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   const [job, setJob] = useState(null);
   const [busy, setBusy] = useState("");
   const [tab, setTab] = useState(null); // v4: the page's step: source / moments / style / make
+  const [styleSec, setStyleSec] = useState("graphics"); // the Style step's section: graphics / cards / look
   const [linesInfo, setLinesInfo] = useState({ seconds: 0, ranges: [] }); // v3: what the lines first use
   const [lang, setLang] = useState("");
   const [focus, setFocus] = useState("");
@@ -400,6 +401,9 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     seek(parts[0].start, true);
   }
   useEffect(() => {
+    if (tab === "preview") videoRef.current?.pause();
+  }, [tab]);
+  useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
     const tick = () => {
@@ -475,9 +479,10 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   // a Short needs a clip, or a shown line that was found in the subtitles (lines alone are enough)
   const canMake = short.segments.length > 0 || ((short.quotes || []).some((q) => q.text && !q.off) && linesInfo.ranges?.length > 0);
   const tabs = [
-    ["source", "Source", p.transcript ? "transcript ready" : "add the transcript"],
-    ["moments", "Moments", `${linesInfo.ranges?.length ? `${linesInfo.ranges.length} line${linesInfo.ranges.length === 1 ? "" : "s"} · ` : ""}${short.segments.length} clip${short.segments.length === 1 ? "" : "s"} · ${fmt(total)}`],
+    ["source", "Source", p.transcript ? "video & transcript" : "add the transcript"],
+    ["moments", "Moments", `${linesInfo.ranges?.length ? `${linesInfo.ranges.length} line${linesInfo.ranges.length === 1 ? "" : "s"} · ` : ""}${short.segments.length} clip${short.segments.length === 1 ? "" : "s"}`],
     ["style", "Style", `${look.aspect || "9:16"} · captions ${look.captions ? "on" : "off"}`],
+    ["preview", "Preview", "watch it before making"],
     ["make", "Make", p.renders?.length ? `${p.renders.length} Short${p.renders.length === 1 ? "" : "s"} made` : "not made yet"],
     ["graphic", "Graphic video", "talk → animated scenes"],
   ];
@@ -495,23 +500,31 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
           <Icon name="play" /> {busy === "check-edges" ? "Checking…" : busy === "render" ? "Making…" : p.renders?.length ? "Make again" : "Make the Short"}
         </button>
       </div>
-      <nav className="s4tabs" role="tablist">
-        {tabs.map(([v, l, sub], i) => (
-          <button key={v} role="tab" aria-selected={curTab === v} className={curTab === v ? "on" : ""} onClick={() => setTab(v)}>
-            <span className="s4n">{i + 1}</span>
-            <span className="s4l"><b>{l}</b><small>{sub}</small></span>
-          </button>
-        ))}
-      </nav>
+      <div className="flowbar">
+        <nav className="stepper" role="tablist" aria-label="Steps">
+          {tabs.filter(([v]) => v !== "graphic").map(([v, l, sub], i, list) => {
+            const at = list.findIndex(([x]) => x === curTab);
+            const done = v === "source" ? !!p.transcript : v === "moments" ? canMake : v === "make" ? !!p.renders?.length : at > i;
+            return (
+              <button key={v} role="tab" aria-selected={curTab === v} className={`stp${curTab === v ? " on" : ""}${done ? " done" : ""}`} onClick={() => setTab(v)}>
+                <span className="stpn">{done && curTab !== v ? <Icon name="check" size={13} /> : i + 1}</span>
+                <span className="stpl"><b>{l}</b><small>{sub}</small></span>
+              </button>
+            );
+          })}
+        </nav>
+        <button className={`steptool${curTab === "graphic" ? " on" : ""}`} onClick={() => setTab("graphic")} title="Turn the talk into animated scenes (a separate video)">
+          <Icon name="sparkle" size={15} /> Graphic video
+        </button>
+      </div>
       {!p.videoOk && <p className="hint warn">The video file has moved or been deleted ({p.videoPath}). Add it again to keep editing.</p>}
 
       <div className="s4pane" hidden={curTab !== "source"}>
       <VideosCard p={p} id={id} setP={setP} busy={busy} job={job} run={runReq} setError={setError} />
-      <EventCard p={p} id={id} setP={setP} busy={busy} job={job} runJob={runJob} setError={setError} />
 
       <section className="card chstep">
         <div className="chstephead">
-          <h3><span className="snum">1</span> Transcript</h3>
+          <h3><span className="snum"><Icon name="script" size={14} /></span> Transcript</h3>
           {p.transcript ? (
             <span className="pill ok"><Icon name="check" /> {p.transcript.name} · {p.transcript.lines} lines</span>
           ) : (
@@ -533,14 +546,18 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
         </div>
         {busy === "transcribe" && job && <JobStatus job={job} />}
       </section>
+      <EventCard p={p} id={id} setP={setP} busy={busy} job={job} runJob={runJob} setError={setError} />
       {p.transcript && (
         <div className="s4next">
-          <button className="sm" onClick={() => setTab("moments")}>Next: pick the moments →</button>
+          <NextStep step="Moments" what="pick the moments" onClick={() => setTab("moments")} />
         </div>
       )}
       </div>
 
 
+      <div className="s4pane" hidden={curTab !== "preview"}>
+        {curTab === "preview" && <PreviewStudio id={id} p={p} short={short} setShort={setShort} look={look} setLook={setLook} linesInfo={linesInfo} cues={cues} frameUrl={frameUrl} goTab={(t, sec) => { setTab(t); if (sec) setStyleSec(sec); }} make={render} canMake={canMake} busy={busy} />}
+      </div>
       <div className="shgrid" hidden={curTab !== "moments" && curTab !== "style"}>
         <div className="shplayer">
           {vids.length > 1 && (
@@ -563,14 +580,16 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
 
         <div className="shedit">
           <div className="s4group" hidden={curTab !== "moments"}>
-          <details className="card chstep s4pick" open={!short.segments.length || busy === "draft" || busy === "check" || busy === "topics"}>
-            <summary className="chstephead">
-              <h3><Icon name="sparkle" /> {short.segments.length ? "Pick again with AI" : "Pick the moments with AI"}</h3>
-              <span className="hint">
-                {mode === "summary" ? "The AI picks the best line for each key point, in order: a highlight summary" : "The AI picks the boldest, freshest, most insightful statements, strongest first"}
-                {topicIds.length ? ` from the ${topicIds.length === 1 ? "chosen topic" : `${topicIds.length} chosen topics`}.` : " from the whole video."} You can also add clips by hand below.
-              </span>
-            </summary>
+          <section className="card s4pick">
+            <div className="pickhead">
+              <h2><Icon name="sparkle" size={18} /> {short.segments.length ? "Pick again with AI" : "Pick the moments with AI"}</h2>
+              <p className="hint">Three steps: what to pick from, what kind of Short, then how long. You can also add clips by hand below.</p>
+            </div>
+            <div className="pickstep">
+              <span className="pickn">1</span>
+              <div className="pickstepbody">
+                <h4>Pick from <em>optional</em></h4>
+                <p className="hint">The whole video, or only the topics you tick. List the topics to see what the talk covers.</p>
             <Topics
               topics={p.topics || []}
               chosen={topicIds}
@@ -581,33 +600,65 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
               play={(t) => seek(t.start, true)}
             />
             {busy === "topics" && job && <JobStatus job={job} />}
-            <div className="seg sm shmode">
-              <button className={mode !== "summary" ? "on" : ""} onClick={() => setMode("insights")} disabled={!!busy} title="Bold, fresh, insightful statements that work on their own">Bold insights</button>
-              <button className={mode === "summary" ? "on" : ""} onClick={() => setMode("summary")} disabled={!!busy} title="The key points in order, as a highlight reel">Summarize</button>
+              </div>
             </div>
-            <EnginePicker cfg={cfg} setCfg={setCfg} engines={engines} ollama={ollama} meta={{}} exclude={["chat"]} />
-            <div className="row wrap chgo">
-              <select value={seconds} onChange={(e) => setSeconds(Number(e.target.value))} disabled={!!busy} title="How long the Short should be">
-                {(mode === "summary" ? [...LENGTHS, 120, 180] : LENGTHS).map((n) => <option key={n} value={n}>About {n >= 120 ? `${n / 60} min` : `${n} s`}</option>)}
-              </select>
-              <select value={look.sceneMax || 12} onChange={(e) => setLook("sceneMax", Number(e.target.value))} disabled={!!busy} title="The longest a scene may be: the AI picks shorter moments, and cuts longer ones at a sentence">
-                {[6, 8, 10, 12, 15, 20, 25].map((n) => <option key={n} value={n}>Scenes up to {n} s</option>)}
-              </select>
-              <label className="check tight qcutpick" title="Let the AI cut out filler inside a scene (it joins 2-3 parts of the same answer). Off: each scene is one unbroken piece.">
-                <input type="checkbox" checked={!!look.pickCuts} onChange={(e) => setLook("pickCuts", e.target.checked)} disabled={!!busy} /> Cuts inside scenes
+            <div className="pickstep">
+              <span className="pickn">2</span>
+              <div className="pickstepbody">
+                <h4>Kind of Short</h4>
+              <div className="pickkinds" role="radiogroup" aria-label="Kind of Short">
+                {[
+                  ["insights", "Bold insights", "The strongest stand-alone statements, best first"],
+                  ["summary", "Summary", "The key points in order, as a highlight reel"],
+                ].map(([v, l, sub]) => (
+                  <button key={v} role="radio" aria-checked={(mode === "summary") === (v === "summary")} className={(mode === "summary") === (v === "summary") ? "on" : ""} onClick={() => setMode(v)} disabled={!!busy}>
+                    <b>{l}</b>
+                    <small>{sub}</small>
+                  </button>
+                ))}
+              </div>
+              </div>
+            </div>
+            <div className="pickstep">
+              <span className="pickn">3</span>
+              <div className="pickstepbody">
+                <h4>Length and focus</h4>
+              <div className="pickfields">
+                <label className="field">
+                  <span>Length</span>
+                  <select value={seconds} onChange={(e) => setSeconds(Number(e.target.value))} disabled={!!busy}>
+                    {(mode === "summary" ? [...LENGTHS, 120, 180] : LENGTHS).map((n) => <option key={n} value={n}>About {n >= 120 ? `${n / 60} min` : `${n} s`}</option>)}
+                  </select>
+                </label>
+                <label className="field" title="The AI picks shorter moments, and cuts longer ones at a sentence">
+                  <span>Longest scene</span>
+                  <select value={look.sceneMax || 12} onChange={(e) => setLook("sceneMax", Number(e.target.value))} disabled={!!busy}>
+                    {[6, 8, 10, 12, 15, 20, 25].map((n) => <option key={n} value={n}>Up to {n} s</option>)}
+                  </select>
+                </label>
+                <label className="field grow">
+                  <span>Focus <em>optional</em></span>
+                  <input value={focus} onChange={(e) => setFocus(e.target.value)} disabled={!!busy} placeholder="e.g. the Mulai pitch, the fraud numbers" />
+                </label>
+              </div>
+              <label className="check pickcuts" title="It joins 2-3 parts of the same answer. Off: each scene is one unbroken piece.">
+                <input type="checkbox" checked={!!look.pickCuts} onChange={(e) => setLook("pickCuts", e.target.checked)} disabled={!!busy} /> Let the AI cut filler inside a scene
               </label>
-              <input className="grow" value={focus} onChange={(e) => setFocus(e.target.value)} disabled={!!busy} placeholder="Optional: what it should be about (e.g. the Mulai pitch, the fraud numbers)" />
-              <button className="sm" onClick={draft} disabled={!!busy || !p.transcript}>
-                <Icon name="sparkle" /> {busy === "draft" ? "Finding moments…" : short.segments.length ? "Pick again" : mode === "summary" ? (topicIds.length ? "Summarize the topic" + (topicIds.length > 1 ? "s" : "") : "Summarize the video") : "Find bold insights"}
-              </button>
+              </div>
             </div>
+              <div className="pickgo">
+                <AiChip cfg={cfg} engines={engines} ollama={ollama} />
+                <button className="primary" onClick={draft} disabled={!!busy || !p.transcript}>
+                  <Icon name="sparkle" /> {busy === "draft" ? "Finding moments…" : short.segments.length ? "Pick again" : mode === "summary" ? (topicIds.length ? "Summarize the topic" + (topicIds.length > 1 ? "s" : "") : "Summarize the video") : "Find bold insights"}
+                </button>
+              </div>
             {linesInfo.seconds > 0 && (
               <p className="hint">
                 The length includes your lines first ({linesInfo.seconds.toFixed(1)} s): Pick fills about {Math.max(10, Math.round(seconds - linesInfo.seconds))} s with scenes, and never reuses a moment a line already plays.
               </p>
             )}
             {(busy === "draft" || busy === "check") && job && <JobStatus job={job} />}
-          </details>
+          </section>
 
           <ClipEditor
             short={short}
@@ -629,11 +680,28 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
           />
           <QuoteLines onPlaced={setLinesInfo} short={short} setShort={setShort} upload={upload} assetUrl={assetUrl} projectId={id} playClip={playClip} hasTranscript={!!p.transcript} setError={setError} now={now} duration={p.duration} frameUrl={frameUrl} busy={busy} job={job} check={() => runJob("check", `/api/signals1/${id}/check-speakers`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel })} />
           <div className="s4next">
-            <button className="ghost sm" onClick={() => setTab("style")}>Next: style →</button>
+            <NextStep step="Style" what="graphics, captions and sound" onClick={() => setTab("style")} />
           </div>
           </div>
 
           <div className="s4group" hidden={curTab !== "style"}>
+          <nav className="stylenav" role="tablist" aria-label="Style sections">
+            {[
+              ["graphics", "sparkle", "Graphics", "the look: opener, straps, ticker"],
+              ["captions", "script", "Captions", look.captions ? "on · size, font, colour" : "off"],
+              ["cards", "image", "Cards", "before and after the clips"],
+              ["look", "sliders", "Framing & sound", "camera, captions, voice, loudness"],
+            ].map(([v, ic, l, sub]) => (
+              <button key={v} role="tab" aria-selected={styleSec === v} className={styleSec === v ? "on" : ""} onClick={() => setStyleSec(v)}>
+                <Icon name={ic} size={16} />
+                <span><b>{l}</b><small>{sub}</small></span>
+              </button>
+            ))}
+          </nav>
+          <div className="stylesec" hidden={styleSec !== "captions"}>
+            <CaptionSettings look={look} setLook={setLook} bg={frameUrl(short.segments[0]?.start ?? (p.duration || 0) / 3)} />
+          </div>
+          <div className="stylesec" hidden={styleSec !== "cards"}>
           {CANVAS_CARDS ? (
             <Cards
               label="Before the video"
@@ -687,7 +755,9 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
             />
           )}
 
-          <Graphics canMake={canMake} setShort={setShort}
+          </div>
+          <div className="stylesec" hidden={styleSec !== "graphics"}>
+          <Graphics canMake={canMake} setShort={setShort} frameUrl={frameUrl}
             id={id} p={p} short={short} look={look} setLook={setLook} upload={upload} assetUrl={assetUrl} flush={flush}
             busy={busy} job={job}
             fillAI={async () => {
@@ -698,12 +768,14 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
             }}
           />
 
-          <section className="card">
-            <h3><Icon name="sliders" /> Look and sound</h3>
-            <p className="hint">Your settings and logos are saved as the default for new projects.</p>
+          </div>
+          <div className="stylesec" hidden={styleSec !== "look"}>
+          <section className="card lookset">
+            <h3><Icon name="sliders" /> Framing &amp; sound</h3>
+            <p className="hint">Saved as the default for your new projects too.</p>
             <div className="grid3">
               <div className="field framing">
-                <label>Framing</label>
+                <label className="lookh">Framing <span className="muted">how the speaker fills the frame</span></label>
                 <div className="seg">
                   {[["speaker", "Follow speaker"], ["full", "Whole frame"], ["crop", "Crop centre"], ["split", "Split screen"]].map(([v, l]) => (
                     <button key={v} className={look.framing === v ? "on" : ""} onClick={() => setLook("framing", v)}>{l}</button>
@@ -765,73 +837,6 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
                   </div>
                 )}
                 <label className="check setmain"><input type="checkbox" checked={look.wholeSentences !== false} onChange={(e) => setLook("wholeSentences", e.target.checked)} /> <b>Full sentences</b> <span className="muted">never stop mid-sentence</span></label>
-                <label className="check setmain"><input type="checkbox" checked={look.wordTimes !== false} onChange={(e) => setLook("wordTimes", e.target.checked)} /> <b>Captions on the voice</b> <span className="muted">each word shown when it is said (Whisper)</span></label>
-              </div>
-              <div className="field setbox">
-                <label className="check setmain"><input type="checkbox" checked={look.captions} onChange={(e) => setLook("captions", e.target.checked)} /> <b>Captions</b> <span className="muted">what is said, as text on screen</span></label>
-                {look.captions && (
-                  <div className="setrows">
-                    <span className="setlab">Word being said</span>
-                    <span className="setctl">
-                      <select value={look.wordHighlight || "none"} onChange={(e) => setLook("wordHighlight", e.target.value)}>
-                        <option value="none">Not highlighted</option>
-                        <option value="color">Colour</option>
-                        <option value="pop">Colour + grows</option>
-                      </select>
-                      {look.wordHighlight && look.wordHighlight !== "none" && (
-                        <label className="swatch">Colour <input type="color" value={look.highlightColor || "#FFD400"} onChange={(e) => setLook("highlightColor", e.target.value)} /></label>
-                      )}
-                    </span>
-
-                    <span className="setlab">Background</span>
-                    <span className="setctl">
-                      <select value={look.captionBg || "style"} onChange={(e) => setLook("captionBg", e.target.value)}>
-                        <option value="style">Style's own</option>
-                        <option value="box">A box in my colour</option>
-                        <option value="none">None (outlined text)</option>
-                      </select>
-                    </span>
-
-                    {look.captionBg === "box" && (
-                      <>
-                        <span className="setlab">Box colour</span>
-                        <span className="setctl">
-                          <input type="color" value={look.captionBgColor || "#000000"} onChange={(e) => setLook("captionBgColor", e.target.value)} />
-                          <span className="hint">text turns dark on a light box</span>
-                        </span>
-                        <span className="setlab">Box strength</span>
-                        <span className="setctl">
-                          <span className="hint">see-through</span>
-                          <input type="range" min="0" max="100" step="5" value={look.captionBgOpacity ?? 70} onChange={(e) => setLook("captionBgOpacity", Number(e.target.value))} />
-                          <span className="hint">solid · {look.captionBgOpacity ?? 70}%</span>
-                        </span>
-                      </>
-                    )}
-
-                    <span className="setlab">Position</span>
-                    <span className="setctl">
-                      <select value={[0, 20, 35, 50, 65, 80].includes(look.captionPos || 0) ? look.captionPos || 0 : "custom"} onChange={(e) => e.target.value !== "custom" && setLook("captionPos", Number(e.target.value))}>
-                        <option value={0}>Automatic</option>
-                        <option value={20}>Top</option>
-                        <option value={35}>Upper middle</option>
-                        <option value={50}>Middle</option>
-                        <option value={65}>Lower middle</option>
-                        <option value={80}>Bottom</option>
-                        {![0, 20, 35, 50, 65, 80].includes(look.captionPos || 0) && <option value="custom">My own height</option>}
-                      </select>
-                    </span>
-                    {(look.captionPos || 0) > 0 && (
-                      <>
-                        <span className="setlab">Height</span>
-                        <span className="setctl">
-                          <span className="hint">top</span>
-                          <input type="range" min="10" max="90" step="1" value={look.captionPos} onChange={(e) => setLook("captionPos", Number(e.target.value))} />
-                          <span className="hint">bottom · {look.captionPos}% down</span>
-                        </span>
-                      </>
-                    )}
-                  </div>
-                )}
               </div>
               <div className="field setbox">
                 <label className="check setmain"><input type="checkbox" checked={look.strap} onChange={(e) => setLook("strap", e.target.checked)} /> <b>Name strap</b> <span className="muted">the speaker's name and role</span></label>
@@ -939,8 +944,9 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
               </div>
             </div>
           </section>
+          </div>
           <div className="s4next">
-            <button className="sm" onClick={render} disabled={!!busy || !canMake || !p.videoOk}>Next: make the Short →</button>
+            <NextStep step="Preview" what="watch it before making" onClick={() => setTab("preview")} />
           </div>
           </div>
         </div>
@@ -1064,8 +1070,7 @@ function Topics({ topics, chosen, setChosen, busy, canRun, find, play }) {
   return (
     <div className="shtopics">
       <div className="row wrap shtopichead">
-        <b>Topics in this video</b>
-        <span className="hint">{topics.length ? "Pick one or more to cut the Short from them only, or use the whole video." : "The AI lists them with the next pick, or now."}</span>
+        <span className="hint">{topics.length ? `${topics.length} topics found. Nothing ticked = the whole video.` : "No topics listed yet: the whole video is used."}</span>
         <button className="ghost sm" onClick={find} disabled={!!busy || !canRun} title={canRun ? "The AI reads the transcript and lists the topics" : "Needs the transcript from step 1"}>
           <Icon name="list" /> {busy === "topics" ? "Listing topics…" : topics.length ? "List again" : "List the topics"}
         </button>
@@ -1240,23 +1245,29 @@ function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projec
   });
 
   return (
-    <section className="card">
-      <div className="shhead s4chead">
-        <h3><Icon name="film" /> Clips from the video</h3>
-        <div className="stats">
-          <span><b>{segs.length}</b>/{MAX_SCENES} scenes</span>
-          <span><b>{fmt(total)}</b>{linesInfo.seconds > 0 ? <> + {linesInfo.seconds.toFixed(1)} s lines = <b>{fmt(total + linesInfo.seconds)}</b></> : ""}</span>
-          {segs.length > 0 && <span className={named < segs.length ? "warn" : ""}>{named}/{segs.length} named</span>}
-          {voiced > 0 && <span>{voiced} voice-over</span>}
+    <section className="card clipsec">
+      <div className="cliphead">
+        <div>
+          <h2><Icon name="film" size={18} /> Clips from the video</h2>
+          <p className="hint">The scenes that play after your lines, in this order. Click a clip to edit its times, captions or voice-over.</p>
         </div>
-        <span className="grow" />
-        <button className="iconbtn" onClick={undo} disabled={!history.length || aiBusy} title="Undo last change (⌘Z)"><Icon name="undo" /></button>
-        <button className={`iconbtn${finding ? " on" : ""}`} onClick={() => setFinding(!finding)} title="Find & replace words in all captions, narration and speaker names (⌘F)"><Icon name="search" /></button>
-        <button className="ghost sm" onClick={() => blank(segs.length)} disabled={segs.length >= MAX_SCENES} title={segs.length >= MAX_SCENES ? `Up to ${MAX_SCENES} scenes in a Short` : "A new clip starting at the player's position"}>
-          <Icon name="new" /> Add clip
-        </button>
+        <div className="clipacts">
+          <button className="iconbtn" onClick={undo} disabled={!history.length || aiBusy} title="Undo last change (⌘Z)" aria-label="Undo"><Icon name="undo" /></button>
+          <button className={`iconbtn${finding ? " on" : ""}`} onClick={() => setFinding(!finding)} title="Find & replace words in all captions, narration and speaker names (⌘F)" aria-label="Find and replace"><Icon name="search" /></button>
+          <button className="sm" onClick={() => blank(segs.length)} disabled={segs.length >= MAX_SCENES} title={segs.length >= MAX_SCENES ? `Up to ${MAX_SCENES} scenes in a Short` : "A new clip starting at the player's position"}>
+            <Icon name="plus" size={14} /> Add clip
+          </button>
+        </div>
       </div>
-      <div className="toolbar s4ctool">
+      <div className="clipstats">
+        <span className="clipstat"><small>Scenes</small><b>{segs.length}<em>/{MAX_SCENES}</em></b></span>
+        <span className="clipstat"><small>Clips</small><b>{fmt(total)}</b></span>
+        {linesInfo.seconds > 0 && <span className="clipstat"><small>+ Lines</small><b>{linesInfo.seconds.toFixed(1)} s</b></span>}
+        <span className="clipstat total"><small>Short</small><b>{fmt(total + linesInfo.seconds)}</b></span>
+        {segs.length > 0 && <span className={`clipstat${named < segs.length ? " warn" : ""}`}><small>Speakers named</small><b>{named}<em>/{segs.length}</em></b></span>}
+        {voiced > 0 && <span className="clipstat"><small>Voice-overs</small><b>{voiced}</b></span>}
+      </div>
+      {segs.length > 0 && <div className="toolbar s4ctool">
         <div className="row">
           <button className="sm" onClick={fixEdges} disabled={aiBusy || !hasTranscript || !segs.length} title="The AI reads the sentences around every scene and suggests where each should start and end, so it is one whole thought. You choose which changes to use.">
             <Icon name="wand" /> {edgeRun ? "Checking starts & ends…" : "AI: fix starts & ends"}
@@ -1269,12 +1280,18 @@ function ClipEditor({ short, setShort, cues, duration, now, playClip, ai, projec
           </button>}
         </div>
         <span className="hint">The AI checks are also run before each render.</span>
-      </div>
+      </div>}
       {finding && <ClipFind segs={segs} cues={cues} setSegs={setSegs} openClip={openClip} onClose={() => setFinding(false)} disabled={aiBusy} />}
       {["speakers", "polish", "moment"].includes(busy) && job && <JobStatus job={job} />}
       {edgeRun && <JobStatus job={edgeRun} />}
       {edgeFix && <EdgeFixDialog fix={edgeFix} segs={segs} playClip={playClip} onApply={applyEdges} onClose={() => setEdgeFix(null)} />}
-      {segs.length === 0 && <p className="hint">No clips yet: let the AI pick them (step 2), add one at the player's position, or describe one below.</p>}
+      {segs.length === 0 && (
+        <div className="clipempty">
+          <Icon name="film" size={22} />
+          <b>No clips yet</b>
+          <span>Use <b>Pick the moments with AI</b> above, press <b>Add clip</b> to start one at the player's position, or describe a moment below and the AI finds it.</span>
+        </div>
+      )}
 
       <ClipInsert at={0} open={inserting === 0} setOpen={setInserting} blank={blank} find={findMoment} working={busy === "moment" && inserting === 0} disabled={aiBusy} canFind={hasTranscript} full={segs.length >= MAX_SCENES} />
       {segs.map((s, k) => (
@@ -2195,6 +2212,7 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
   const max = look.quoteMax || 20;
   const vids = useContext(Videos);
   const [vf, setVf] = useState(""); // several videos: only the lines of this one ("" = all)
+  const [kindTab, setKindTab] = useState(() => (short.quotes || []).find((q) => q.text)?.kind || "bold"); // Bold / Fresh / Insightful shown
   const inView = (q) => !vf || q.source === vf;
   const [found, setFound] = useState({});
   const [again, setAgain] = useState(0); // v4: asks again once the video's pauses are found
@@ -2208,8 +2226,8 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
           setFound({ ...Object.fromEntries(r.quotes.map((q, k) => [quotes[k]?.id, q])), seconds: r.seconds, scanning: r.scanning, tightened: r.tightened });
           if (r.scanning) setTimeout(() => setAgain((n) => n + 1), 6000);
           // the times the shown lines use, so the scenes can count them and avoid them
-          const used = r.quotes.filter((q) => q.use);
-          onPlaced?.({ seconds: r.seconds || 0, ranges: used.flatMap((q) => (q.parts?.length >= 2 ? q.parts : [{ start: q.start, end: q.end }]).map((x) => ({ ...x, kind: q.kind }))) });
+          const used = r.quotes.map((q, k) => ({ ...q, qid: quotes[k]?.id })).filter((q) => q.use);
+          onPlaced?.({ seconds: r.seconds || 0, ranges: used.flatMap((q) => (q.parts?.length >= 2 ? q.parts : [{ start: q.start, end: q.end }]).map((x) => ({ ...x, kind: q.kind, qid: q.qid, split: q.parts?.length >= 2 }))) });
         })
         .catch((e) => setError(e.message));
     }, 500);
@@ -2232,24 +2250,39 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
     : m.use && plen(m) > (look.sceneMax || 12) + 0.05 ? ["use", `in the video · longer than ${look.sceneMax || 12} s: shorten it?`]
     : ["skip", `no room: ${max} s used by the lines above`];
   const shown = quotes.filter((q) => found[q.id]?.use).length;
+  const used = Math.min(100, ((found.seconds || 0) / max) * 100);
+  const kindNow = KINDS.some(([k]) => k === kindTab) ? kindTab : KINDS[0][0];
+  const setMax = (n) => setShort((s) => ({ ...s, look: { ...s.look, quoteMax: n } }));
   return (
     <section className="card qlines">
-      <div className="shhead">
-        <h3><Icon name="sparkle" /> Lines first: Bold, Fresh, Insightful</h3>
-        <label className="qmax">
-          Up to{" "}
-          <select value={max} onChange={(e) => setShort((s) => ({ ...s, look: { ...s.look, quoteMax: Number(e.target.value) } }))}>
-            {[5, 10, 15, 20, 25, 30, 45, 60, 90, 120].map((n) => <option key={n} value={n}>{n} seconds</option>)}
-          </select>
-        </label>
+      <div className="qhead">
+        <div>
+          <h2><Icon name="sparkle" size={18} /> Lines first: Bold, Fresh, Insightful</h2>
+          <p className="hint">
+            Paste lines as they are said: the app finds each one in the subtitles. Shown lines play first (Bold → Fresh → Insightful), then the scenes.
+          </p>
+        </div>
+        <button className="ghost sm" onClick={check} disabled={!!busy || !hasTranscript || (!quotes.some((q) => q.text) && !short.segments.length)} title="Listen to the voices, name who speaks and find where they sit, for every line and scene. Takes about a minute.">
+          <Icon name="mic" /> {busy === "check" ? "Checking speakers…" : short.speakerCheck ? "Check speakers again" : "Check speakers"}
+        </button>
       </div>
-      <p className="hint">
-        Add the lines as they are said. The app finds each one in the subtitles (its time comes from there). Tick <b>Show</b> for the ones you want in the video. They play first, Bold → Fresh → Insightful, up to {max} s, then the key-point scenes.
-      </p>
       {!hasTranscript && <p className="hint warn">Add the transcript first (step 1): the lines are found in it.</p>}
-      {found.scanning && <p className="hint">Finding pauses…</p>}
-      <div className="qlogo">
-        <span className="setlab"><b>Corner logo</b> <span className="muted">top right while the lines play (the flags go top left). PNG, GIF (animates) or SVG.</span></span>
+      {busy === "check" && job && <JobStatus job={job} />}
+
+      <div className="qmeter">
+        <div className="qmeterbar"><span style={{ width: `${used}%` }} /></div>
+        <span>
+          <b>{shown}</b> line{shown === 1 ? "" : "s"} shown · <b>{found.seconds ?? 0} s</b> of
+        </span>
+        <select value={max} onChange={(e) => setMax(Number(e.target.value))} title="Most time the lines may take">
+          {[5, 10, 15, 20, 25, 30, 45, 60, 90, 120].map((n) => <option key={n} value={n}>{n} s</option>)}
+        </select>
+        {found.scanning && <span className="muted">Finding pauses…</span>}
+      </div>
+
+      <details className="qopts">
+        <summary><Icon name="image" size={14} /> Corner logo {look.linesLogo ? <span className="pill ok sm">added</span> : <span className="muted">optional</span>}</summary>
+        <p className="hint">Top right while the lines play (the flags go top left). PNG, GIF (animates) or SVG.</p>
         <span className="row tightrow">
           <ImagePick label="logo" value={look.linesLogo} onPick={upload} onClear={(a) => setShort((s) => ({ ...s, look: { ...s.look, linesLogo: a } }))} assetUrl={assetUrl} />
           {look.linesLogo && (
@@ -2260,103 +2293,111 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
             </select>
           )}
         </span>
-      </div>
-      <div className="qcheck">
-        <button className="ghost sm" onClick={check} disabled={!!busy || !hasTranscript || (!quotes.some((q) => q.text) && !short.segments.length)} title="Listen to the voices, name who speaks and find where they sit, for every line and scene">
-          <Icon name="mic" /> {busy === "check" ? "Checking speakers…" : short.speakerCheck ? "Check speakers again" : "Check speakers"}
-        </button>
-        <span className="muted">Shows who speaks (name, role) and how the camera will frame them, before you render. Takes about a minute.</span>
-      </div>
-      {busy === "check" && job && <JobStatus job={job} />}
+      </details>
+
       {vids.length > 1 && (
         <div className="row wrap qvids">
           <select value={vf} onChange={(e) => setVf(e.target.value)} title="Show the Signals of one video">
             <option value="">All {vids.length} videos ({quotes.length} lines)</option>
             {vids.map((v, i) => <option key={v.id} value={v.id}>V{i + 1} · {shortTitle(v.title, 60)} ({quotes.filter((q) => q.source === v.id).length})</option>)}
           </select>
-          <button className="ghost sm" onClick={() => showAll(true)} title="Tick Show on every line listed">Show all{vf ? " of this video" : ""}</button>
-          <button className="ghost sm" onClick={() => showAll(false)} title="Untick Show on every line listed">Hide all{vf ? " of this video" : ""}</button>
-          <span className="muted">Each Signal is found only in its own video. Lines from every video play together, Bold → Fresh → Insightful.</span>
+          <button className="ghost sm" onClick={() => showAll(true)}>Show all{vf ? " of this video" : ""}</button>
+          <button className="ghost sm" onClick={() => showAll(false)}>Hide all{vf ? " of this video" : ""}</button>
         </div>
       )}
-      {quotes.some((q) => q.text) && (
-        <p className="qsum">
-          <b>{shown}</b> line{shown === 1 ? "" : "s"} in the video · <b>{found.seconds ?? 0} s</b> of {max} s
-        </p>
-      )}
-      {KINDS.map(([k, name, color, text]) => {
+
+      <div className="qkinds" role="tablist" aria-label="Kind of line">
+        {KINDS.map(([k, name, color, text]) => {
+          const f = flag(k);
+          const rows = quotes.filter((q) => q.kind === k && inView(q));
+          const on = rows.filter((q) => found[q.id]?.use).length;
+          return (
+            <button key={k} role="tab" aria-selected={kindNow === k} className={kindNow === k ? "on" : ""} onClick={() => setKindTab(k)}>
+              <span className="qdot" style={{ background: f.color || color }} />
+              <b>{name}</b>
+              <span className="muted">{on}/{rows.length}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {KINDS.filter(([k]) => k === kindNow).map(([k, name, color, text]) => {
         const f = flag(k);
         const rows = quotes.filter((q) => q.kind === k && inView(q));
         return (
           <div key={k} className="qgroup">
             <div className="qghead">
               <span className="qflag" style={{ background: f.color || color, color: f.ink || "#FFFFFF" }}>{(f.text || text).toUpperCase()}</span>
-              <span className="muted">{rows.length} line{rows.length === 1 ? "" : "s"}</span>
               <span className="qflagset">
-                <input value={f.text ?? text} maxLength={24} onChange={(e) => setFlag(k, { text: e.target.value })} title="The words on the flag" />
+                <input value={f.text ?? text} maxLength={24} onChange={(e) => setFlag(k, { text: e.target.value })} title="The words on the flag" aria-label="Flag words" />
                 <label title="Flag colour"><input type="color" value={f.color || color} onChange={(e) => setFlag(k, { color: e.target.value })} /> Flag</label>
                 <label title="Text colour"><input type="color" value={f.ink || "#FFFFFF"} onChange={(e) => setFlag(k, { ink: e.target.value })} /> Text</label>
               </span>
+              <button className="sm qadd" onClick={() => add(k)}>
+                <Icon name="plus" size={14} /> Add {name} line
+              </button>
             </div>
+            {!rows.length && <p className="qempty">No {name} lines yet. Add one, then paste the words as they are said.</p>}
             {rows.map((q) => {
               const m = found[q.id];
               const [st, label] = status(q, m);
+              const placed = m && m.start !== null;
               return (
-                <div key={q.id} className={`qrow q${st}`}>
-                  <label className="qshow" title="Show this line in the video">
-                    <input type="checkbox" checked={!q.off} onChange={(e) => change(q.id, { off: !e.target.checked })} /> Show
-                  </label>
-                  <input className="qinput" value={q.text} autoFocus={!q.text} onChange={(e) => change(q.id, { text: e.target.value, refined: "", start: null, end: null })} placeholder={`Type or paste a ${name} line, as it is said`} />
-                  <button className="iconbtn danger" onClick={() => remove(q.id)} title="Delete this line"><Icon name="trash" /></button>
-                  <div className="qmeta">
+                <div key={q.id} className={`qcard q${st}`}>
+                  <div className="qcardtop">
+                    <label className="qshow" title="Show this line in the video">
+                      <input type="checkbox" checked={!q.off} onChange={(e) => change(q.id, { off: !e.target.checked })} /> Show
+                    </label>
+                    <span className={`qbadge q${st}`}>{label}</span>
                     <VideoTag id={q.source} t={m?.start} />
-                    {m && m.start !== null && (
+                    {placed && (
                       <button className="ghost xs" onClick={() => playClip({ start: m.start, end: m.end, parts: q.parts })} title="Play it in the player">
                         <Icon name="play" /> {plen({ ...m, parts: q.parts }).toFixed(1)} s
                       </button>
                     )}
-                    {m && m.start !== null && found.tightened && m.len < plen({ ...m, parts: q.parts }) - 0.05 && (
+                    {placed && found.tightened && m.len < plen({ ...m, parts: q.parts }) - 0.05 && (
                       <span className="qtight" title="Length after removing pauses">→ {m.len.toFixed(1)} s</span>
                     )}
-                    <span className="qstate">{label}</span>
+                    <span className="grow" />
+                    <button className="iconbtn danger" onClick={() => remove(q.id)} title="Delete this line" aria-label="Delete this line"><Icon name="trash" /></button>
                   </div>
-                  {m?.finish?.unsure && <p className="qfinish warn">⚠ Check the ending: {m.finish.unsure}</p>}
-                  {m && m.start !== null && (
-                    <div className="qwho">
-                      <FramePreview c={short.speakerCheck?.items?.[q.id]} at={m} frameUrl={frameUrl} aspect={look.aspect} focus={q.focus} onFocus={(f) => change(q.id, { focus: f || undefined })} />
-                      <input className="qspeaker" value={q.speaker || ""} onChange={(e) => change(q.id, { speaker: e.target.value })} placeholder="Who speaks: Name, role, company (Check speakers fills it)" />
-                    </div>
-                  )}
-                  {m && m.start !== null && q.parts?.length >= 2 && (
-                    <PartsEditor x={{ ...m, parts: q.parts }} max={duration} now={now} play={() => playClip({ parts: q.parts, start: m.start, end: m.end })} onChange={(part) => change(q.id, part.parts.length ? { parts: part.parts, refined: "", start: null, end: null } : { parts: [], refined: "", start: part.start, end: part.end })} />
-                  )}
-                  {m && m.start !== null && !(q.parts?.length >= 2) && (
-                    <div className="qtimes">
-                      <TimeBox label="Start" value={m.start} max={duration} now={now} onChange={(t) => change(q.id, { refined: "", start: t, end: Math.max(t + 0.5, m.end) })} />
-                      <TimeBox label="End" value={m.end} max={duration} now={now} onChange={(t) => change(q.id, { refined: "", start: m.start, end: Math.max(m.start + 0.5, t) })} />
-                      <span className="muted">{(m.end - m.start).toFixed(1)} s</span>
-                      <PartsEditor x={m} max={duration} now={now} onlySplit onChange={(part) => change(q.id, { parts: part.parts, refined: "", start: null, end: null })} />
-                    </div>
-                  )}
-                  {(m?.said || q.refined) && (
-                    <div className="qsaid">
-                      <small>
-                        Refined text: what plays. Change the times above, or delete words from the start or end here{m?.edited ? " · edited" : ""}
-                      </small>
-                      <textarea rows={3} value={q.refined || m?.said || ""} readOnly={q.parts?.length >= 2} title={q.parts?.length >= 2 ? "Cut into parts: change the parts' times above" : ""} onChange={(e) => change(q.id, { refined: e.target.value, start: null, end: null, parts: [] })} />
-                      {m?.edited && (
-                        <button className="ghost xs" onClick={() => change(q.id, { refined: "", start: null, end: null, parts: [] })} title="Back to the whole line as found: times and refined text">
-                          <Icon name="undo" /> Undo edit
-                        </button>
+                  <div className="qcardbody">
+                    {placed && <FramePreview c={short.speakerCheck?.items?.[q.id]} at={m} frameUrl={frameUrl} aspect={look.aspect} focus={q.focus} onFocus={(f) => change(q.id, { focus: f || undefined })} />}
+                    <div className="qcardmain">
+                      <textarea className="qinput" rows={2} value={q.text} autoFocus={!q.text} onChange={(e) => change(q.id, { text: e.target.value, refined: "", start: null, end: null })} placeholder={`Type or paste a ${name} line, as it is said`} />
+                      {m?.finish?.unsure && <p className="qfinish warn">⚠ Check the ending: {m.finish.unsure}</p>}
+                      {placed && <input className="qspeaker" value={q.speaker || ""} onChange={(e) => change(q.id, { speaker: e.target.value })} placeholder="Who speaks: name, role, company (Check speakers fills it)" />}
+                      {placed && (
+                        <details className="qmore">
+                          <summary>Adjust times and words{m?.edited ? " · edited" : ""}</summary>
+                          {q.parts?.length >= 2 ? (
+                            <PartsEditor x={{ ...m, parts: q.parts }} max={duration} now={now} play={() => playClip({ parts: q.parts, start: m.start, end: m.end })} onChange={(part) => change(q.id, part.parts.length ? { parts: part.parts, refined: "", start: null, end: null } : { parts: [], refined: "", start: part.start, end: part.end })} />
+                          ) : (
+                            <div className="qtimes">
+                              <TimeBox label="Start" value={m.start} max={duration} now={now} onChange={(t) => change(q.id, { refined: "", start: t, end: Math.max(t + 0.5, m.end) })} />
+                              <TimeBox label="End" value={m.end} max={duration} now={now} onChange={(t) => change(q.id, { refined: "", start: m.start, end: Math.max(m.start + 0.5, t) })} />
+                              <span className="muted">{(m.end - m.start).toFixed(1)} s</span>
+                              <PartsEditor x={m} max={duration} now={now} onlySplit onChange={(part) => change(q.id, { parts: part.parts, refined: "", start: null, end: null })} />
+                            </div>
+                          )}
+                          {(m?.said || q.refined) && (
+                            <div className="qsaid">
+                              <small>What plays: delete words from the start or end to trim it.</small>
+                              <textarea rows={3} value={q.refined || m?.said || ""} readOnly={q.parts?.length >= 2} title={q.parts?.length >= 2 ? "Cut into parts: change the parts' times above" : ""} onChange={(e) => change(q.id, { refined: e.target.value, start: null, end: null, parts: [] })} />
+                              {m?.edited && (
+                                <button className="ghost xs" onClick={() => change(q.id, { refined: "", start: null, end: null, parts: [] })} title="Back to the whole line as found: times and refined text">
+                                  <Icon name="undo" /> Undo edit
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </details>
                       )}
                     </div>
-                  )}
+                  </div>
                 </div>
               );
             })}
-            <button className="ghost sm qadd" onClick={() => add(k)}>
-              <Icon name="plus" size={14} /> Add {name} line
-            </button>
           </div>
         );
       })}
@@ -2366,7 +2407,947 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
 
 const MOODS = { upbeat: "Upbeat (light beat)", news: "Newsroom pulse", corporate: "Corporate (soft piano)", calm: "Calm (no drums)" };
 const LOGO_ANIMS = [["auto", "Style's own"], ["wipe", "Line wipe"], ["pop", "Pop"], ["slide", "Slide in"], ["rise", "Rise"], ["fade", "Fade"]];
-function Graphics({ id, p, canMake, short, setShort, look, setLook, upload, assetUrl, flush, busy, job, fillAI }) {
+const KIND_COLOR = { bold: "#F97316", fresh: "#22C55E", insightful: "#0EA5E9" };
+const BLOCK_NAME = { opener: "Opener", card: "Card", speakers: "Speakers card", line: "Line", clip: "Clip", closer: "Closer" };
+
+// The inspector's fields for one piece of the Preview: changes apply straight away.
+function PvNum({ label, value, onChange, step = 0.5, min = 0, now, unit = "s" }) {
+  const v = Number(value) || 0;
+  return (
+    <label className="pvf">
+      <span>{label}</span>
+      <span className="pvnum">
+        <button type="button" onClick={() => onChange(Math.max(min, +(v - step).toFixed(2)))} aria-label={`${label} earlier`}>−</button>
+        <input key={v} type="number" step="0.1" min={min} defaultValue={v.toFixed(1)} onBlur={(e) => Number.isFinite(parseFloat(e.target.value)) && onChange(Math.max(min, parseFloat(e.target.value)))} onKeyDown={(e) => e.key === "Enter" && e.target.blur()} />
+        <button type="button" onClick={() => onChange(+(v + step).toFixed(2))} aria-label={`${label} later`}>+</button>
+        {now != null && <button type="button" className="pvnow" onClick={() => onChange(+now.toFixed(2))} title="Use the viewer's time">⤓ now</button>}
+      </span>
+      {unit === "s" && label !== "Length" && <small>{fmt(v)} in the video</small>}
+    </label>
+  );
+}
+
+const cuesIn = (cues, start, end) => cues.filter((c) => (c[0] + c[1]) / 2 >= start && (c[0] + c[1]) / 2 <= end);
+// the captions a piece shows: its own edited lines, else the transcript's
+function capLinesOf(cues, start, end, captionText) {
+  const list = cuesIn(cues, start, end);
+  const own = captionText ? captionText.split("\n") : null;
+  return list.map((c, k) => ({ start: c[0], end: c[1], text: own ? own[k] ?? "" : c[2].replace(/\s+/g, " ").trim(), said: c[2].replace(/\s+/g, " ").trim() }));
+}
+
+function CaptionLines({ cues, start, end, captionText, onChange, onSeekTo }) {
+  const lines = capLinesOf(cues, start, end, captionText);
+  if (!lines.length) return <p className="pvinote">No transcript lines in this piece, so it has no captions.</p>;
+  const put = (k, v) => {
+    const next = lines.map((l, i) => (i === k ? v.replace(/\n/g, " ") : l.text));
+    onChange(next.every((x, i) => x === lines[i].said) ? "" : next.join("\n"));
+  };
+  return (
+    <div className="pvcaps">
+      <div className="pvcapshead">
+        <span>Captions <small>{lines.length} line{lines.length === 1 ? "" : "s"}</small></span>
+        {captionText && <button type="button" onClick={() => onChange("")}>Back to the transcript</button>}
+      </div>
+      {lines.map((l, k) => (
+        <div key={k} className={`pvcapline${l.text !== l.said ? " edited" : ""}`}>
+          <button type="button" className="pvcapt" onClick={() => onSeekTo(l.start)} title="Show this line in the viewer">{fmt(l.start)}</button>
+          <textarea rows={Math.min(3, Math.ceil((l.text.length || 1) / 34))} value={l.text} onChange={(e) => put(k, e.target.value)} placeholder="(no caption)" />
+        </div>
+      ))}
+      <small className="pvinote">Fix spelling or names here. The times stay as spoken; an empty box shows no caption.</small>
+    </div>
+  );
+}
+
+function PieceEditor({ b, short, setShort, look, setLook, viewerAt, onSeek, cues, onSeekSrc }) {
+  const seg = b.sid ? short.segments.find((x) => x.id === b.sid) : null;
+  const q = b.qid ? (short.quotes || []).find((x) => x.id === b.qid) : null;
+  const setSeg = (patch) => setShort((s) => ({ ...s, segments: s.segments.map((x) => (x.id === b.sid ? { ...x, ...patch } : x)) }));
+  const setQ = (patch) => setShort((s) => ({ ...s, quotes: (s.quotes || []).map((x) => (x.id === b.qid ? { ...x, ...patch } : x)) }));
+  const setCard = (patch) => setShort((s) => ({ ...s, [b.list]: s[b.list].map((x, k) => (k === b.idx ? { ...x, ...patch } : x)) }));
+  const setSpk = (patch) => setShort((s) => ({ ...s, speakersCard: { ...(s.speakersCard || {}), ...patch } }));
+  const text = (label, value, onChange, ph, rows) => (
+    <label className="pvf">
+      <span>{label}</span>
+      {rows ? <textarea rows={rows} value={value || ""} onChange={(e) => onChange(e.target.value)} placeholder={ph} /> : <input value={value || ""} onChange={(e) => onChange(e.target.value)} placeholder={ph} />}
+    </label>
+  );
+  const trims = (start, end, set) =>
+    b.split ? (
+      <p className="pvinote">This piece is cut into parts: change its parts in Moments.</p>
+    ) : (
+      <div className="pvtrim">
+        <PvNum label="Start" value={start} now={viewerAt} onChange={(t) => (set({ start: Math.min(t, end - 0.5), end }), onSeek())} />
+        <PvNum label="End" value={end} now={viewerAt} onChange={(t) => set({ start, end: Math.max(t, start + 0.5) })} />
+      </div>
+    );
+  if (b.type === "clip" && seg)
+    return (
+      <div className="pvform">
+        {trims(seg.start, seg.end, (x) => setSeg({ ...x, captionText: "" }))}
+        {text("Speaker", seg.speaker, (v) => setSeg({ speaker: v }), "Name, role, company")}
+        {seg.audio === "voice"
+          ? text("Voice-over", seg.voiceText, (v) => setSeg({ voiceText: v }), "What the narrator says", 4)
+          : b.split
+            ? <p className="pvinote">Captions of a clip cut into parts are edited in Moments.</p>
+            : <CaptionLines cues={cues} start={seg.start} end={seg.end} captionText={seg.captionText} onChange={(v) => setSeg({ captionText: v })} onSeekTo={onSeekSrc} />}
+        <button type="button" className="pvdanger" onClick={() => confirm("Remove this clip from the Short?") && setShort((s) => ({ ...s, segments: s.segments.filter((x) => x.id !== b.sid) }))}>
+          <Icon name="trash" size={14} /> Remove clip
+        </button>
+      </div>
+    );
+  if (b.type === "line" && q)
+    return (
+      <div className="pvform">
+        {trims(b.src[0].start, b.src[0].end, (x) => setQ({ refined: "", parts: [], captionText: "", ...x }))}
+        {text("Speaker", q.speaker, (v) => setQ({ speaker: v }), "Name, role, company")}
+        {b.split
+          ? <p className="pvinote">Captions of a line cut into parts are edited in Moments.</p>
+          : <CaptionLines cues={cues} start={b.src[0].start} end={b.src[0].end} captionText={q.captionText} onChange={(v) => setQ({ captionText: v })} onSeekTo={onSeekSrc} />}
+        <div className="pvleave">
+          <button type="button" className="pvdanger" onClick={() => setQ({ off: true })}><Icon name="x" size={14} /> Leave this line out</button>
+          <small>It disappears from the Short but stays in your list in Moments, where you can tick it back.</small>
+        </div>
+      </div>
+    );
+  if (b.type === "card" && b.list)
+    return (
+      <div className="pvform">
+        {text("Title", b.card.title, (v) => setCard({ title: v }), "Card title")}
+        <PvNum label="Length" value={b.card.seconds || 3} min={1} onChange={(v) => setCard({ seconds: Math.max(1, Math.min(10, v)) })} />
+      </div>
+    );
+  if (b.type === "speakers")
+    return (
+      <div className="pvform">
+        {text("Title", short.speakersCard?.title, (v) => setSpk({ title: v }), "Speakers")}
+        <PvNum label="Length" value={short.speakersCard?.seconds || 4} min={2} onChange={(v) => setSpk({ seconds: Math.max(2, Math.min(10, v)) })} />
+      </div>
+    );
+  if (b.type === "opener")
+    return (
+      <div className="pvform">
+        {text("Headline", look.openerTitle, (v) => setLook("openerTitle", v), short.title || "The Short's title")}
+        {text("Dateline", look.dateline, (v) => setLook("dateline", v), "SINGAPORE · 20 NOV 2026")}
+        {text("Event", look.event, (v) => setLook("event", v), "Event name")}
+      </div>
+    );
+  if (b.type === "closer")
+    return (
+      <div className="pvform">
+        {text("Call to action", look.endText, (v) => setLook("endText", v), "Follow for more")}
+        {text("Second line", look.endSub, (v) => setLook("endSub", v), "e.g. a website")}
+      </div>
+    );
+  return null;
+}
+
+const tc = (x) => {
+  const v = Math.max(0, x || 0);
+  return `${String(Math.floor(v / 60)).padStart(2, "0")}:${(v % 60).toFixed(1).padStart(4, "0")}`;
+};
+const SCREEN = { "9:16": "9 / 16", "4:5": "4 / 5", "1:1": "1 / 1", "16:9": "16 / 9" };
+
+// Preview: an edit page like DaVinci Resolve's. The pieces of the Short on the left, a viewer that
+// plays them in order (clips and lines from the video, cards as slides, with the flag, name strap
+// and captions drawn over), the chosen piece and checks on the right, and a timeline below with a
+// track each for video, graphics, captions and music. The finished render draws the real graphics.
+// The same "next step" button at the foot of every step
+function NextStep({ step, what, onClick }) {
+  return (
+    <button type="button" className="nextstep" onClick={onClick}>
+      <span><small>Next · {step}</small><b>{what[0].toUpperCase() + what.slice(1)}</b></span>
+      <Icon name="next" size={18} />
+    </button>
+  );
+}
+
+// A sketch of the style's opener or closer, after signals1-graphics.js (opener(), closer(), bgFor()).
+const readableOn = (hex) => (lum(hex || "#000000") > 0.55 ? "#141414" : "#FFFFFF");
+function StyleSlide({ which, st, look, title, frame, logo }) {
+  const C = st?.colors || { primary: "#F08A3C", secondary: "#FFFFFF", ink: "#111111", text: "#FFFFFF", light: "#F4F4F4" };
+  const kind = (which === "opener" ? st?.opener : st?.closer) || "wire";
+  const font = st?.font ? `"${st.font}", system-ui` : undefined;
+  const sub2 = C.secondary === "#FFFFFF" ? C.primary : C.secondary;
+  const own = which === "closer" && /^#[0-9a-f]{6}$/i.test(look.closerBgColor || "") ? look.closerBgColor : "";
+  const bg = own
+    ? own
+    : kind === "news" || kind === "breaking"
+      ? `linear-gradient(rgba(0,0,0,0.55), rgba(0,0,0,0.55)), center / cover no-repeat url("${frame}")`
+      : kind === "corporate" || kind === "lines" || kind === "data"
+        ? `linear-gradient(160deg, ${C.ink}, ${kind === "data" ? C.ink : C.primary})`
+        : kind === "documentary"
+          ? "#000"
+          : kind === "minimal"
+            ? st?.id === "editorial" ? C.light : C.ink
+            : kind === "kinetic"
+              ? C.ink
+              : `linear-gradient(160deg, ${C.ink}, #3A3A3A)`;
+  const ink = own ? readableOn(own) : kind === "minimal" && st?.id === "editorial" ? C.text : "#FFFFFF";
+  const sub = [look.dateline, look.event].filter(Boolean).join(" · ") || "DATELINE · EVENT";
+  if (which === "closer") {
+    const line = look.endText || "Follow for more";
+    return (
+      <div className={`stsl closer k-${kind}`} style={{ background: bg, color: ink, fontFamily: font }}>
+        {logo && kind === "logo" && <img className="stlogo c" src={logo} alt="" />}
+        {(kind === "wire" || kind === "lines") && <i className="strule" style={{ background: C.primary }} />}
+        {kind === "lines" && <i className="strule two" style={{ background: C.secondary }} />}
+        <b className="stclose">{line}</b>
+        {look.endSub && <small className="stclosesub" style={{ color: own && lum(own) > 0.55 ? C.primary : st?.id === "editorial" ? C.primary : sub2 }}>{look.endSub}</small>}
+      </div>
+    );
+  }
+  const words = String(title).split(/\s+/).filter(Boolean);
+  return (
+    <div className={`stsl opener k-${kind}`} style={{ background: bg, color: ink, fontFamily: font }}>
+      {kind === "wire" && (
+        <>
+          {logo && <img className="stlogo" src={logo} alt="" />}
+          <small className="stdate" style={{ color: C.primary }}>{sub}</small>
+          <i className="strule" style={{ background: C.primary }} />
+          <b className="sttitle left">{title}</b>
+        </>
+      )}
+      {(kind === "news" || kind === "breaking") && (
+        <>
+          <span className="stbars">{[C.primary, C.secondary === "#FFFFFF" ? "#FFFFFF" : C.secondary, C.primary].map((c, k) => <i key={k} style={{ background: c, animationDelay: `${k * 70}ms` }} />)}</span>
+          {kind === "breaking" && <span className="stbreak" style={{ background: C.primary }}>{String(st?.label || "").toUpperCase().includes("BREAKING") || !st?.label ? "BREAKING NEWS" : st.label}</span>}
+          <b className="sttitle left big">{title}</b>
+          <small className="stdate" style={{ color: C.primary }}>{sub}</small>
+        </>
+      )}
+      {(kind === "corporate" || kind === "data") && (
+        <>
+          {kind === "data" && <span className="stgrid" style={{ "--g": C.secondary }} />}
+          <b className="sttitle">{title}</b>
+          <i className="strule mid" style={{ background: C.primary }} />
+          <i className="strule mid two" style={{ background: C.secondary }} />
+          <small className="stsub" style={{ color: readableOn(C.ink) === "#FFFFFF" ? C.secondary : C.primary }}>{sub}</small>
+        </>
+      )}
+      {kind === "kinetic" && (
+        <span className="stkin">{words.slice(0, 6).map((w, k) => <b key={k} style={{ color: k % 2 ? C.primary : "#FFFFFF", animationDelay: `${120 + k * 260}ms` }}>{w.toUpperCase()}</b>)}</span>
+      )}
+      {kind === "documentary" && (
+        <>
+          <b className="sttitle doc" style={{ color: C.primary }}>{title}</b>
+          <small className="stsub spaced" style={{ color: sub2 }}>{sub}</small>
+        </>
+      )}
+      {kind === "minimal" && (
+        <>
+          <b className="sttitle">{title}</b>
+          <i className="strule tiny" style={{ background: C.primary }} />
+          <small className="stsub" style={{ color: st?.id === "editorial" ? C.primary : sub2 }}>{sub}</small>
+        </>
+      )}
+      {kind === "none" && <span className="stnone">This style has no opener</span>}
+    </div>
+  );
+}
+
+function PreviewStudio({ id, p, short, setShort, look, setLook, linesInfo, cues, frameUrl, goTab, make, canMake, busy }) {
+  const assetUrl = (a) => (!a ? "" : a.startsWith("tpl/") ? `/shorts-tpl/${a.slice(4)}` : `${p.base}${a}`);
+  const vids = p.sources || [];
+  const vkey = encodeURIComponent(vids.map((v) => v.id).join("."));
+  const [styles, setStyles] = useState([]);
+  useEffect(() => {
+    api.get("/api/shorts-styles").then(setStyles).catch(() => {});
+  }, []);
+  const st = styles.find((x) => x.id === look.style) || styles[0];
+  const sc = st?.colors || { primary: "#F08A3C", ink: "#111111", text: "#FFFFFF" };
+  const gparts = look.parts || {};
+  const openerOn = typeof gparts.opener === "boolean" ? gparts.opener : st ? st.opener !== "none" : false;
+  const closerOn = typeof gparts.closer === "boolean" ? gparts.closer : st ? st.closer !== "none" : false;
+
+  // the pieces in the order they play
+  const blocks = [];
+  const add = (b) => blocks.push(b);
+  if (openerOn) add({ type: "opener", label: "Opener", sec: 3.4, tab: ["style", "graphics"] });
+  if (look.introCards !== false) short.intro.forEach((c, k) => add({ type: "card", label: c.title || "Card", sec: c.seconds || 3, card: c, list: "intro", idx: k, at: c.bg?.type === "frame" ? c.bg.at : null, tab: ["style", "cards"] }));
+  if (short.speakersCard?.on) add({ type: "speakers", label: short.speakersCard.title || "Speakers", sec: short.speakersCard.seconds || 4, tab: ["style", "cards"] });
+  (linesInfo.ranges || []).forEach((r) => {
+    const q = (short.quotes || []).find((x) => x.id === r.qid);
+    add({ type: "line", kind: r.kind, qid: r.qid, split: r.split, label: `${KIND_NAME[r.kind] || "Line"} line`, src: [{ start: r.start, end: r.end }], at: r.start, speaker: q?.speaker || "", text: q?.refined || q?.text || "", tab: ["moments"] });
+  });
+  short.segments.forEach((x, i) => add({ type: "clip", sid: x.id, split: x.parts?.length >= 2, label: (x.speaker || "").split(",")[0] || `Clip ${i + 1}`, src: x.parts?.length >= 2 ? x.parts : [{ start: x.start, end: x.end }], at: x.start, speaker: x.speaker, text: captionsOf(cues, x), voice: x.audio === "voice" ? x.voiceText : "", tab: ["moments"] }));
+  if (look.outroCards !== false) short.outro.forEach((c, k) => add({ type: "card", label: c.title || "Card", sec: c.seconds || 2.5, card: c, list: "outro", idx: k, at: c.bg?.type === "frame" ? c.bg.at : null, tab: ["style", "cards"] }));
+  if (closerOn) add({ type: "closer", label: "Closer", sec: 3, tab: ["style", "graphics"] });
+  // pieces to play: one per part of the video, or one per slide
+  const pieces = [];
+  let T = 0;
+  blocks.forEach((b, i) => {
+    b.from = T;
+    if (b.src) for (const r of b.src) pieces.push({ b: i, from: T, start: r.start, end: r.end }), (T += Math.max(0, r.end - r.start));
+    else pieces.push({ b: i, from: T, still: b.sec }), (T += b.sec);
+    b.sec = T - b.from;
+  });
+  const total = T;
+  const pieceAt = (t) => {
+    let k = 0;
+    for (let j = 0; j < pieces.length; j++) if (pieces[j].from <= t + 1e-6) k = j;
+    return pieces[k];
+  };
+
+  // playback
+  const videoRef = useRef(null);
+  const [vidIdx, setVidIdx] = useState(0);
+  const vidIdxRef = useRef(0);
+  vidIdxRef.current = vidIdx;
+  const pending = useRef(null);
+  const [t, setT] = useState(0);
+  const tRef = useRef(0);
+  const [playing, setPlaying] = useState(false);
+  // where the speaker is in each piece (found ahead of Make, so the viewer can follow them)
+  const follows = ["speaker", "split"].includes(look.framing || "speaker");
+  const [framing, setFraming] = useState(null);
+  const [fjob, setFjob] = useState(null); // { step, progress } while finding, { error } when it failed
+  const findFramingNow = async () => {
+    setFjob({ step: "Starting…", progress: 0 });
+    try {
+      const { jobId } = await api.post(`/api/signals1/${id}/find-framing`, {});
+      const r = await waitForJob(jobId, (j) => setFjob({ step: j.step, progress: j.progress || 0 }));
+      setFraming(r);
+      setFjob(null);
+    } catch (e) {
+      setFjob({ error: e.message });
+    }
+  };
+  useEffect(() => {
+    let off = false;
+    api.get(`/api/signals1/${id}/framing`).then((r) => {
+      if (off) return;
+      setFraming(r.framing);
+      if (follows && (!r.framing || r.framing.stale)) findFramingNow();
+    }).catch(() => {});
+    return () => (off = true);
+  }, [id]);
+  const playingRef = useRef(false);
+  const raf = useRef(0);
+  const last = useRef(0);
+  const piecesRef = useRef(pieces);
+  piecesRef.current = pieces;
+  const totalRef = useRef(total);
+  totalRef.current = total;
+
+  const loadVideo = (gt, play) => {
+    const i = Math.max(0, videoIndex(vids, gt));
+    const local = Math.max(0, gt - (vids[i]?.offset || 0));
+    const v = videoRef.current;
+    if (i !== vidIdxRef.current || !v) {
+      pending.current = { local, play };
+      setVidIdx(i);
+      return;
+    }
+    v.currentTime = local;
+    if (play) v.play().catch(() => {});
+    else v.pause();
+  };
+  const seekTo = (x) => {
+    const tt = Math.max(0, Math.min(totalRef.current, x));
+    tRef.current = tt;
+    setT(tt);
+    const pc = pieceAt(tt);
+    if (!pc) return;
+    if (pc.still) videoRef.current?.pause();
+    else loadVideo(pc.start + (tt - pc.from), playingRef.current);
+  };
+  const stop = () => {
+    playingRef.current = false;
+    setPlaying(false);
+    cancelAnimationFrame(raf.current);
+    videoRef.current?.pause();
+  };
+  const loop = (now) => {
+    if (!playingRef.current) return;
+    const dt = last.current ? (now - last.current) / 1000 : 0;
+    last.current = now;
+    const pc = pieceAt(tRef.current);
+    if (!pc) return stop();
+    let nt = tRef.current;
+    if (pc.still) nt += dt;
+    else if (!pending.current && videoRef.current) {
+      const gt = videoRef.current.currentTime + (vids[vidIdxRef.current]?.offset || 0);
+      nt = pc.from + Math.max(0, gt - pc.start);
+      if (gt >= pc.end - 0.04) nt = pc.from + (pc.end - pc.start) + 0.001;
+    }
+    if (nt >= totalRef.current) {
+      tRef.current = totalRef.current;
+      setT(totalRef.current);
+      return stop();
+    }
+    const next = pieceAt(nt);
+    if (next !== pc) seekTo(nt);
+    else {
+      tRef.current = nt;
+      setT(nt);
+    }
+    raf.current = requestAnimationFrame(loop);
+  };
+  const play = () => {
+    if (!pieces.length) return;
+    playingRef.current = true;
+    setPlaying(true);
+    last.current = 0;
+    seekTo(tRef.current >= total - 0.05 ? 0 : tRef.current);
+    raf.current = requestAnimationFrame(loop);
+  };
+  useEffect(() => () => cancelAnimationFrame(raf.current), []);
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.target.closest?.("input, textarea, select")) return;
+      if (e.code === "Space") (e.preventDefault(), playingRef.current ? stop() : play());
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+  const onLoaded = () => {
+    const v = videoRef.current;
+    const go = pending.current;
+    if (!v || !go) return;
+    pending.current = null;
+    v.currentTime = go.local;
+    if (go.play) v.play().catch(() => {});
+  };
+  // the first frame shows without pressing play
+  useEffect(() => {
+    if (pieces.length) seekTo(0);
+  }, [pieces.length]);
+
+  const curPiece = pieceAt(t);
+  const bi = curPiece ? curPiece.b : -1;
+  const cur = blocks[bi];
+  const gt = curPiece && !curPiece.still ? curPiece.start + (t - curPiece.from) : null;
+  const ownCaps = cur?.type === "clip" ? short.segments.find((x) => x.id === cur.sid)?.captionText : cur?.type === "line" ? (short.quotes || []).find((x) => x.id === cur.qid)?.captionText : "";
+  const cap = (() => {
+    if (!look.captions || gt == null) return "";
+    if (ownCaps && !cur.split) {
+      const l = capLinesOf(cues, cur.src[0].start, cur.src[0].end, ownCaps).find((c) => c.start <= gt && c.end > gt);
+      if (l) return { text: l.text, start: l.start, end: l.end };
+    }
+    const c = cues.find((c) => c[0] <= gt && c[1] > gt);
+    return c ? { text: c[2], start: c[0], end: c[1] } : "";
+  })();
+  // the words of the caption, timed evenly across its line (the finished Short uses the real word times)
+  const capWords = (() => {
+    if (!cap) return [];
+    const ws = String(cap.text).replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+    const total = ws.reduce((n, w) => n + w.length + 1, 0) || 1;
+    let at = cap.start;
+    return ws.map((w) => {
+      const d = ((cap.end - cap.start) * (w.length + 1)) / total;
+      const x = { w, start: at, end: at + d };
+      at += d;
+      return x;
+    });
+  })();
+  const nowWord = capWords.findIndex((x) => gt >= x.start && gt < x.end);
+  // the music: the same track the Short will use, looped, softer while someone talks
+  const musicSrc = look.music === false ? "" : look.musicMood === "lib" ? (look.musicLib ? `/music-library/${encodeURIComponent(look.musicLib)}` : "") : look.musicMood === "file" ? assetUrl(look.musicFile) : `/api/signals1-music-preview/${!look.musicMood || look.musicMood === "auto" ? st?.music || "news" : look.musicMood}`;
+  const musicRef = useRef(null);
+  // where the speaker is, when it was clicked by hand in Moments (else the middle)
+  const focusAt = (look.framing || "speaker") === "speaker" ? (cur?.type === "clip" ? short.segments.find((x) => x.id === cur.sid)?.focus : cur?.type === "line" ? (short.quotes || []).find((x) => x.id === cur.qid)?.focus : null) : null;
+  // the found speaker at this moment: a place across the frame, or "wide" (nobody clear: whole frame)
+  const found = (() => {
+    if (!follows || focusAt || gt == null || !framing) return null;
+    const it = framing.items?.[cur?.sid || cur?.qid];
+    if (!it) return null;
+    const rel = gt - it.start;
+    const sh = it.shots.find((x) => rel >= x.a && rel < x.b) || it.shots[it.shots.length - 1];
+    if (!sh || sh.wide) return { wide: true };
+    const u = rel - sh.a;
+    let j = 0;
+    while (j + 1 < sh.t.length && sh.t[j + 1] <= u) j += 1;
+    const k = Math.min(j + 1, sh.t.length - 1);
+    const f = k === j || sh.t[k] === sh.t[j] ? 0 : Math.max(0, Math.min(1, (u - sh.t[j]) / (sh.t[k] - sh.t[j])));
+    return { x: sh.x[j] + (sh.x[k] - sh.x[j]) * f };
+  })();
+  // object-position for a place across the frame: the crop's left edge, as a share of the room to move
+  const [vw, vh] = [videoRef.current?.videoWidth || 16, videoRef.current?.videoHeight || 9];
+  const [sw, sh2] = String(SCREEN[look.aspect] || "9 / 16").split("/").map(Number);
+  const cropW = Math.min(1, sw / sh2 / (vw / vh));
+  const posOf = (x) => (cropW >= 1 ? 50 : Math.max(0, Math.min(1, (x - cropW / 2) / (1 - cropW))) * 100);
+  const talking = !!curPiece && !curPiece.still;
+  useEffect(() => {
+    const m = musicRef.current;
+    if (!m || !musicSrc) return;
+    const vol = Math.max(0, Math.min(1, look.musicVolume ?? 0.35));
+    m.volume = talking ? vol * 0.4 : vol;
+    if (!playing) {
+      if (!m.paused) m.pause();
+      if (m.duration && Math.abs(m.currentTime - (t % m.duration)) > 0.3) m.currentTime = t % m.duration;
+      return;
+    }
+    if (m.duration && Math.abs(m.currentTime - (t % m.duration)) > 0.5) m.currentTime = t % m.duration;
+    if (m.paused) m.play().catch(() => {});
+  }, [playing, t, talking, musicSrc, look.musicVolume]);
+  const hlOn = hlOnOf(look.wordHighlight);
+  const hlCol = look.highlightColor || "#FFD400";
+  const capInk = look.captionColor || "#fff";
+  // the style's parts, as set in Style → Graphics
+  const parts = look.parts || {};
+  const partOn = (k) => (typeof parts[k] === "boolean" ? parts[k] : !!st?.[k]);
+  const bug = parts.bug || st?.bug || "dateline";
+  const strapCol = look.accent || sc.primary;
+  const [sname, ...srole] = String(cur?.speaker || "").split(",").map((x) => x.trim());
+  const flag = cur?.kind ? { text: look.flags?.[cur.kind]?.text || KIND_NAME[cur.kind]?.toUpperCase(), color: look.flags?.[cur.kind]?.color || KIND_COLOR[cur.kind], ink: look.flags?.[cur.kind]?.ink || "#fff" } : null;
+  const capScale = (look.captionScale || 100) / 100;
+  const jump = (d) => {
+    const i = Math.max(0, Math.min(blocks.length - 1, bi + d));
+    if (blocks[i]) seekTo(blocks[i].from);
+  };
+  const laneRef = useRef(null);
+  const seekFromLane = (e) => {
+    const r = laneRef.current.getBoundingClientRect();
+    seekTo(((e.clientX - r.left) / r.width) * total);
+  };
+  const pct = (x) => `${(x / (total || 1)) * 100}%`;
+
+  const checks = [];
+  if (!p.transcript) checks.push(["err", "No transcript yet: lines and captions come from it.", "source", null, "Add"]);
+  if (!canMake) checks.push(["err", "Nothing to play yet: add a clip or a line.", "moments", null, "Pick"]);
+  const unnamed = short.segments.filter((x) => !x.speaker).length;
+  if (look.strap && unnamed) checks.push(["warn", `${unnamed} clip${unnamed === 1 ? " has" : "s have"} no speaker name.`, "moments", null, "Name"]);
+  if (!look.captions) checks.push(["warn", "Captions are off.", "style", "captions", "Turn on"]);
+  if ((look.aspect || "9:16") === "9:16" && total > 180) checks.push(["warn", `${fmt(total)} is over the 3-minute Shorts limit.`, "moments", null, "Shorten"]);
+  if (!checks.length) checks.push(["ok", "Ready to make.", null, null, ""]);
+
+  const slideBg = (b) => (b?.card?.bg?.type === "color" ? b.card.bg.color : b?.at != null ? `center / cover no-repeat url("${frameUrl(b.at)}")` : sc.ink);
+  return (
+    <div className="pved">
+      <div className="pvwork">
+        <aside className="pvbin">
+          <div className="pvpanehead">Pieces <span>{blocks.length}</span></div>
+          <ol>
+            {blocks.map((b, i) => (
+              <li key={i}>
+                <button className={i === bi ? "on" : ""} onClick={() => seekTo(b.from)}>
+                  <span className={`pvbthumb t-${b.type}`} style={b.kind ? { "--k": KIND_COLOR[b.kind] } : undefined}>
+                    {b.at != null && <img src={frameUrl(b.at)} alt="" loading="lazy" />}
+                  </span>
+                  <span className="pvbtext">
+                    <b>{b.label}</b>
+                    <small>{BLOCK_NAME[b.type]} · {b.sec.toFixed(1)} s</small>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ol>
+        </aside>
+
+        <div className="pvviewer">
+          {musicSrc && <audio ref={musicRef} src={musicSrc} loop preload="auto" />}
+          <div className="pvscreen" style={{ aspectRatio: SCREEN[look.aspect] || "9 / 16" }}>
+            <video ref={videoRef} src={vids.length ? `/api/signals1/${id}/video?src=${vids[vidIdx]?.id || ""}&v=${vkey}` : undefined} onLoadedMetadata={onLoaded} playsInline preload="auto" className={(look.framing || "speaker") === "full" || found?.wide ? "fit" : ""} style={focusAt ? { objectPosition: `${posOf(focusAt.x)}% ${focusAt.y * 100}%` } : found && !found.wide ? { objectPosition: `${posOf(found.x)}% 50%` } : undefined} />
+            {follows && (fjob || !framing || framing.stale) && (
+              <span className={`pvfollow${fjob?.error ? " err" : ""}`}>
+                {fjob?.error ? (
+                  <>Can't follow the speaker: {fjob.error} <button type="button" onClick={findFramingNow}>Try again</button></>
+                ) : fjob ? (
+                  <>
+                    <i style={{ width: `${Math.round((fjob.progress || 0) * 100)}%` }} />
+                    Finding the speaker… {fjob.step}
+                  </>
+                ) : (
+                  <>{framing?.stale ? "Pieces changed since the speaker was found." : "The speaker isn't found yet."} <button type="button" onClick={findFramingNow}>Find the speaker</button></>
+                )}
+              </span>
+            )}
+            {cur && !cur.src && (cur.type === "opener" || cur.type === "closer") && (
+              <StyleSlide key={`${bi}-${st?.id}`} which={cur.type} st={st} look={look} title={look.openerTitle || short.title || p.title} frame={frameUrl(blocks.find((x) => x.src)?.src[0].start ?? 0)} logo={look.eventLogo ? assetUrl(look.eventLogo) : ""} />
+            )}
+            {cur && !cur.src && cur.type !== "opener" && cur.type !== "closer" && (
+              <div className={`pvslide t-${cur.type}`} style={{ background: slideBg(cur), fontFamily: st?.font ? `"${st.font}", system-ui` : undefined }}>
+                <span className="pvslidebar" style={{ background: sc.primary }} />
+                <b>{cur.type === "speakers" ? short.speakersCard.title || "Speakers" : cur.card?.title || ""}</b>
+                {cur.type === "speakers" && <ul>{(short.speakersCard.people || []).filter((x) => x.include !== false).slice(0, 6).map((x, k) => <li key={k}>{String(x.speaker || x.name || "").split(",")[0]}</li>)}</ul>}
+              </div>
+            )}
+            {flag && <span className="pvflag" style={{ background: flag.color, color: flag.ink }}>{flag.text}</span>}
+            {cur?.src && look.strap && sname && (
+              <span className={`pvstrap p-${look.strapPos || "bl"}`} style={{ "--p": strapCol, background: sc.panel || sc.ink, fontFamily: st?.font ? `"${st.font}", system-ui` : undefined }}>
+                <b>{sname}</b>
+                {srole.length > 0 && <small>{srole.join(", ")}</small>}
+              </span>
+            )}
+            {cur?.src && bug !== "none" && (bug !== "dateline" || look.dateline || look.event) && (
+              <span className={`pvbug b-${bug}`} style={{ background: bug === "live" ? "#E11D2E" : bug === "dateline" ? sc.panel || sc.ink : "transparent", color: bug === "dateline" ? sc.text || "#fff" : "#fff" }}>
+                {bug === "logo" ? look.eventLogo ? <img src={assetUrl(look.eventLogo)} alt="" /> : "LOGO" : bug === "live" ? "● LIVE" : look.dateline || look.event}
+              </span>
+            )}
+            {cur?.src && partOn("headline") && (
+              <span className="pvheadline" style={{ background: sc.panel || sc.ink, color: sc.text || "#fff", fontFamily: st?.font ? `"${st.font}", system-ui` : undefined }}>
+                <i style={{ background: sc.primary, color: sc.ink || "#111" }}>{look.label || st?.label || "LIVE"}</i>
+                {look.openerTitle || short.title || p.title}
+              </span>
+            )}
+            {cur?.src && partOn("ticker") && (
+              <span className="pvticker" style={{ background: sc.primary, color: sc.ink || "#111" }}>
+                <span>{(look.tickerText || [short.title || p.title, look.event, look.dateline].filter(Boolean).join(" • ")).replace(/\n/g, " • ")}</span>
+              </span>
+            )}
+            {cap && capWords.length > 0 && (
+              <span className={`pvcap${look.captionWords ? " oneword" : ""}`} style={{ top: look.captionPos ? `${look.captionPos}%` : "72%", fontSize: `${15 * capScale * (look.captionWords ? 1.35 : 1)}px`, fontFamily: look.captionFont ? `"${look.captionFont}", system-ui` : undefined, color: capInk, "--base": look.unsaidColor || capInk, background: look.captionBg === "none" ? "transparent" : look.captionBg === "box" ? `${look.captionBgColor || "#000000"}${Math.round(((look.captionBgOpacity ?? 70) / 100) * 255).toString(16).padStart(2, "0")}` : "rgba(0,0,0,0.5)" }}>
+                {look.captionWords
+                  ? <span key={nowWord} className={`pvword${look.wordHighlight === "bounce" ? " pvhl-bounce" : ""}`} style={look.wordHighlight === "box" ? { background: hlCol, color: lum(hlCol) > 0.55 ? "#141414" : "#fff", padding: "0 0.2em", borderRadius: "0.12em" } : { color: hlOn ? hlCol : undefined }}>{capWords[Math.max(0, nowWord)]?.w}</span>
+                  : capWords.map((x, k) => (
+                      <Fragment key={k}>
+                        {k > 0 && " "}
+                        <span
+                          key={look.wordHighlight === "bounce" && k === nowWord ? `b${nowWord}` : undefined}
+                          className={hlOn && k === nowWord ? `pvhl-${look.wordHighlight}` : undefined}
+                          style={(() => {
+                            if (!hlOn) return undefined;
+                            const hw = look.wordHighlight;
+                            if (hw === "karaoke") return k < nowWord ? { color: hlCol } : k === nowWord ? { "--hl": hlCol } : look.unsaidColor ? { color: look.unsaidColor } : undefined;
+                            if (k === nowWord) return hw === "box" ? { background: hlCol, color: lum(hlCol) > 0.55 ? "#141414" : "#fff" } : { color: hlCol };
+                            return k > nowWord && look.unsaidColor ? { color: look.unsaidColor } : undefined;
+                          })()}
+                        >
+                          {x.w}
+                        </span>
+                      </Fragment>
+                    ))}
+              </span>
+            )}
+            {!pieces.length && <span className="pvnone">Nothing to preview yet</span>}
+          </div>
+          <div className="pvtransport">
+            <span className="pvtc"><b>{tc(t)}</b> / {tc(total)}</span>
+            <span className="pvbtns">
+              <button className="pvbtn" onClick={() => jump(-1)} disabled={bi <= 0} aria-label="Previous piece"><Icon name="prev" /></button>
+              <button className="pvbtn big" onClick={() => (playing ? stop() : play())} disabled={!pieces.length} aria-label={playing ? "Pause" : "Play"}><Icon name={playing ? "pause" : "play"} size={18} /></button>
+              <button className="pvbtn" onClick={() => jump(1)} disabled={bi >= blocks.length - 1} aria-label="Next piece"><Icon name="next" /></button>
+            </span>
+            <span className="pvtc right">{cur ? `${bi + 1} / ${blocks.length}` : ""}</span>
+          </div>
+        </div>
+
+        <aside className="pvinsp">
+          <div className="pvpanehead">Inspector</div>
+          {cur ? (
+            <div className="pvinspbody">
+              <span className="pvtype">{BLOCK_NAME[cur.type]}{cur.kind ? ` · ${KIND_NAME[cur.kind]}` : ""}</span>
+              <b className="pvititle">{cur.label}</b>
+              <span className="pvimeta">{tc(cur.from)} – {tc(cur.from + cur.sec)} · {cur.sec.toFixed(1)} s</span>
+              <PieceEditor key={`${bi}-${cur.sid || cur.qid || cur.idx || cur.type}`} b={cur} short={short} setShort={setShort} look={look} setLook={setLook} viewerAt={gt} onSeek={() => seekTo(cur.from)} cues={cues} onSeekSrc={(src) => { const pc = pieces.find((x) => x.b === bi && !x.still && src >= x.start && src < x.end); if (pc) seekTo(pc.from + (src - pc.start)); }} />
+              <button className="pvlink" onClick={() => goTab(cur.tab[0], cur.tab[1])}>All options in {cur.tab[0] === "moments" ? "Moments" : "Style"} →</button>
+            </div>
+          ) : (
+            <p className="pvinspbody muted">Pick a piece.</p>
+          )}
+          <details className="pvcapset" open>
+            <summary className="pvpanehead">Captions <span>{look.captions ? (look.captionWords ? "word by word" : "whole line") : "off"}</span></summary>
+            <div className="pvform">
+              <label className="pvcheck"><input type="checkbox" checked={!!look.captions} onChange={(e) => setLook("captions", e.target.checked)} /> Show captions</label>
+              {look.captions && (
+                <>
+                  <div className="pvseg">
+                    <button type="button" className={!look.captionWords ? "on" : ""} onClick={() => setLook("captionWords", false)}>Whole line</button>
+                    <button type="button" className={look.captionWords ? "on" : ""} onClick={() => setLook("captionWords", true)}>One word</button>
+                  </div>
+                  <label className="pvf">
+                    <span>Size {look.captionScale || 100}%</span>
+                    <input type="range" min="50" max="180" step="5" value={look.captionScale || 100} onChange={(e) => setLook("captionScale", Number(e.target.value))} />
+                  </label>
+                  <label className="pvf">
+                    <span>Font</span>
+                    <select value={look.captionFont || ""} onChange={(e) => setLook("captionFont", e.target.value)}>
+                      {CAPTION_FONTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    </select>
+                  </label>
+                  <label className="pvf">
+                    <span>Word being said</span>
+                    <select value={look.wordHighlight || "none"} onChange={(e) => setLook("wordHighlight", e.target.value)}>
+                      {WORD_HL.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                    </select>
+                  </label>
+                  <div className="pvcolors">
+                    <label><input type="color" value={look.captionColor || "#FFFFFF"} onChange={(e) => setLook("captionColor", e.target.value)} /> Text</label>
+                    {hlOnOf(look.wordHighlight) && <label><input type="color" value={look.highlightColor || "#FFD400"} onChange={(e) => setLook("highlightColor", e.target.value)} /> Said now</label>}
+                    {hlOnOf(look.wordHighlight) && !look.captionWords && <label><input type="color" value={look.unsaidColor || look.captionColor || "#FFFFFF"} onChange={(e) => setLook("unsaidColor", e.target.value)} /> Not said yet</label>}
+                  </div>
+                  <label className="pvf">
+                    <span>Height on screen</span>
+                    <input type="range" min="10" max="90" step="1" value={look.captionPos || 72} onChange={(e) => setLook("captionPos", Number(e.target.value))} />
+                  </label>
+                  <button className="pvlink" onClick={() => goTab("style", "captions")}>More caption options →</button>
+                </>
+              )}
+            </div>
+          </details>
+          <div className="pvpanehead">Checks</div>
+          <ul className="pvchk">
+            {checks.map(([lvl, msg, tab, sec, act], i) => (
+              <li key={i} className={lvl}>
+                <span className="pvdot" />
+                <span>{msg}</span>
+                {tab && <button onClick={() => goTab(tab, sec)}>{act}</button>}
+              </li>
+            ))}
+          </ul>
+          <div className="pvmakebox">
+            <button className="primary" onClick={make} disabled={!!busy || !canMake || !p.videoOk}><Icon name="play" /> Make the Short</button>
+            <small>{(look.makeAspects?.length ? look.makeAspects : [look.aspect || "9:16"]).join(" · ")} · {st?.name || ""}</small>
+          </div>
+        </aside>
+      </div>
+
+      <div className="pvtl">
+        <div className="pvtlscroll">
+          <div className="pvtlgrid">
+            <span className="pvtrackname ruler">{tc(t)}</span>
+            <div className="pvruler2" onMouseDown={seekFromLane} ref={laneRef}>
+              {Array.from({ length: Math.floor(total / 5) + 1 }, (_, k) => k * 5).map((x) => (
+                <span key={x} style={{ left: pct(x) }}>{x % 10 === 0 ? `${x}s` : ""}</span>
+              ))}
+            </div>
+            {[
+              ["V1", "Video", blocks.map((b, i) => ({ i, from: b.from, sec: b.sec, cls: `t-${b.type}`, k: b.kind, label: b.label, img: b.at }))],
+              ["G1", "Graphics", [
+                ...blocks.filter((b) => b.type === "opener" || b.type === "closer").map((b) => ({ from: b.from, sec: b.sec, cls: "g-open", label: b.label })),
+                ...blocks.filter((b) => b.kind).map((b) => ({ from: b.from, sec: b.sec, cls: "g-flag", k: b.kind, label: "Flag" })),
+                ...(look.strap ? blocks.filter((b) => b.type === "clip" && b.speaker).map((b) => ({ from: b.from, sec: Math.min(b.sec, look.strapSeconds || 4.5), cls: "g-strap", label: "Name strap" })) : []),
+              ]],
+              ["T1", "Captions", look.captions ? blocks.filter((b) => b.src).map((b) => ({ from: b.from, sec: b.sec, cls: "c-cap", label: "Captions" })) : []],
+              ["A1", "Music", look.music !== false && total ? [{ from: 0, sec: total, cls: "a-mus", label: look.musicMood && look.musicMood !== "auto" ? `Music · ${look.musicMood}` : "Music" }] : []],
+            ].map(([code, name, items]) => (
+              <Fragment key={code}>
+                <span className="pvtrackname"><b>{code}</b> {name}</span>
+                <div className="pvlane" onMouseDown={seekFromLane}>
+                  {items.map((x, j) => (
+                    <span key={j} className={`pvclip ${x.cls}${x.i === bi ? " on" : ""}`} style={{ left: pct(x.from), width: pct(x.sec), ...(x.k ? { "--k": KIND_COLOR[x.k] } : {}) }} title={`${x.label} · ${x.sec.toFixed(1)} s`}>
+                      {x.img != null && <img src={frameUrl(x.img)} alt="" loading="lazy" />}
+                      <em>{x.label}</em>
+                    </span>
+                  ))}
+                  {!items.length && <span className="pvempty">{code === "T1" ? "captions off" : code === "A1" ? "no music" : ""}</span>}
+                </div>
+              </Fragment>
+            ))}
+            <span className="pvplayhead" style={{ left: `calc(var(--tl-name) + (100% - var(--tl-name)) * ${t / (total || 1)})` }} />
+          </div>
+        </div>
+      </div>
+      <div className="pvfoot">
+        <p className="pvnote">Changes in Style show here straight away. This is a sketch: the camera following the speaker, transitions and exact word timing are done when you make the Short. Space plays and pauses.</p>
+        <NextStep step="Make" what="make the Short" onClick={() => goTab("make")} />
+      </div>
+    </div>
+  );
+}
+
+// how the word being said stands out (server/signals1-graphics.js wordTags)
+const WORD_HL = [
+  ["none", "Not highlighted"],
+  ["color", "Colour"],
+  ["pop", "Colour + grows"],
+  ["bounce", "Colour + bounce"],
+  ["box", "Box behind the word"],
+  ["karaoke", "Karaoke fill (stays coloured)"],
+];
+const hlOnOf = (v) => WORD_HL.some(([k]) => k === v && k !== "none");
+const CAPTION_FONTS = [
+  ["", "The style's own"],
+  ["Helvetica Neue", "Helvetica Neue"],
+  ["Arial", "Arial"],
+  ["Arial Black", "Arial Black (heavy)"],
+  ["Avenir Next", "Avenir Next"],
+  ["Futura", "Futura"],
+  ["DIN Alternate", "DIN Alternate"],
+  ["Georgia", "Georgia (serif)"],
+  ["Tamil Sangam MN", "Tamil Sangam MN (Tamil)"],
+];
+const CAPTION_SIZES = [[70, "Small"], [100, "Medium"], [130, "Large"], [160, "Extra large"]];
+
+// Captions: on or off, and how they look, with a sketch on a frame of the video.
+function CaptionSettings({ look, setLook, bg }) {
+  const on = !!look.captions;
+  const scale = look.captionScale || 100;
+  const pos = look.captionPos || 0;
+  const box = look.captionBg === "box";
+  const none = look.captionBg === "none";
+  const ink = look.captionColor || (box && /^#[0-9a-f]{6}$/i.test(look.captionBgColor || "") && lum(look.captionBgColor) > 0.6 && (look.captionBgOpacity ?? 70) > 45 ? "#141414" : "#FFFFFF");
+  const hl = hlOnOf(look.wordHighlight) ? look.highlightColor || "#FFD400" : "";
+  const alpha = Math.round(((look.captionBgOpacity ?? 70) / 100) * 255).toString(16).padStart(2, "0");
+  return (
+    <section className="card capset">
+      <div className="caphead">
+        <div>
+          <h2><Icon name="script" size={18} /> Captions</h2>
+          <p className="hint">What is said, as text on screen. Most people watch Shorts with the sound off, so captions are recommended.</p>
+        </div>
+        <label className="switch">
+          <input type="checkbox" checked={on} onChange={(e) => setLook("captions", e.target.checked)} />
+          <span className="switchtrack" aria-hidden="true" />
+          <b>{on ? "On" : "Off"}</b>
+        </label>
+      </div>
+      <div className={`capgrid${on ? "" : " dim"}`}>
+        <div className="capprev" style={{ backgroundImage: bg ? `url("${bg}")` : undefined }} aria-label="Caption preview">
+          {on && (
+            <span className="capline" style={{ top: pos ? `${pos}%` : "70%", fontFamily: look.captionFont ? `"${look.captionFont}", system-ui, sans-serif` : undefined, fontSize: `${(13 * scale) / 100}px`, color: ink, "--base": look.unsaidColor || ink, background: box ? `${look.captionBgColor || "#000000"}${alpha}` : none ? "transparent" : "rgba(0,0,0,0.45)", textShadow: none ? "0 0 3px #000, 0 1px 2px #000" : "none" }}>
+              {look.captionWords ? (
+                <span style={{ color: hl || undefined, fontSize: "1.35em" }}>captions</span>
+              ) : (
+                <>
+                  <span style={{ color: look.wordHighlight === "karaoke" ? hl : undefined }}>This is how your</span>{" "}
+                  <span className={hl ? `capdemo pvhl-${look.wordHighlight}` : undefined} style={hl ? (look.wordHighlight === "box" ? { background: hl, color: lum(hl) > 0.55 ? "#141414" : "#fff" } : look.wordHighlight === "karaoke" ? { "--hl": hl } : { color: hl }) : undefined}>captions</span>{" "}
+                  <span style={{ color: hl && look.unsaidColor ? look.unsaidColor : undefined }}>look</span>
+                </>
+              )}
+            </span>
+          )}
+          {!on && <span className="capoff">Captions off</span>}
+        </div>
+        <fieldset className="capfields" disabled={!on}>
+          <div className="capfield">
+            <span>Size</span>
+            <div className="seg capsizes">
+              {CAPTION_SIZES.map(([v, l]) => (
+                <button key={v} type="button" className={Math.abs(scale - v) < 15 ? "on" : ""} onClick={() => setLook("captionScale", v)}>{l}</button>
+              ))}
+            </div>
+            <span className="row tightrow">
+              <input type="range" min="50" max="180" step="5" value={scale} onChange={(e) => setLook("captionScale", Number(e.target.value))} aria-label="Caption size" />
+              <span className="hint capnum">{scale}%</span>
+            </span>
+          </div>
+          <div className="capfield two">
+            <label>
+              <span>Font</span>
+              <select value={look.captionFont || ""} onChange={(e) => setLook("captionFont", e.target.value)}>
+                {CAPTION_FONTS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+            </label>
+            <label>
+              <span>Text colour</span>
+              <span className="row tightrow">
+                <input type="color" value={look.captionColor || "#FFFFFF"} onChange={(e) => setLook("captionColor", e.target.value)} />
+                {look.captionColor ? <button type="button" className="ghost xs" onClick={() => setLook("captionColor", "")}>Reset</button> : <span className="hint">white</span>}
+              </span>
+            </label>
+          </div>
+          <div className="capfield">
+            <span>Show</span>
+            <div className="seg capshow">
+              <button type="button" className={!look.captionWords ? "on" : ""} onClick={() => setLook("captionWords", false)}>The whole line</button>
+              <button type="button" className={look.captionWords ? "on" : ""} onClick={() => setLook("captionWords", true)}>One word at a time</button>
+            </div>
+            <span className="hint">{look.captionWords ? "Only the word being said is on screen, bigger, in the middle." : "The sentence is on screen while it is said."}</span>
+          </div>
+          <div className="capfield two">
+            <label>
+              <span>Word being said</span>
+              <select value={look.wordHighlight || "none"} onChange={(e) => setLook("wordHighlight", e.target.value)}>
+                {WORD_HL.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+              </select>
+            </label>
+            {hl && (
+              <label>
+                <span>Highlight colour</span>
+                <input type="color" value={look.highlightColor || "#FFD400"} onChange={(e) => setLook("highlightColor", e.target.value)} />
+              </label>
+            )}
+            {hl && !look.captionWords && (
+              <label>
+                <span>Words not said yet</span>
+                <span className="row tightrow">
+                  <input type="color" value={look.unsaidColor || look.captionColor || "#FFFFFF"} onChange={(e) => setLook("unsaidColor", e.target.value)} />
+                  {look.unsaidColor ? <button type="button" className="ghost xs" onClick={() => setLook("unsaidColor", "")}>Reset</button> : <span className="hint">same as the text</span>}
+                </span>
+              </label>
+            )}
+          </div>
+          <div className="capfield two">
+            <label>
+              <span>Background</span>
+              <select value={look.captionBg || "style"} onChange={(e) => setLook("captionBg", e.target.value)}>
+                <option value="style">Style's own</option>
+                <option value="box">A box in my colour</option>
+                <option value="none">None (outlined text)</option>
+              </select>
+            </label>
+            {box && (
+              <label>
+                <span>Box colour</span>
+                <input type="color" value={look.captionBgColor || "#000000"} onChange={(e) => setLook("captionBgColor", e.target.value)} />
+              </label>
+            )}
+          </div>
+          {box && (
+            <div className="capfield">
+              <span>Box strength</span>
+              <span className="row tightrow">
+                <span className="hint">see-through</span>
+                <input type="range" min="0" max="100" step="5" value={look.captionBgOpacity ?? 70} onChange={(e) => setLook("captionBgOpacity", Number(e.target.value))} />
+                <span className="hint">solid · {look.captionBgOpacity ?? 70}%</span>
+              </span>
+            </div>
+          )}
+          <div className="capfield">
+            <span>Position</span>
+            <div className="seg">
+              {[[0, "Auto"], [20, "Top"], [50, "Middle"], [80, "Bottom"]].map(([v, l]) => (
+                <button key={v} type="button" className={pos === v ? "on" : ""} onClick={() => setLook("captionPos", v)}>{l}</button>
+              ))}
+            </div>
+            {pos > 0 && (
+              <span className="row tightrow">
+                <span className="hint">top</span>
+                <input type="range" min="10" max="90" step="1" value={pos} onChange={(e) => setLook("captionPos", Number(e.target.value))} aria-label="Caption height" />
+                <span className="hint">bottom · {pos}%</span>
+              </span>
+            )}
+          </div>
+          <label className="check">
+            <input type="checkbox" checked={look.wordTimes !== false} onChange={(e) => setLook("wordTimes", e.target.checked)} /> Time each word to the voice (Whisper)
+          </label>
+        </fieldset>
+      </div>
+      <p className="hint">The preview is a sketch; the finished Short uses the same size, font, colours and position.</p>
+    </section>
+  );
+}
+
+// A ready-made preview of a graphics style: a frame of this video in 9:16 with the style's own
+// colours, font, tags, name strap, headline and ticker drawn over it (no render needed).
+const lum = (hex) => {
+  const m = /^#?([\da-f]{2})([\da-f]{2})([\da-f]{2})/i.exec(hex || "");
+  return m ? (0.299 * parseInt(m[1], 16) + 0.587 * parseInt(m[2], 16) + 0.114 * parseInt(m[3], 16)) / 255 : 0;
+};
+function StyleThumb({ x, bg, title }) {
+  const c0 = x.colors || {};
+  const pnl = c0.panel || c0.ink;
+  // the strap's words in a colour that reads on its panel
+  const tx = Math.abs(lum(c0.text || "#fff") - lum(pnl)) > 0.45 ? c0.text || "#fff" : lum(pnl) > 0.55 ? "#111111" : "#FFFFFF";
+  const c = { ...c0, panel: pnl, text: tx, secondary: Math.abs(lum(c0.secondary) - lum(pnl)) > 0.3 ? c0.secondary : tx };
+  return (
+    <span
+      className="gfxthumb"
+      style={{ "--p": c.primary, "--s": c.secondary, "--ink": c.ink, "--pnl": c.panel || c.ink, "--tx": c.text || "#fff", fontFamily: `"${x.font}", system-ui, sans-serif`, backgroundImage: bg ? `url("${bg}")` : undefined }}
+      aria-hidden="true"
+    >
+      <span className="gt-top">
+        {x.bug === "live" && <i className="gt-live">LIVE</i>}
+        {x.bug === "dateline" && <i className="gt-date">SINGAPORE · 20 NOV</i>}
+        {x.bug === "logo" && <i className="gt-logo" />}
+        {x.label && <i className="gt-label">{x.label}</i>}
+      </span>
+      <span className="gt-bottom">
+        {x.headline && <i className="gt-head">{title}</i>}
+        <i className="gt-strap">
+          <b>Speaker Name</b>
+          <small>Role, Company</small>
+        </i>
+        <i className="gt-cap">“the line they say”</i>
+        {x.ticker && <i className="gt-ticker"><em>{x.label || "LATEST"}</em> Markets · Payments · AI</i>}
+      </span>
+    </span>
+  );
+}
+
+function Graphics({ id, p, canMake, short, setShort, look, setLook, upload, assetUrl, flush, busy, job, fillAI, frameUrl }) {
   const [styles, setStyles] = useState([]);
   const [library, setLibrary] = useState([]);
   useEffect(() => {
@@ -2381,6 +3362,9 @@ function Graphics({ id, p, canMake, short, setShort, look, setLook, upload, asse
   const on = (k) => (typeof parts[k] === "boolean" ? parts[k] : k === "opener" ? st?.opener !== "none" : k === "closer" ? st?.closer !== "none" : !!st?.[k]);
   const setPart = (k, v) => setLook("parts", { ...parts, [k]: v });
   const groups = [...new Set(styles.map((x) => x.group))];
+  // one frame of this video behind every preview: the first clip, or a third of the way in
+  const thumbBg = frameUrl ? frameUrl(short.segments[0]?.start ?? (p.duration || 0) / 3) : "";
+  const thumbTitle = look.openerTitle || short.title || p.title || "The headline";
   const preview = async () => {
     setPv({ state: "busy" });
     try {
@@ -2417,17 +3401,21 @@ function Graphics({ id, p, canMake, short, setShort, look, setLook, upload, asse
           <div className="gfxstyles">
             {styles.filter((x) => x.group === g).map((x) => (
               <button key={x.id} className={`gfxstyle${look.style === x.id ? " on" : ""}`} onClick={() => setLook("style", x.id)} title={x.desc}>
-                <span className="gfxsw" style={{ background: x.colors.ink }}>
-                  <i style={{ background: x.colors.primary }} />
-                  <i style={{ background: x.colors.secondary }} />
-                </span>
+                <StyleThumb x={x} bg={thumbBg} title={thumbTitle} />
                 <span className="gfxname">{x.name}</span>
+                {look.style === x.id && <span className="gfxtick"><Icon name="check" size={12} /></span>}
               </button>
             ))}
           </div>
         </div>
       ))}
-      {st && <p className="hint">{st.desc}</p>}
+      {st && (
+        <div className="gfxchosen">
+          <b>{st.name}</b>
+          <span className="hint">{st.desc}</span>
+          <span className="hint">The pictures above are quick sketches on a frame of your video. Preview this style for the real thing.</span>
+        </div>
+      )}
       {pv.state === "ok" && (
         <div className="gfxpreview">
           <img src={pv.img} alt="Opener, clip and closer in this style" />
@@ -2507,7 +3495,7 @@ function Graphics({ id, p, canMake, short, setShort, look, setLook, upload, asse
             {on("ticker") && field("tickerText", "Ticker items", "Separated by •  (default: title, event, dateline)", true)}
           </div>
         )}
-        <p className="hint">Name straps and captions are set in Look and sound below.</p>
+        <p className="hint">Name straps are set in Framing &amp; sound; captions in the Captions tab.</p>
       </div>
 
       <div className="gfxsec">
@@ -2534,15 +3522,15 @@ function Graphics({ id, p, canMake, short, setShort, look, setLook, upload, asse
         )}
       </div>
 
-      <div className="gfxsec">
-        <h4>
-          <label className="check tight"><input type="checkbox" checked={look.music !== false} onChange={(e) => setLook("music", e.target.checked)} /> Background music</label>
-          <span className="muted">mild, under the whole Short; it dips while someone talks</span>
-        </h4>
+      <div className="audset">
+        <label className="audhead">
+          <span><b>Background music</b><small>Soft, under the whole Short; it dips while someone talks.</small></span>
+          <input type="checkbox" className="switchbox" checked={look.music !== false} onChange={(e) => setLook("music", e.target.checked)} />
+        </label>
         {look.music !== false && (
-          <div className="grid3">
-            <div className="field">
-              <label>Music</label>
+          <div className="audrows">
+            <span className="audlab">Track</span>
+            <span className="audctl">
               <select value={look.musicMood === "lib" ? `lib:${look.musicLib}` : look.musicMood || "auto"} onChange={(e) => { const v = e.target.value; setShort({ ...short, look: { ...look, musicMood: v.startsWith("lib:") ? "lib" : v, ...(v.startsWith("lib:") ? { musicLib: v.slice(4) } : {}) } }); }}>
                 {library.length > 0 && (
                   <optgroup label="Music library">
@@ -2556,34 +3544,50 @@ function Graphics({ id, p, canMake, short, setShort, look, setLook, upload, asse
                 <option value="file">My own music file</option>
               </select>
               {look.musicMood === "lib" && look.musicLib && <audio src={`/music-library/${encodeURIComponent(look.musicLib)}`} controls preload="none" />}
-            </div>
+            </span>
             {look.musicMood === "file" && (
-              <div className="field">
-                <label>Music file <span className="muted">MP3, M4A, WAV; loops if short</span></label>
-                <span className="impick">
+              <>
+                <span className="audlab">Music file</span>
+                <span className="audctl impick">
                   {look.musicFile && <audio src={assetUrl(look.musicFile)} controls preload="none" />}
                   <label className="btn ghost xs">
                     <Icon name="folder" /> {look.musicFile ? "Change" : "Add music"}
                     <input type="file" accept="audio/*" hidden onChange={async (e) => { const f = e.target.files?.[0]; e.target.value = ""; const a = await upload(f); if (a) setLook("musicFile", a); }} />
                   </label>
+                  <small className="muted">MP3, M4A or WAV; loops if short</small>
                 </span>
-              </div>
+              </>
             )}
-            <div className="field">
-              <label>Volume <span className="muted">{Math.round((look.musicVolume ?? 0.35) * 100)}%</span></label>
+            <span className="audlab">Volume</span>
+            <span className="audctl audvol">
               <input type="range" min={0.05} max={1} step={0.05} value={look.musicVolume ?? 0.35} onChange={(e) => setLook("musicVolume", Number(e.target.value))} />
-            </div>
-            <label className="check tight"><input type="checkbox" checked={look.beatSync !== false} onChange={(e) => setLook("beatSync", e.target.checked)} /> Start the music so its beats fall on the cuts</label>
-            <label className="check tight"><input type="checkbox" checked={look.cutOnBeat === true} onChange={(e) => setLook("cutOnBeat", e.target.checked)} /> Every cut on a beat (each part runs up to one beat longer)</label>
-            <div className="row tightrow">
-              <span className="hint">Flair</span>
-              <label className="check tight"><input type="checkbox" checked={look.punchLines === true} onChange={(e) => setLook("punchLines", e.target.checked)} /> Punch lines in big type</label>
-              <label className="check tight"><input type="checkbox" checked={look.coldOpen === true} onChange={(e) => setLook("coldOpen", e.target.checked)} /> Cold open</label>
-              <label className="check tight"><input type="checkbox" checked={look.pushIn === true} onChange={(e) => setLook("pushIn", e.target.checked)} /> Slow push-in</label>
-              <label className="check tight"><input type="checkbox" checked={look.sfx === true} onChange={(e) => setLook("sfx", e.target.checked)} /> Sound effects</label>
-            </div>
+              <b>{Math.round((look.musicVolume ?? 0.35) * 100)}%</b>
+            </span>
+            <span className="audlab">Timing</span>
+            <span className="audctl audchecks">
+              <label><input type="checkbox" checked={look.beatSync !== false} onChange={(e) => setLook("beatSync", e.target.checked)} /> Line up the beats with the cuts</label>
+              <label><input type="checkbox" checked={look.cutOnBeat === true} onChange={(e) => setLook("cutOnBeat", e.target.checked)} /> Cut every scene on a beat <small className="muted">(a scene can run up to one beat longer)</small></label>
+            </span>
           </div>
         )}
+      </div>
+      <div className="audset">
+        <div className="audhead">
+          <span><b>Extra flair</b><small>Optional effects that make the Short feel punchier. All are off unless you tick them.</small></span>
+        </div>
+        <div className="flairgrid">
+          {[
+            ["punchLines", "Punch lines", "The key words of a line flash up in huge type while they're said."],
+            ["coldOpen", "Cold open", "The Short starts with quick flashes of its strongest words, before the opener."],
+            ["pushIn", "Slow push-in", "The camera slowly zooms in during each shot, for a sense of movement."],
+            ["sfx", "Sound effects", "Soft whooshes and hits when graphics appear and on cuts."],
+          ].map(([k, t, d]) => (
+            <label key={k} className={`flair${look[k] === true ? " on" : ""}`}>
+              <input type="checkbox" checked={look[k] === true} onChange={(e) => setLook(k, e.target.checked)} />
+              <span><b>{t}</b><small>{d}</small></span>
+            </label>
+          ))}
+        </div>
       </div>
     </section>
   );
@@ -2745,6 +3749,16 @@ function FormCardRow({ c, k, n, now, upload, assetUrl, preview, accent, set, onM
 const hm = (t) => String(t || "").slice(0, 5);
 // The project's videos: one, or several one after another on the timeline (each with where it
 // starts on it). Add sessions from the forum or video files, reorder, rename, remove.
+// A video's picture: GFTN's thumbnail when it loads (some of their links are refused), else a
+// frame from the video itself, a little way in.
+function VidThumb({ v, id, vkey }) {
+  const frame = `/api/signals1/${id}/frame?t=${((v.offset || 0) + Math.min(60, (v.duration || 0) * 0.2)).toFixed(1)}&v=${vkey}`;
+  const [src, setSrc] = useState(v.gftn?.thumbnail || frame);
+  const [failed, setFailed] = useState(false);
+  if (failed || !v.exists && src === frame) return <span className="vidthumb empty"><Icon name="film" /></span>;
+  return <img className="vidthumb" src={src} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => (src === frame ? setFailed(true) : setSrc(frame))} />;
+}
+
 function VideosCard({ p, id, setP, busy, job, run, setError }) {
   const list = p.sources || [];
   const [names, setNames] = useState({});
@@ -2769,6 +3783,7 @@ function VideosCard({ p, id, setP, busy, job, run, setError }) {
     setP(await api.patch(`/api/signals1/${id}/sources/${v.id}`, { title }).catch((e) => (setError(e.message), p)));
   };
   const ev = p.gftn?.eventId;
+  const vkey = encodeURIComponent(list.map((v) => v.id).join("."));
   return (
     <section className="card chstep vidcard">
       <div className="chstephead">
@@ -2783,7 +3798,7 @@ function VideosCard({ p, id, setP, busy, job, run, setError }) {
         {list.map((v, i) => (
           <li key={v.id} className={v.exists ? "" : "missing"}>
             <span className="snum">{i + 1}</span>
-            {v.gftn?.thumbnail ? <img className="vidthumb" src={v.gftn.thumbnail} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <span className="vidthumb empty"><Icon name="film" /></span>}
+            <VidThumb v={v} id={id} vkey={vkey} />
             <div className="vidbody">
               <input className="vidname" value={names[v.id] ?? v.title} onChange={(e) => setNames((n) => ({ ...n, [v.id]: e.target.value }))} onBlur={() => rename(v)} onKeyDown={(e) => e.key === "Enter" && e.target.blur()} disabled={!!busy} />
               <span className="muted">
@@ -2871,7 +3886,7 @@ function EventCard({ p, id, setP, busy, job, runJob, setError }) {
   return (
     <section className="card chstep evcard">
       <div className="chstephead">
-        <h3><span className="snum">★</span> Event</h3>
+        <h3><span className="snum"><Icon name="calendar" size={14} /></span> Event <span className="muted evopt">optional</span></h3>
         <span className="hint">
           {ag ? <>{ag.event.title}{multi && ag.sessions?.length ? ` · the people of ${ag.sessions.length} sessions together` : ""}</> : multi ? "None of the videos has its session in the event data." : "Load the event file to get speaker names and photos."}
         </span>

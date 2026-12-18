@@ -145,12 +145,18 @@ export const DEFAULT_LOOK = {
   // Caption word highlight: the word being said lights up (none | color | pop).
   wordHighlight: "none",
   highlightColor: "#FFD400",
+  captionWords: false, // true: only the word being said is on screen
+  unsaidColor: "", // the words not said yet ("" = the caption colour)
   // Caption background: the style's own | box (always) | none (outlined text), its colour and
   // opacity ("" / null = the style's), and where captions sit (0 = auto, else % from the top).
   captionBg: "style",
   captionBgColor: "",
   captionBgOpacity: null,
   captionPos: 0,
+  // Caption text: size in % of the style's (100 = the style's), font ("" = the style's) and colour ("" = white).
+  captionScale: 100,
+  captionFont: "",
+  captionColor: "",
   // The closer's background colour ("" = the style's).
   closerBgColor: "",
   // Background music under the whole Short, quieter while someone talks.
@@ -288,6 +294,8 @@ function quote(q = {}) {
     // the line as it should play, edited from the words said (trimmed at the start or end);
     // "" = the line as given. Its words are found in the subtitles, which give the times.
     refined: String(q.refined || "").replace(/\s+/g, " ").trim().slice(0, 600),
+    // captions corrected in the Preview, one line per transcript line ("" = the transcript)
+    captionText: String(q.captionText || "").replace(/\r/g, "").slice(0, 6000),
     // older projects: times set by hand, used only when there is no refined text
     start: Number.isFinite(Number(q.start)) && q.start !== null && q.start !== "" ? Math.max(0, Number(q.start)) : null,
     end: Number.isFinite(Number(q.end)) && q.end !== null && q.end !== "" ? Math.max(0, Number(q.end)) : null,
@@ -1281,11 +1289,16 @@ export function tidyShort(short = {}, total = Infinity) {
   look.outroCards = look.outroCards !== false;
   if (!["none", "color", "pop"].includes(look.wordHighlight)) look.wordHighlight = "none";
   if (!/^#[0-9a-f]{6}$/i.test(look.highlightColor || "")) look.highlightColor = "#FFD400";
+  look.captionWords = look.captionWords === true;
+  if (!/^#[0-9a-f]{6}$/i.test(look.unsaidColor || "")) look.unsaidColor = "";
   if (!["style", "box", "none"].includes(look.captionBg)) look.captionBg = "style";
   if (!/^#[0-9a-f]{6}$/i.test(look.captionBgColor || "")) look.captionBgColor = "";
   look.captionBgOpacity = look.captionBgOpacity === null || look.captionBgOpacity === undefined || look.captionBgOpacity === "" || !Number.isFinite(Number(look.captionBgOpacity)) ? null : Math.max(0, Math.min(100, Math.round(Number(look.captionBgOpacity))));
   look.captionPos = Math.max(0, Math.min(90, Math.round(Number(look.captionPos) || 0)));
   if (look.captionPos && look.captionPos < 10) look.captionPos = 10;
+  look.captionScale = Math.max(50, Math.min(180, Math.round(Number(look.captionScale) || 100)));
+  look.captionFont = typeof look.captionFont === "string" ? look.captionFont.replace(/[,\n\r]/g, "").slice(0, 60) : "";
+  if (!/^#[0-9a-f]{6}$/i.test(look.captionColor || "")) look.captionColor = "";
   if (!/^#[0-9a-f]{6}$/i.test(look.closerBgColor || "")) look.closerBgColor = "";
   if (!["auto", "upbeat", "news", "corporate", "calm", "file", "lib"].includes(look.musicMood)) look.musicMood = "auto";
   look.musicFile = assetRef(look.musicFile);
@@ -2447,6 +2460,63 @@ async function seatsFromAround(p, spans, tracks, update) {
   return n;
 }
 
+// The pieces whose speaker the Preview follows: the shown lines and the scenes, in source time.
+function framingItems(p) {
+  const cues = p.srtText ? parseSrt(p.srtText) : [];
+  const short = tidyShort(p.short, p.duration);
+  const placed = placeQuotes(short.quotes, cues, short.look.quoteMax, short.look, short.look.tighten || short.look.wholeSentences ? cachedSilence(p) : null, sourcesOf(p));
+  const items = [
+    ...placed.quotes.filter((q) => q.use && q.start !== null).map((q) => ({ id: q.id, start: q.start, end: q.end, speaker: q.speaker })),
+    ...short.segments.map((x) => ({ id: x.id, start: x.start, end: x.end, speaker: x.speaker })),
+  ].filter((it) => it.end > it.start + 0.3);
+  return { items, faceId: short.look.faceId !== false };
+}
+// what the saved result was found for; a change (a line moved, a clip added) makes it out of date
+export function framingKey(p) {
+  const { items, faceId } = framingItems(p);
+  return JSON.stringify([faceId, ...items.map((it) => [it.id, Math.round(it.start * 10), Math.round(it.end * 10), it.speaker || ""])]);
+}
+export function readFraming(p, dir) {
+  try {
+    const f = JSON.parse(fs.readFileSync(path.join(dir, "framing.json"), "utf8"));
+    return { ...f, stale: f.key !== framingKey(p) };
+  } catch {
+    return null;
+  }
+}
+// v4: where the speaker is in every line and scene, found before the Short is made, so the
+// Preview can follow them. The same finder (and its saved answers) the render uses.
+export async function findFraming(p, dir, update) {
+  if (!fs.existsSync(FACE_MODEL4)) throw Object.assign(new Error("The face finder isn't installed yet. Open Settings → Models and download “YuNet face detector”, then try again."), { status: 400, needsModel: true });
+  const { items, faceId: useFaceId } = framingItems(p);
+  if (!items.length) throw new Error("Add some lines or scenes first.");
+  const key = framingKey(p);
+  const spans = items.map((it) => ({ start: it.start, len: Math.max(0.5, it.end - it.start), speaker: it.speaker || "" }));
+  update({ step: `Listening for who talks in ${items.length} pieces`, progress: 0.1 });
+  try {
+    const voices = await findVoicesSaved(videoRef(p), spans);
+    spans.forEach((s, k) => (s.turns = voices?.clips?.[k] || []));
+  } catch (e) {
+    update({ log: `Voices not used (${e.message}).` });
+  }
+  const faceId = useFaceId ? faceIdFor(p, dir, spans) : null;
+  if (faceId) update({ log: `Telling the speakers apart by face: ${Object.keys(faceId.photos).length} photo(s).` });
+  update({ step: `Finding the speaker in ${items.length} pieces`, progress: 0.3 });
+  const tracks = await findFaces4Shots(videoRef(p), spans, { ...FACE_OPTS, ...(faceId ? { faceId } : {}) });
+  const shotsOf = (tr, len) => {
+    const one = (x, a, b) => ({ a, b, wide: !!x?.wide || !x?.t?.length, t: (x?.t || [0]).map((v) => Math.round(v * 100) / 100), x: (x?.x || [0.5]).map((v) => Math.round(v * 1000) / 1000) });
+    return tr?.shots?.length ? tr.shots.map((sh) => one(sh, sh.a, sh.b)) : [one(tr, 0, len)];
+  };
+  const out = { key, at: new Date().toISOString(), items: {} };
+  items.forEach((it, k) => (out.items[it.id] = { start: it.start, end: it.end, shots: shotsOf(tracks[k], it.end - it.start) }));
+  const found = items.filter((_, k) => tracks[k] && !tracks[k].wide).length;
+  update({ log: found === items.length ? `Found the speaker in all ${found} pieces.` : `Found the speaker in ${found} of ${items.length} pieces; the others show the whole frame.`, progress: 1 });
+  const tmp = path.join(dir, "framing.json.tmp");
+  fs.writeFileSync(tmp, JSON.stringify(out));
+  fs.renameSync(tmp, path.join(dir, "framing.json"));
+  return { ...out, stale: false };
+}
+
 export async function checkSpeakers(p, { engine, ollamaModel }, update) {
   const cues = p.srtText ? parseSrt(p.srtText) : [];
   const short = tidyShort(p.short, p.duration);
@@ -3324,6 +3394,28 @@ async function musicTrack({ look, st, dir, work, seconds }) {
   return { file: out, loop: false };
 }
 
+// The app's own music for one mood, for the Preview: 90 seconds made once and kept (the page loops it).
+const previewMusicJobs = new Map();
+export async function previewMusic(root, mood) {
+  if (!["upbeat", "news", "corporate", "calm"].includes(mood)) throw Object.assign(new Error("Unknown music mood."), { status: 400 });
+  const dir = path.join(path.dirname(root), "signals1-music-preview");
+  const out = path.join(dir, `${mood}.wav`);
+  if (fs.existsSync(out)) return out;
+  if (!previewMusicJobs.has(mood)) {
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${out}.part.wav`;
+    previewMusicJobs.set(mood, new Promise((resolve, reject) => {
+      const pr = spawn(PY, [path.join(ROOT, "scripts", "music.py")], { stdio: ["pipe", "pipe", "pipe"] });
+      let err = "";
+      pr.stderr.on("data", (d) => (err += d));
+      pr.on("error", reject);
+      pr.on("close", (code) => (code === 0 && fs.existsSync(tmp) ? (fs.renameSync(tmp, out), resolve(out)) : reject(new Error(`Making the music failed: ${err.trim().split("\n").pop()}`))));
+      pr.stdin.end(JSON.stringify({ mood, seconds: 90, out: tmp }));
+    }).finally(() => previewMusicJobs.delete(mood)));
+  }
+  return previewMusicJobs.get(mood);
+}
+
 // The beat of a music file (scripts/beats.py), saved per file; null when it has no clear beat.
 async function musicBeat(file) {
   const r = await cached("beats", { video: file, question: 120, code: path.join(ROOT, "scripts", "beats.py") }, () =>
@@ -3655,7 +3747,7 @@ export async function renderShort(p, dir, update, opts = {}) {
     if (q.finish.before >= 0.3) update({ log: `${what}: starts ${q.finish.before} s earlier, at the start of the sentence.` });
     if (q.finish.unsure) update({ log: `⚠ Check the ending of the ${what}: ${q.finish.unsure}.` });
   }
-  let quoteClips = placed.quotes.filter((q) => q.use).sort((x, y) => TAGS.indexOf(x.kind) - TAGS.indexOf(y.kind)).map((q) => ({ ...segment({ id: q.id, start: q.start, end: q.end, parts: q.parts, speaker: q.speaker, focus: q.focus }, p.duration), flag: q.kind }));
+  let quoteClips = placed.quotes.filter((q) => q.use).sort((x, y) => TAGS.indexOf(x.kind) - TAGS.indexOf(y.kind)).map((q) => ({ ...segment({ id: q.id, start: q.start, end: q.end, parts: q.parts, speaker: q.speaker, focus: q.focus, captionText: q.parts?.length >= 2 ? "" : q.captionText }, p.duration), flag: q.kind }));
   const missed = placed.quotes.filter((q) => q.start === null);
   if (short.quotes.some((q) => q.text)) update({ log: `Lines: ${quoteClips.length} of ${short.quotes.filter((q) => q.text).length} play (${placed.seconds} s)${missed.length ? `; ${missed.length} not found in the subtitles` : ""}.` });
   // v4: each line's first and last words found where they are really said (Whisper, by ear)

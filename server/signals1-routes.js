@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
-import { createShortsStore, syncTranscript, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, proposeEdges, placeQuotes, tidyShort, musicLibrary, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./signals1.js";
+import { createShortsStore, syncTranscript, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, proposeEdges, placeQuotes, tidyShort, musicLibrary, previewMusic, findFraming, readFraming, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./signals1.js";
 import { createEventStore } from "./signals1-events.js";
 import { graphicView, setGraphic, planScenes, addSessionScene, exportToConcat, openInConcat, loadGraphic, renderGraphic, removeGraphicRender, LAYOUTS, SCENE_TYPES } from "./signals1-graphic.js";
 import { parseSrt } from "./srt.js";
@@ -204,6 +204,15 @@ export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTem
       return start(p.id, kind, async (update) => store.setShort(p.id, await fn(p, req.body, update)));
     }));
   }
+  // v4: where the speaker is in each piece, for the Preview (found ahead of Make)
+  app.get(`${B}/:id/framing`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return { framing: readFraming(p, store.dirOf(p.id)) };
+  }));
+  app.post(`${B}/:id/find-framing`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "shorts-framing", (update) => findFraming(store.load(p.id), store.dirOf(p.id), update));
+  }));
   app.post(`${B}/:id/render`, chapterRoute((req) => {
     const p = store.load(req.params.id);
     // v4: one video per shape picked in Make (9:16, 16:9…), one after another in the same job
@@ -287,5 +296,13 @@ export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTem
   // the music library (workspace/music-library)
   app.get("/api/signals1-music", chapterRoute(() => musicLibrary()));
   app.use("/music-library", express.static(MUSIC_LIB));
+  // the app's own music for a mood, for the Preview
+  app.get("/api/signals1-music-preview/:mood", async (req, res) => {
+    try {
+      res.sendFile(await previewMusic(root, String(req.params.mood)));
+    } catch (e) {
+      res.status(e.status || 500).json({ error: e.message });
+    }
+  });
   return store;
 }

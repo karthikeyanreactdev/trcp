@@ -1,14 +1,17 @@
 // The app's addresses (plain paths; the server answers each with the same page):
 //   /forums   /forums/<id>   /forums/<id>/new      GFTN forums
 //   /signals  /signals/<id>                        Signals v1 and one of its projects
+//   /settings                                     AI, models, storage and appearance, for every tool
 //   /shorts5/<id> (and /shorts4, /shorts3, /shorts, /chapters, /recap)   the other tools
 import { useEffect, useState } from "react";
 
-const TOOLS = { signals: "signals1", shorts5: "shorts5", shorts4: "shorts4", shorts3: "shorts3", shorts: "shorts", chapters: "chapters", recap: "recap" };
+const TOOLS = { settings: "settings", signals: "signals1", shorts5: "shorts5", shorts4: "shorts4", shorts3: "shorts3", shorts: "shorts", chapters: "chapters", recap: "recap" };
 const PAGE = new RegExp(`^/(forums|${Object.keys(TOOLS).join("|")})(/|$)`);
 const CHANGED = "app:route";
 
 export const inStudio = () => PAGE.test(location.pathname) && !/^\/forums(\/|$)/.test(location.pathname);
+// Which top-bar section the address belongs to: Events, Studio or Settings.
+export const sectionOf = () => (!inStudio() ? "events" : location.pathname.startsWith("/settings") ? "settings" : "studio");
 export const toolOf = () => TOOLS[location.pathname.split("/")[1]] || "signals1";
 export const toolPath = (mode) => `/${Object.keys(TOOLS).find((k) => TOOLS[k] === mode) || "signals"}`;
 

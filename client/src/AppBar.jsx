@@ -1,14 +1,14 @@
-// The bar across the top of every page after sign-in: the two places (Events, Studio), the
-// colour theme, and who is signed in (name, picture, Sign out).
+// The bar across the top of every page after sign-in: the three places (Events, Studio, Settings)
+// and who is signed in (name, picture, Sign out). The colour theme is chosen in Settings.
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import Icon from "./Icon.jsx";
 import { SignIn } from "./SignIn.jsx";
-import { inStudio, onRoute } from "./route.js";
+import { onRoute, sectionOf } from "./route.js";
 import { getConfig, getUser, signOut } from "./gftn/session.js";
 
 // System / Light / Dark. Kept in this browser, because the sign-in page needs it before anyone is
-// signed in (client/index.html applies it before the page draws). Dark until changed.
+// signed in (client/index.html applies it before the page draws). Light until changed.
 const THEMES = [
   { id: "system", icon: "monitor", label: "Match system" },
   { id: "light", icon: "sun", label: "Light mode" },
@@ -18,13 +18,13 @@ const THEME_KEY = "clipforge.theme";
 function savedTheme() {
   try {
     const t = localStorage.getItem(THEME_KEY);
-    return THEMES.some((x) => x.id === t) ? t : "dark";
+    return THEMES.some((x) => x.id === t) ? t : "light";
   } catch {
-    return "dark";
+    return "light";
   }
 }
 
-function ThemeSwitch() {
+export function ThemeSwitch() {
   const [theme, setTheme] = useState(savedTheme);
   function choose(id) {
     setTheme(id);
@@ -37,10 +37,11 @@ function ThemeSwitch() {
     }
   }
   return (
-    <div className="themeseg" role="radiogroup" aria-label="Colour theme">
+    <div className="themecards" role="radiogroup" aria-label="Colour theme">
       {THEMES.map((t) => (
-        <button key={t.id} role="radio" aria-checked={theme === t.id} aria-label={t.label} title={t.label} className={theme === t.id ? "on" : ""} onClick={() => choose(t.id)}>
-          <Icon name={t.icon} size={14} />
+        <button key={t.id} role="radio" aria-checked={theme === t.id} className={theme === t.id ? "on" : ""} onClick={() => choose(t.id)}>
+          <span className={`themeswatch ${t.id}`} aria-hidden="true" />
+          <span className="themelabel"><Icon name={t.icon} size={14} /> {t.label}</span>
         </button>
       ))}
     </div>
@@ -111,9 +112,15 @@ function Account() {
   );
 }
 
+const PLACES = [
+  { id: "events", href: "/forums", icon: "calendar", label: "Events" },
+  { id: "studio", href: "/signals", icon: "film", label: "Studio" },
+  { id: "settings", href: "/settings", icon: "gear", label: "Settings" },
+];
+
 export function AppBar() {
-  const [studio, setStudio] = useState(inStudio);
-  useEffect(() => onRoute(() => setStudio(inStudio())), []);
+  const [here, setHere] = useState(sectionOf);
+  useEffect(() => onRoute(() => setHere(sectionOf())), []);
   return (
     <header className="appbar">
       <a className="brand" href="/forums" aria-label="ClipForge Studio">
@@ -124,11 +131,13 @@ export function AppBar() {
         </div>
       </a>
       <nav aria-label="Main">
-        <a href="/forums" className={studio ? "" : "on"} aria-current={studio ? undefined : "page"}>Events</a>
-        <a href="/signals" className={studio ? "on" : ""} aria-current={studio ? "page" : undefined}>Studio</a>
+        {PLACES.map((p) => (
+          <a key={p.id} href={p.href} className={here === p.id ? "on" : ""} aria-current={here === p.id ? "page" : undefined}>
+            <Icon name={p.icon} size={15} /> {p.label}
+          </a>
+        ))}
       </nav>
       <div className="appbarend">
-        <ThemeSwitch />
         <Account />
       </div>
     </header>
