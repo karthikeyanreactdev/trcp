@@ -760,7 +760,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   for (let k = 1; k < items.length; k++) {
     const t = items[k].t0;
     if (items[k].seg?.cont) continue; // v3: a cut inside one scene is a plain cut
-    switch (st.transition) {
+    // a transition set for this one cut (Preview timeline), else the style's
+    const tr = look.cutTransitions?.[items[k].seg?.id || items[k].key || items[k].kind] || st.transition;
+    switch (tr) {
       case "line": {
         // a dark panel with an accent leading edge sweeps across
         const d = 0.36;
@@ -770,7 +772,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       }
       case "lines":
       case "slide": {
-        const cols = st.transition === "lines" ? [C.secondary === "#FFFFFF" ? "#DDDDDD" : C.secondary, C.primary, C.ink] : [C.primary];
+        const cols = tr === "lines" ? [C.secondary === "#FFFFFF" ? "#DDDDDD" : C.secondary, C.primary, C.ink] : [C.primary];
         cols.forEach((c, j) => {
           const d = 0.42;
           const off = (cols.length - 1 - j) * 0.05;

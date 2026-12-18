@@ -1345,6 +1345,12 @@ export function tidyShort(short = {}, total = Infinity) {
   for (const [k, n] of [["openerTitle", 120], ["dateline", 60], ["event", 80], ["label", 30], ["tickerText", 400], ["endText", 80], ["endSub", 80]]) look[k] = String(look[k] ?? "").slice(0, n);
   if (!["auto", "wipe", "pop", "slide", "rise", "fade"].includes(look.logoAnim)) look.logoAnim = "auto";
   if (!["auto", "cut", "line", "lines", "slide", "flash", "dip"].includes(look.transition)) look.transition = "auto";
+  // a transition for one cut, keyed by the piece after it (clip / line id, intro:k, outro:k, speakers, closer)
+  look.cutTransitions = Object.fromEntries(
+    Object.entries(look.cutTransitions && typeof look.cutTransitions === "object" ? look.cutTransitions : {})
+      .filter(([k, v]) => /^[\w:.-]{1,40}$/.test(k) && ["cut", "line", "lines", "slide", "flash", "dip"].includes(v))
+      .slice(0, 200),
+  );
   if (look.zoom !== "auto") look.zoom = Math.max(1, Math.min(3, Number(look.zoom) || 1));
   return {
     title: String(short.title || "").slice(0, 120),
@@ -3881,12 +3887,12 @@ export async function renderShort(p, dir, update, opts = {}) {
   let plan = [
     ...(reveal("openerShow") && st.opener !== "none" && (look.eventLogo || meta.title) ? [{ kind: "opener", len: st.openerSeconds }] : []),
     ...(withMontage("openerShow") ? [{ kind: "montage", len: montageLen }] : []),
-    ...(look.introCards ? short.intro : []).map((c) => ({ kind: "card", card: c, text: c.voiceText })),
+    ...(look.introCards ? short.intro : []).map((c, k) => ({ kind: "card", card: c, text: c.voiceText, key: `intro:${k}` })),
     ...(short.speakersCard?.on && short.speakersCard.people.some((x) => x.include && x.speaker) ? [{ kind: "speakers", len: short.speakersCard.seconds }] : []),
     // v3: a scene or line in several parts plays them back to back
     ...quoteClips.flatMap(playPieces).map((s) => ({ kind: "clip", seg: s, text: "" })),
     ...scenes.flatMap((s) => playPieces(s).map((x) => ({ kind: "clip", seg: x, text: s.audio === "voice" && !x.cont ? s.voiceText : "" }))),
-    ...(look.outroCards ? short.outro : []).map((c) => ({ kind: "card", card: c, text: c.voiceText })),
+    ...(look.outroCards ? short.outro : []).map((c, k) => ({ kind: "card", card: c, text: c.voiceText, key: `outro:${k}` })),
     ...(withMontage("closerShow") ? [{ kind: "montage", len: montageLen }] : []),
     ...(reveal("closerShow") && st.closer !== "none" && (look.endLogo || meta.endText) ? [{ kind: "closer", len: st.closerSeconds }] : []),
   ];

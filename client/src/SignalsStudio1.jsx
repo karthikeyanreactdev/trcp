@@ -2931,12 +2931,6 @@ function PreviewStudio({ id, p, short, setShort, look, setLook, linesInfo, cues,
     const i = Math.max(0, Math.min(blocks.length - 1, bi + d));
     if (blocks[i]) seekTo(blocks[i].from);
   };
-  const laneRef = useRef(null);
-  const seekFromLane = (e) => {
-    const r = laneRef.current.getBoundingClientRect();
-    seekTo(((e.clientX - r.left) / r.width) * total);
-  };
-  const pct = (x) => `${(x / (total || 1)) * 100}%`;
 
   const checks = [];
   if (!p.transcript) checks.push(["err", "No transcript yet: lines and captions come from it.", "source", null, "Add"]);
@@ -3128,45 +3122,514 @@ function PreviewStudio({ id, p, short, setShort, look, setLook, linesInfo, cues,
         </aside>
       </div>
 
-      <div className="pvtl">
-        <div className="pvtlscroll">
-          <div className="pvtlgrid">
-            <span className="pvtrackname ruler">{tc(t)}</span>
-            <div className="pvruler2" onMouseDown={seekFromLane} ref={laneRef}>
-              {Array.from({ length: Math.floor(total / 5) + 1 }, (_, k) => k * 5).map((x) => (
-                <span key={x} style={{ left: pct(x) }}>{x % 10 === 0 ? `${x}s` : ""}</span>
-              ))}
-            </div>
-            {[
-              ["V1", "Video", blocks.map((b, i) => ({ i, from: b.from, sec: b.sec, cls: `t-${b.type}`, k: b.kind, label: b.label, img: b.at }))],
-              ["G1", "Graphics", [
-                ...blocks.filter((b) => b.type === "opener" || b.type === "closer").map((b) => ({ from: b.from, sec: b.sec, cls: "g-open", label: b.label })),
-                ...blocks.filter((b) => b.kind).map((b) => ({ from: b.from, sec: b.sec, cls: "g-flag", k: b.kind, label: "Flag" })),
-                ...(look.strap ? blocks.filter((b) => b.type === "clip" && b.speaker).map((b) => ({ from: b.from, sec: Math.min(b.sec, look.strapSeconds || 4.5), cls: "g-strap", label: "Name strap" })) : []),
-              ]],
-              ["T1", "Captions", look.captions ? blocks.filter((b) => b.src).map((b) => ({ from: b.from, sec: b.sec, cls: "c-cap", label: "Captions" })) : []],
-              ["A1", "Music", look.music !== false && total ? [{ from: 0, sec: total, cls: "a-mus", label: look.musicMood && look.musicMood !== "auto" ? `Music · ${look.musicMood}` : "Music" }] : []],
-            ].map(([code, name, items]) => (
-              <Fragment key={code}>
-                <span className="pvtrackname"><b>{code}</b> {name}</span>
-                <div className="pvlane" onMouseDown={seekFromLane}>
-                  {items.map((x, j) => (
-                    <span key={j} className={`pvclip ${x.cls}${x.i === bi ? " on" : ""}`} style={{ left: pct(x.from), width: pct(x.sec), ...(x.k ? { "--k": KIND_COLOR[x.k] } : {}) }} title={`${x.label} · ${x.sec.toFixed(1)} s`}>
-                      {x.img != null && <img src={frameUrl(x.img)} alt="" loading="lazy" />}
-                      <em>{x.label}</em>
-                    </span>
-                  ))}
-                  {!items.length && <span className="pvempty">{code === "T1" ? "captions off" : code === "A1" ? "no music" : ""}</span>}
-                </div>
-              </Fragment>
-            ))}
-            <span className="pvplayhead" style={{ left: `calc(var(--tl-name) + (100% - var(--tl-name)) * ${t / (total || 1)})` }} />
-          </div>
-        </div>
-      </div>
+      <PvTimeline blocks={blocks} pieces={pieces} total={total} t={t} seekTo={seekTo} bi={bi} gt={gt} short={short} setShort={setShort} look={look} cues={cues} frameUrl={frameUrl} playing={playing} srcMax={p.duration || 1e9} play={play} stop={stop} musicSrc={musicSrc} styleTransition={st?.transition} />
       <div className="pvfoot">
-        <p className="pvnote">Changes in Style show here straight away. This is a sketch: the camera following the speaker, transitions and exact word timing are done when you make the Short. Space plays and pauses.</p>
+        <p className="pvnote">Changes in Style show here straight away. Edit on the timeline: drag edges to trim, drag clips to move, S splits, ⌫ deletes, ⌘Z undoes, arrows step. This is a sketch: the camera following the speaker, transitions and exact word timing are done when you make the Short. Space plays and pauses.</p>
         <NextStep step="Make" what="make the Short" onClick={() => goTab("make")} />
+      </div>
+    </div>
+  );
+}
+
+// The timeline under the viewer, an editor: drag a piece's edges to trim it, drag a clip or card to move
+// it, split a clip at the playhead, delete, undo / redo, snap to caption edges, zoom in on a moment.
+const TL_NAME = 96;
+const clampN = (v, a, b) => Math.max(a, Math.min(b, v));
+const blockKey = (b) => (b.type === "clip" ? b.sid : b.type === "line" ? b.qid : b.type === "card" ? `${b.list}:${b.idx}` : b.type);
+const waveCache = new Map();
+// the music bed drawn as a waveform, looped to the Short's length; lower (ducked) wherever someone talks
+function PvWave({ wave, total, width, talk, vol }) {
+  const H = 26;
+  const n = Math.max(2, Math.min(4000, Math.floor(width / 2)));
+  let full = "", duck = "";
+  for (let k = 0; k < n; k++) {
+    const tt = (k / n) * total;
+    const pk = wave.peaks[Math.floor(((tt % wave.dur) / wave.dur) * wave.peaks.length)] || 0;
+    const talking = talk.some(([a, b]) => tt >= a && tt < b);
+    const h = Math.max(0.5, pk * (H / 2 - 1) * Math.min(1, 0.45 + vol));
+    const x = (k / n) * width;
+    full += `M${x.toFixed(1)} ${(H / 2 - h).toFixed(1)}v${(2 * h).toFixed(1)}`;
+    const hd = talking ? h * 0.4 : h;
+    duck += `M${x.toFixed(1)} ${(H / 2 - hd).toFixed(1)}v${(2 * hd).toFixed(1)}`;
+  }
+  return (
+    <svg className="pvwave" width={width} height={H} viewBox={`0 0 ${width} ${H}`} preserveAspectRatio="none" aria-hidden="true">
+      <path d={full} className="w0" />
+      <path d={duck} className="w1" />
+    </svg>
+  );
+}
+function PvTimeline({ blocks, pieces, total, t, seekTo, bi, gt, short, setShort, look, cues, frameUrl, playing, srcMax, play, stop, musicSrc, styleTransition }) {
+  const scrollRef = useRef(null);
+  const rulerRef = useRef(null);
+  const [fitW, setFitW] = useState(800);
+  const [zoom, setZoom] = useState(1);
+  const [snap, setSnap] = useState(true);
+  const [drag, setDrag] = useState(null);
+  const [msg, setMsg] = useState("");
+  const [hover, setHover] = useState(null);
+  const [pendingSeek, setPendingSeek] = useState(null);
+  const [trOpen, setTrOpen] = useState(null); // the cut whose transition menu is open
+  const [capEdit, setCapEdit] = useState(null); // { j, text } a caption being retyped
+  const [wave, setWave] = useState(null); // { dur, peaks } of the music
+  const clip = useRef(null); // copied piece
+  const msgTimer = useRef(null);
+  const say = (m) => (setMsg(m), clearTimeout(msgTimer.current), (msgTimer.current = setTimeout(() => setMsg(""), 2600)));
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setFitW(Math.max(200, el.clientWidth - TL_NAME - 18)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  // the music's waveform, read once per track
+  useEffect(() => {
+    if (!musicSrc) return setWave(null);
+    if (waveCache.has(musicSrc)) return setWave(waveCache.get(musicSrc));
+    let dead = false;
+    (async () => {
+      try {
+        const buf = await (await fetch(musicSrc)).arrayBuffer();
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const au = await ctx.decodeAudioData(buf);
+        ctx.close();
+        const ch = au.getChannelData(0);
+        const step = Math.max(1, Math.floor(au.sampleRate / 20)); // 20 a second
+        const peaks = new Float32Array(Math.ceil(ch.length / step));
+        let top = 0;
+        for (let k = 0; k < peaks.length; k++) {
+          let m = 0;
+          for (let i = k * step, e = Math.min(ch.length, i + step); i < e; i += 8) m = Math.max(m, Math.abs(ch[i]));
+          peaks[k] = m;
+          top = Math.max(top, m);
+        }
+        for (let k = 0; k < peaks.length; k++) peaks[k] /= top || 1;
+        const w = { dur: au.duration, peaks };
+        waveCache.set(musicSrc, w);
+        if (!dead) setWave(w);
+      } catch {
+        if (!dead) setWave(null);
+      }
+    })();
+    return () => (dead = true);
+  }, [musicSrc]);
+  // the scale holds still while dragging, so a piece stays under the mouse
+  const ppsRef = useRef(1);
+  if (!drag) ppsRef.current = (fitW / Math.max(1, total)) * zoom;
+  const pps = ppsRef.current;
+  const px = (x) => x * pps;
+  const laneW = Math.max(fitW, total * pps);
+  // a seek asked for by an edit waits for the edit to show (fresh pieces)
+  useEffect(() => {
+    if (pendingSeek != null) (seekTo(pendingSeek), setPendingSeek(null));
+  }, [pendingSeek, total]);
+  // keep the playhead in view while playing
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !playing) return;
+    const x = TL_NAME + px(t);
+    if (x > el.scrollLeft + el.clientWidth - 40 || x < el.scrollLeft + TL_NAME) el.scrollLeft = x - TL_NAME - 40;
+  }, [t, playing]);
+
+  // undo / redo (timeline edits)
+  const hist = useRef({ past: [], future: [] });
+  const shortRef = useRef(short);
+  shortRef.current = short;
+  const snapshot = () => {
+    const h = hist.current;
+    h.past.push(shortRef.current);
+    if (h.past.length > 60) h.past.shift();
+    h.future = [];
+  };
+  const undo = () => {
+    const h = hist.current;
+    if (!h.past.length) return say("Nothing to undo");
+    h.future.push(shortRef.current);
+    setShort(h.past.pop());
+    say("Undone");
+  };
+  const redo = () => {
+    const h = hist.current;
+    if (!h.future.length) return say("Nothing to redo");
+    h.past.push(shortRef.current);
+    setShort(h.future.pop());
+    say("Redone");
+  };
+  const edit = (fn, m) => (snapshot(), setShort(fn), m && say(m));
+
+  const segOf = (b) => b && b.sid && short.segments.find((x) => x.id === b.sid);
+  const canTrim = (b) => (b.type === "clip" || b.type === "line" ? !b.split : b.type === "card" || b.type === "speakers");
+  const canMove = (b) => b.type === "clip" || b.type === "card";
+  const timeAt = (clientX) => (clientX - rulerRef.current.getBoundingClientRect().left) / pps;
+
+  // snapping: an edge in the source video lands on a caption's start or end, if one is near
+  const edges = useMemo(() => (cues || []).flatMap((c) => [c[0], c[1]]).sort((a, b) => a - b), [cues]);
+  const snapSrc = (v, p0) => {
+    if (!snap || !edges.length) return v;
+    const tol = 8 / p0;
+    let best = v, bd = tol;
+    for (const e of edges) {
+      const d = Math.abs(e - v);
+      if (d < bd) (bd = d), (best = e);
+      if (e > v + tol) break;
+    }
+    return best;
+  };
+
+  // ---- trim: drag an edge
+  const startTrim = (e, i, side) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const b = blocks[i];
+    const x0 = e.clientX;
+    const p0 = pps;
+    const seg = segOf(b);
+    const o = b.type === "clip" ? { start: seg.start, end: seg.end } : b.type === "line" ? { ...b.src[0] } : { sec: b.sec };
+    let res = null;
+    snapshot();
+    setDrag({ mode: "trim", bi: i, side });
+    const move = (ev) => {
+      const d = (ev.clientX - x0) / p0;
+      if (Math.abs(ev.clientX - x0) < 2 && !res) return;
+      if (b.type === "card" || b.type === "speakers") {
+        const sec = Math.round(clampN(o.sec + (side === "r" ? d : -d), 1, 10) * 10) / 10;
+        res = { sec };
+        if (b.type === "card") setShort((s) => ({ ...s, [b.list]: s[b.list].map((x, k) => (k === b.idx ? { ...x, seconds: sec } : x)) }));
+        else setShort((s) => ({ ...s, speakersCard: { ...(s.speakersCard || {}), seconds: sec } }));
+        setDrag((dd) => dd && { ...dd, label: `${sec.toFixed(1)} s` });
+        return;
+      }
+      const v = snapSrc(side === "l" ? o.start + d : o.end + d, p0);
+      const start = side === "l" ? clampN(v, 0, o.end - 0.5) : o.start;
+      const end = side === "r" ? clampN(v, o.start + 0.5, srcMax) : o.end;
+      res = { start, end };
+      if (b.type === "clip") setShort((s) => ({ ...s, segments: s.segments.map((x) => (x.id === b.sid ? { ...x, start, end, captionText: "" } : x)) }));
+      setDrag((dd) => dd && { ...dd, ghost: b.type === "line" ? end - start : null, label: `${side === "l" ? "In" : "Out"} ${tc(side === "l" ? start : end)} · ${(end - start).toFixed(1)} s` });
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setDrag(null);
+      if (!res) {
+        hist.current.past.pop();
+        return setPendingSeek(b.from + 0.01);
+      }
+      if (b.type === "line") setShort((s) => ({ ...s, quotes: (s.quotes || []).map((x) => (x.id === b.qid ? { ...x, refined: "", parts: [], captionText: "", ...res } : x)) }));
+      const len = res.sec ?? res.end - res.start;
+      setPendingSeek(side === "l" ? b.from + 0.01 : b.from + Math.max(0.01, len - 0.15));
+      say(b.type === "line" ? "Line trimmed (shows once it's saved)" : "Trimmed");
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  // ---- move: drag a clip among the clips, a card among its cards; a click seeks
+  const startBody = (e, i) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const b = blocks[i];
+    const x0 = e.clientX;
+    const p0 = pps;
+    const group = blocks.map((x, k) => ({ ...x, k })).filter((x) => x.k !== i && x.type === b.type && (b.type !== "card" || x.list === b.list));
+    let to = null;
+    const move = (ev) => {
+      const dx = ev.clientX - x0;
+      if (to == null && Math.abs(dx) < 5) return;
+      if (!canMove(b) || !group.length) return;
+      const mid = b.from + b.sec / 2 + dx / p0;
+      to = group.filter((x) => x.from + x.sec / 2 < mid).length;
+      const at = to < group.length ? group[to].from : group[group.length - 1].from + group[group.length - 1].sec;
+      setDrag({ mode: "move", bi: i, dx, drop: at });
+    };
+    const up = (ev) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setDrag(null);
+      if (to == null) return seekTo(timeAt(ev.clientX));
+      const order = group.map((x) => (b.type === "clip" ? x.sid : x.idx));
+      order.splice(to, 0, b.type === "clip" ? b.sid : b.idx);
+      if (b.type === "clip") edit((s) => ({ ...s, segments: order.map((id) => s.segments.find((x) => x.id === id)) }), "Clip moved");
+      else edit((s) => ({ ...s, [b.list]: order.map((k) => s[b.list][k]) }), "Card moved");
+      // the moved piece starts where it landed
+      const before = group.slice(0, to).reduce((a, x) => a + x.sec, 0);
+      const first = Math.min(b.from, group[0]?.from ?? b.from);
+      setPendingSeek(first + before + 0.01);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  // ---- scrub: drag along the ruler or an empty lane
+  const startScrub = (e) => {
+    e.preventDefault();
+    seekTo(timeAt(e.clientX));
+    const move = (ev) => seekTo(timeAt(ev.clientX));
+    const up = () => (window.removeEventListener("pointermove", move), window.removeEventListener("pointerup", up));
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  // ---- split, delete
+  const cur = blocks[bi];
+  const split = () => {
+    if (!cur) return;
+    if (cur.type !== "clip") return say(cur.type === "line" ? "Lines can't be split: trim them instead" : "Only clips can be split");
+    if (cur.split) return say("This clip is already in parts: edit its parts in Moments");
+    const seg = segOf(cur);
+    if (!seg || gt == null || gt < seg.start + 0.3 || gt > seg.end - 0.3) return say("Put the playhead inside the clip, away from its ends");
+    const nid = Math.random().toString(36).slice(2, 10);
+    edit((s) => {
+      const k = s.segments.findIndex((x) => x.id === seg.id);
+      const a = s.segments[k];
+      return { ...s, segments: [...s.segments.slice(0, k), { ...a, end: gt, captionText: "" }, { ...a, id: nid, start: gt, captionText: "" }, ...s.segments.slice(k + 1)] };
+    }, "Split at the playhead");
+  };
+  const del = () => {
+    if (!cur) return;
+    const b = cur;
+    if (b.type === "clip") edit((s) => ({ ...s, segments: s.segments.filter((x) => x.id !== b.sid) }), "Clip deleted · ⌘Z to undo");
+    else if (b.type === "line") edit((s) => ({ ...s, quotes: (s.quotes || []).map((x) => (x.id === b.qid ? { ...x, off: true } : x)) }), "Line left out (tick it back in Moments) · ⌘Z to undo");
+    else if (b.type === "card") edit((s) => ({ ...s, [b.list]: s[b.list].filter((_, k) => k !== b.idx) }), "Card deleted · ⌘Z to undo");
+    else if (b.type === "speakers") edit((s) => ({ ...s, speakersCard: { ...(s.speakersCard || {}), on: false } }), "Speakers card off · ⌘Z to undo");
+    else edit((s) => ({ ...s, look: { ...s.look, parts: { ...(s.look?.parts || {}), [b.type]: false } } }), `${b.type === "opener" ? "Opener" : "Closer"} off · ⌘Z to undo`);
+    setPendingSeek(b.from);
+  };
+  const zoomBy = (f) => setZoom((z) => clampN(z * f, 1, 40));
+  // duplicate, copy, paste (clips and cards)
+  const insertAfter = (item, type, list) => {
+    if (type === "clip") {
+      const at = cur?.type === "clip" ? short.segments.findIndex((x) => x.id === cur.sid) + 1 : short.segments.length;
+      edit((s) => ({ ...s, segments: [...s.segments.slice(0, at), { ...item, id: newId() }, ...s.segments.slice(at)] }), "Clip pasted after this one");
+    } else {
+      const l = cur?.type === "card" ? cur.list : list || "intro";
+      const at = cur?.type === "card" ? cur.idx + 1 : (short[l] || []).length;
+      edit((s) => ({ ...s, [l]: [...s[l].slice(0, at), { ...item }, ...s[l].slice(at)] }), "Card pasted");
+    }
+  };
+  const copy = () => {
+    if (cur?.type === "clip") clip.current = { type: "clip", item: segOf(cur) };
+    else if (cur?.type === "card") clip.current = { type: "card", item: short[cur.list][cur.idx], list: cur.list };
+    else return say("Only clips and cards can be copied");
+    say(`${cur.type === "clip" ? "Clip" : "Card"} copied · ⌘V pastes it after the piece at the playhead`);
+  };
+  const paste = () => (clip.current ? insertAfter(clip.current.item, clip.current.type, clip.current.list) : say("Copy a clip or card first (⌘C)"));
+  const duplicate = () => {
+    if (cur?.type === "clip") insertAfter(segOf(cur), "clip");
+    else if (cur?.type === "card") insertAfter(short[cur.list][cur.idx], "card", cur.list);
+    else return say("Only clips and cards can be duplicated");
+    say("Duplicated");
+  };
+  // a caption line retyped on the track
+  const saveCap = (x, text) => {
+    const b = blocks[x.b];
+    const own = b.type === "clip" ? segOf(b)?.captionText : (short.quotes || []).find((q) => q.id === b.qid)?.captionText;
+    const lines = capLinesOf(cues, b.src[0].start, b.src[0].end, own || "").map((c) => c.text);
+    lines[x.k] = text.trim();
+    const captionText = lines.join("\n");
+    if (b.type === "clip") edit((s) => ({ ...s, segments: s.segments.map((q) => (q.id === b.sid ? { ...q, captionText } : q)) }), "Caption changed");
+    else edit((s) => ({ ...s, quotes: (s.quotes || []).map((q) => (q.id === b.qid ? { ...q, captionText } : q)) }), "Caption changed");
+  };
+  // a transition for one cut
+  const cutTr = look.cutTransitions || {};
+  const setCutTr = (key, v) => {
+    edit((s) => {
+      const m = { ...(s.look?.cutTransitions || {}) };
+      if (v === "auto") delete m[key];
+      else m[key] = v;
+      return { ...s, look: { ...s.look, cutTransitions: m } };
+    }, v === "auto" ? "Transition: the Style's own" : `Transition: ${(TRANSITIONS.find((x) => x[0] === v) || [])[1]}`);
+    setTrOpen(null);
+  };
+
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.target.closest?.("input, textarea, select, [contenteditable]")) return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === "z") return e.preventDefault(), e.shiftKey ? redo() : undo();
+      if (mod && e.key.toLowerCase() === "y") return e.preventDefault(), redo();
+      if (mod && e.key.toLowerCase() === "c") return e.preventDefault(), copy();
+      if (mod && e.key.toLowerCase() === "v") return e.preventDefault(), paste();
+      if (mod && e.key.toLowerCase() === "d") return e.preventDefault(), duplicate();
+      if (mod) return;
+      if (e.key === "Escape") return setTrOpen(null), setCapEdit(null);
+      if (e.key === "k" || e.key === "K") return e.preventDefault(), stop();
+      if (e.key === "l" || e.key === "L") return e.preventDefault(), play();
+      if (e.key === "j" || e.key === "J") return e.preventDefault(), seekTo(t - 2);
+      if (e.key === "," || e.key === ".") return e.preventDefault(), stop(), seekTo(t + (e.key === "," ? -1 : 1) / 30);
+      if (e.key === "d" || e.key === "D") return e.preventDefault(), duplicate();
+      if (e.key === "s" || e.key === "S" || e.key === "b" || e.key === "B") return e.preventDefault(), split();
+      if (e.key === "Delete" || e.key === "Backspace") return e.preventDefault(), del();
+      if (e.key === "=" || e.key === "+") return e.preventDefault(), zoomBy(1.5);
+      if (e.key === "-" || e.key === "_") return e.preventDefault(), zoomBy(1 / 1.5);
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") return e.preventDefault(), seekTo(t + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 1 : 0.1));
+      if (e.key === "Home") return e.preventDefault(), seekTo(0);
+      if (e.key === "End") return e.preventDefault(), seekTo(total - 0.05);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  // ruler: a label every 60+ px
+  const major = [0.5, 1, 2, 5, 10, 15, 30, 60, 120].find((s) => s * pps >= 64) || 120;
+  const minor = major / 5;
+  const ticks = [];
+  for (let x = 0; x <= total + 1e-6; x += minor) ticks.push(Math.round(x * 100) / 100);
+
+  // captions: each line where it plays
+  const capItems = [];
+  if (look.captions)
+    pieces.forEach((pc) => {
+      if (pc.still) return;
+      const b = blocks[pc.b];
+      const own = b.type === "clip" ? segOf(b)?.captionText : b.type === "line" ? (short.quotes || []).find((x) => x.id === b.qid)?.captionText : "";
+      const lines = own && !b.split ? capLinesOf(cues, b.src[0].start, b.src[0].end, own) : capLinesOf(cues, pc.start, pc.end, "");
+      const editable = !b.split && (b.type === "line" || (b.type === "clip" && !b.voice));
+      lines.forEach((c, k) => {
+        const a = Math.max(c.start, pc.start), z = Math.min(c.end, pc.end);
+        if (z - a > 0.05) capItems.push({ from: pc.from + a - pc.start, sec: z - a, label: c.text, b: pc.b, k, editable, said: c.said });
+      });
+    });
+  const gItems = [
+    ...blocks.filter((b) => b.type === "opener" || b.type === "closer").map((b) => ({ from: b.from, sec: b.sec, cls: "g-open", label: b.label })),
+    ...blocks.filter((b) => b.kind).map((b) => ({ from: b.from, sec: b.sec, cls: "g-flag", k: b.kind, label: `Flag · ${KIND_NAME[b.kind] || ""}` })),
+    ...(look.strap ? blocks.filter((b) => b.type === "clip" && b.speaker).map((b) => ({ from: b.from, sec: Math.min(b.sec, look.strapSeconds || 4.5), cls: "g-strap", label: `Name · ${(b.speaker || "").split(",")[0]}` })) : []),
+  ];
+  const moodName = look.musicMood === "lib" ? (look.musicLib || "").replace(/\.[^.]+$/, "") : look.musicMood === "file" ? "Your music file" : look.musicMood && look.musicMood !== "auto" ? look.musicMood : "Style's own";
+  const hint = drag?.label || msg || (hover != null ? `${tc(hover)}` : "Drag edges to trim · drag to move · S split · D duplicate · ⌫ delete · J K L play · , . frame · double-click a caption to retype it");
+
+  return (
+    <div className="pvtl">
+      <div className="pvtlbar">
+        <span className="pvtlgrp">
+          <button type="button" onClick={split} disabled={cur?.type !== "clip"} title="Split the clip at the playhead (S)"><Icon name="scissors" size={15} /> Split</button>
+          <button type="button" onClick={duplicate} disabled={cur?.type !== "clip" && cur?.type !== "card"} title="Duplicate the clip or card (D)"><Icon name="plus" size={15} /> Duplicate</button>
+          <button type="button" onClick={del} disabled={!cur} title="Delete the piece at the playhead (⌫)"><Icon name="trash" size={15} /> Delete</button>
+        </span>
+        <span className="pvtlgrp">
+          <button type="button" className="ico" onClick={undo} title="Undo (⌘Z)" aria-label="Undo"><Icon name="undo" size={15} /></button>
+          <button type="button" className="ico" onClick={redo} title="Redo (⇧⌘Z)" aria-label="Redo"><Icon name="redo" size={15} /></button>
+        </span>
+        <button type="button" className={`pvtlsnap${snap ? " on" : ""}`} onClick={() => setSnap(!snap)} title="Snap trims to caption edges"><Icon name="magnet" size={15} /> Snap</button>
+        <span className={`pvtlhint${drag?.label || msg ? " live" : ""}`}>{hint}</span>
+        <span className="pvtlgrp zoom">
+          <button type="button" className="ico" onClick={() => zoomBy(1 / 1.5)} disabled={zoom <= 1} title="Zoom out (−)" aria-label="Zoom out"><Icon name="zoomout" size={15} /></button>
+          <input type="range" min="0" max="1" step="0.01" value={Math.log(zoom) / Math.log(40)} onChange={(e) => setZoom(Math.pow(40, +e.target.value))} aria-label="Zoom" />
+          <button type="button" className="ico" onClick={() => zoomBy(1.5)} disabled={zoom >= 40} title="Zoom in (+)" aria-label="Zoom in"><Icon name="zoomin" size={15} /></button>
+          <button type="button" className="ico" onClick={() => setZoom(1)} disabled={zoom === 1} title="Fit the whole Short" aria-label="Fit"><Icon name="fit" size={15} /></button>
+        </span>
+      </div>
+      <div className="pvtlscroll" ref={scrollRef}>
+        <div className={`pvtlgrid${drag ? ` dragging ${drag.mode}` : ""}`} style={{ gridTemplateColumns: `${TL_NAME}px ${laneW}px` }}>
+          <span className="pvtrackname ruler">{tc(t)}</span>
+          <div className="pvruler2" ref={rulerRef} onPointerDown={startScrub} onPointerMove={(e) => setHover(timeAt(e.clientX))} onPointerLeave={() => setHover(null)}>
+            {ticks.map((x) => {
+              const big = Math.abs(x / major - Math.round(x / major)) < 1e-6;
+              return <span key={x} className={big ? "big" : ""} style={{ left: px(x) }}>{big ? (major < 1 ? `${x.toFixed(1)}s` : x >= 60 ? `${Math.floor(x / 60)}:${String(Math.round(x % 60)).padStart(2, "0")}` : `${Math.round(x)}s`) : ""}</span>;
+            })}
+          </div>
+
+          <span className="pvtrackname"><b>V1</b> Video</span>
+          <div className="pvlane v1" onPointerDown={startScrub}>
+            {blocks.map((b, i) => {
+              const trim = canTrim(b);
+              const moving = drag?.mode === "move" && drag.bi === i;
+              return (
+                <span
+                  key={`${b.type}-${b.sid || b.qid || b.idx || ""}-${i}`}
+                  className={`pvclip t-${b.type}${i === bi ? " on" : ""}${canMove(b) ? " movable" : ""}${moving ? " lifted" : ""}${drag?.bi === i && drag.mode === "trim" ? " trimming" : ""}`}
+                  style={{ left: px(b.from), width: px(b.sec), ...(moving ? { transform: `translateX(${drag.dx}px)` } : {}), ...(b.kind ? { "--k": KIND_COLOR[b.kind] } : {}) }}
+                  title={`${b.label} · ${b.sec.toFixed(1)} s${trim ? " · drag an edge to trim" : ""}${canMove(b) ? " · drag to move" : ""}`}
+                  onPointerDown={(e) => startBody(e, i)}
+                >
+                  {b.at != null && <img src={frameUrl(b.at)} alt="" loading="lazy" draggable="false" />}
+                  <em>{b.label}</em>
+                  {px(b.sec) > 64 && <small>{b.sec.toFixed(1)}s</small>}
+                  {trim && <i className="pvh l" onPointerDown={(e) => startTrim(e, i, "l")} />}
+                  {trim && <i className="pvh r" onPointerDown={(e) => startTrim(e, i, "r")} />}
+                  {b.split && <i className="pvsplitmark" title="Cut into parts" />}
+                </span>
+              );
+            })}
+            {drag?.ghost != null && <span className="pvghost" style={{ left: px(blocks[drag.bi].from), width: px(drag.ghost) }} />}
+            {drag?.mode === "move" && <span className="pvdrop" style={{ left: px(drag.drop) }} />}
+            {!drag && blocks.slice(1).map((b, j) => {
+              const key = blockKey(b);
+              const v = cutTr[key];
+              return (
+                <button key={`tr-${key}-${j}`} type="button" className={`pvtr${v ? " set" : ""}${trOpen === key ? " open" : ""}`} style={{ left: px(b.from) }} title={`Transition: ${v ? (TRANSITIONS.find((x) => x[0] === v) || [])[1] : "the Style's own"} · click to change`} onPointerDown={(e) => e.stopPropagation()} onClick={() => setTrOpen(trOpen === key ? null : key)}>
+                  {v === "cut" ? "|" : "◆"}
+                </button>
+              );
+            })}
+            {trOpen && blocks.some((b) => blockKey(b) === trOpen) && (
+              <div className="pvtrmenu" style={{ left: px(blocks.find((b) => blockKey(b) === trOpen).from) }} onPointerDown={(e) => e.stopPropagation()}>
+                <b>Transition into “{blocks.find((b) => blockKey(b) === trOpen).label}”</b>
+                {TRANSITIONS.map(([k, l]) => (
+                  <button key={k} type="button" className={(cutTr[trOpen] || "auto") === k ? "on" : ""} onClick={() => setCutTr(trOpen, k)}>
+                    {k === "auto" ? `Style's own${styleTransition ? ` (${(TRANSITIONS.find((x) => x[0] === (look.transition && look.transition !== "auto" ? look.transition : styleTransition)) || [])[1] || ""})` : ""}` : l}
+                  </button>
+                ))}
+                <small>Plays in the made Short.</small>
+              </div>
+            )}
+          </div>
+
+          <span className="pvtrackname"><b>G1</b> Graphics</span>
+          <div className="pvlane" onPointerDown={startScrub}>
+            {gItems.map((x, j) => (
+              <span key={j} className={`pvclip ${x.cls}`} style={{ left: px(x.from), width: px(x.sec), ...(x.k ? { "--k": KIND_COLOR[x.k] } : {}) }} title={`${x.label} · ${x.sec.toFixed(1)} s`}><em>{x.label}</em></span>
+            ))}
+            {!gItems.length && <span className="pvempty">no graphics</span>}
+          </div>
+
+          <span className="pvtrackname"><b>T1</b> Captions</span>
+          <div className="pvlane caps" onPointerDown={startScrub}>
+            {capItems.map((x, j) =>
+              capEdit?.j === j ? (
+                <input
+                  key={j}
+                  className="pvcapinput"
+                  autoFocus
+                  style={{ left: px(x.from), minWidth: Math.max(160, px(x.sec)) }}
+                  value={capEdit.text}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onChange={(e) => setCapEdit({ j, text: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") (saveCap(x, capEdit.text), setCapEdit(null));
+                    if (e.key === "Escape") setCapEdit(null);
+                  }}
+                  onBlur={() => (capEdit.text !== x.label && saveCap(x, capEdit.text), setCapEdit(null))}
+                />
+              ) : (
+                <span
+                  key={j}
+                  className={`pvclip c-cap${x.editable ? " edit" : ""}${x.label !== x.said ? " changed" : ""}${!x.label ? " blank" : ""}`}
+                  style={{ left: px(x.from), width: px(x.sec) }}
+                  title={x.editable ? `${x.label || "(hidden)"} · double-click to retype` : `${x.label} · captions of a piece in parts are edited in Moments`}
+                  onDoubleClick={() => x.editable && setCapEdit({ j, text: x.label })}
+                >
+                  <em>{x.label || "—"}</em>
+                </span>
+              ),
+            )}
+            {!look.captions && <span className="pvempty">captions off</span>}
+          </div>
+
+          <span className="pvtrackname"><b>A1</b> Music</span>
+          <div className="pvlane mus" onPointerDown={startScrub}>
+            {look.music !== false && total ? (
+              <span className="pvclip a-mus" style={{ left: 0, width: px(total) }} title={`${moodName} · lower under speech`}>
+                {wave && <PvWave wave={wave} total={total} width={px(total)} talk={pieces.filter((pc) => !pc.still).map((pc) => [pc.from, pc.from + pc.end - pc.start])} vol={look.musicVolume ?? 0.35} />}
+                <em>♪ {moodName} · {Math.round((look.musicVolume ?? 0.35) * 100)}%</em>
+              </span>
+            ) : (
+              <span className="pvempty">no music</span>
+            )}
+          </div>
+
+          <span className="pvplayhead" style={{ left: TL_NAME + px(t) }}><i /></span>
+          {hover != null && !drag && <span className="pvhoverline" style={{ left: TL_NAME + px(hover) }} />}
+        </div>
       </div>
     </div>
   );

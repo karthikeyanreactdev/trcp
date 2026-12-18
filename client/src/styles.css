@@ -2420,3 +2420,69 @@ img, video { max-width: 100%; }
 .audnote { grid-column: 2; font-size: 12px; line-height: 1.4; margin-top: -6px; }
 .audnote code { font-size: 11.5px; }
 @media (max-width: 640px) { .audnote { grid-column: 1; } }
+
+/* ---- Preview timeline: an editor ---- */
+.pvtlbar { display: flex; align-items: center; gap: 10px; padding: 0 14px 8px; color: var(--pv-text); }
+.pvtlgrp { display: inline-flex; gap: 2px; background: #222227; border: 1px solid var(--pv-line); border-radius: 7px; padding: 2px; }
+.pvtlbar button { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border: 0; border-radius: 5px; background: transparent; color: var(--pv-text); font-size: 12px; font-weight: 600; cursor: pointer; }
+.pvtlbar button.ico { width: 28px; padding: 0; justify-content: center; }
+.pvtlbar button:hover:not(:disabled) { background: #33333a; }
+.pvtlbar button:disabled { opacity: 0.35; cursor: default; }
+.pvtlsnap { border: 1px solid var(--pv-line) !important; }
+.pvtlsnap.on { color: var(--accent) !important; border-color: var(--accent) !important; background: rgba(240,138,60,0.12) !important; }
+.pvtlhint { flex: 1; min-width: 0; font-size: 11.5px; color: var(--pv-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; font-variant-numeric: tabular-nums; }
+.pvtlhint.live { color: var(--pv-text); font-weight: 600; }
+.pvtlgrp.zoom { align-items: center; }
+.pvtlgrp.zoom input { width: 90px; accent-color: var(--accent); }
+.pvtlscroll { overflow-x: auto; overflow-y: hidden; }
+.pvtlgrid { grid-template-columns: var(--tl-name) 1fr; min-width: 0; padding-right: 18px; user-select: none; }
+.pvtlgrid.dragging, .pvtlgrid.dragging * { cursor: grabbing !important; }
+.pvtlgrid.dragging.trim, .pvtlgrid.dragging.trim * { cursor: ew-resize !important; }
+.pvtrackname { position: sticky; left: 0; z-index: 4; background: #18181b; }
+.pvruler2 { cursor: text; }
+.pvruler2 span { pointer-events: none; height: 5px; }
+.pvruler2 span.big { height: 14px; }
+.pvlane { cursor: text; }
+.pvlane.v1 { height: 56px; }
+.pvlane.caps, .pvlane.mus { height: 30px; }
+.pvclip { cursor: pointer; transition: box-shadow 0.12s; }
+.pvclip.movable { cursor: grab; }
+.pvclip:hover { box-shadow: inset 0 0 0 1px rgba(255,255,255,0.35); }
+.pvclip.on { outline: 2px solid #fff; outline-offset: -1px; z-index: 2; }
+.pvclip.lifted { z-index: 5; opacity: 0.85; box-shadow: 0 6px 18px rgba(0,0,0,0.6); }
+.pvclip.trimming { z-index: 3; outline: 2px solid var(--accent); }
+.pvclip small { position: absolute; top: 5px; right: 6px; font: 10px/1 var(--mono); color: rgba(255,255,255,0.75); text-shadow: 0 1px 2px #000; }
+.pvh { position: absolute; top: 0; bottom: 0; width: 8px; z-index: 3; cursor: ew-resize; }
+.pvh.l { left: 0; } .pvh.r { right: 0; }
+.pvh::after { content: ""; position: absolute; top: 25%; bottom: 25%; width: 3px; border-radius: 2px; background: #fff; opacity: 0; transition: opacity 0.12s; }
+.pvh.l::after { left: 2px; } .pvh.r::after { right: 2px; }
+.pvclip:hover .pvh::after, .pvclip.trimming .pvh::after { opacity: 0.9; }
+.pvsplitmark { position: absolute; left: 4px; top: 5px; width: 6px; height: 6px; border-radius: 50%; background: #fff; opacity: 0.7; }
+.pvghost { position: absolute; top: 2px; bottom: 2px; border: 2px dashed var(--accent); border-radius: 4px; pointer-events: none; z-index: 4; }
+.pvdrop { position: absolute; top: -2px; bottom: -2px; width: 3px; margin-left: -1px; background: var(--accent); border-radius: 2px; z-index: 6; box-shadow: 0 0 8px var(--accent); }
+.pvlane.caps .pvclip { top: 4px; bottom: 4px; }
+.pvlane.caps .pvclip em { font-weight: 500; font-size: 10px; }
+.pvclip.a-mus { background: repeating-linear-gradient(90deg, #1f3a35 0 3px, #24443e 3px 6px); }
+.pvplayhead { width: 2px; margin-left: -1px; pointer-events: none; z-index: 7; }
+.pvplayhead i { position: absolute; top: 0; left: -5px; width: 12px; height: 10px; background: inherit; clip-path: polygon(0 0, 100% 0, 50% 100%); }
+.pvhoverline { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255,255,255,0.25); pointer-events: none; z-index: 6; }
+.pvplayhead i { display: none; }
+/* timeline: transitions, captions, music */
+.pvtr { position: absolute; top: -9px; z-index: 6; width: 16px; height: 16px; margin-left: -8px; padding: 0; border: 1px solid #55555e; border-radius: 4px; background: #222227; color: #9a9aa3; font-size: 8px; line-height: 14px; text-align: center; cursor: pointer; opacity: 0.75; }
+.pvtr:hover, .pvtr.open { opacity: 1; border-color: #fff; color: #fff; }
+.pvtr.set { border-color: var(--accent); color: var(--accent); opacity: 1; }
+.pvlane.v1 { margin-top: 8px; }
+.pvtrmenu { position: absolute; top: 14px; z-index: 20; transform: translateX(-50%); display: flex; flex-direction: column; min-width: 190px; padding: 6px; background: #26262c; border: 1px solid #3a3a42; border-radius: 8px; box-shadow: 0 10px 30px rgba(0,0,0,0.55); }
+.pvtrmenu b { font-size: 11px; color: var(--pv-muted); font-weight: 600; padding: 4px 8px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+.pvtrmenu button { text-align: left; border: 0; background: transparent; color: var(--pv-text); font-size: 12.5px; padding: 6px 8px; border-radius: 5px; cursor: pointer; }
+.pvtrmenu button:hover { background: #33333a; }
+.pvtrmenu button.on { color: var(--accent); font-weight: 700; }
+.pvtrmenu small { color: var(--pv-muted); font-size: 10.5px; padding: 4px 8px 2px; }
+.pvclip.c-cap.edit { cursor: text; }
+.pvclip.c-cap.changed { background: #3d4a2a; --k: #c9e265; }
+.pvclip.c-cap.blank { opacity: 0.45; }
+.pvcapinput { position: absolute; top: 2px; bottom: 2px; z-index: 10; padding: 0 6px; border: 2px solid var(--accent); border-radius: 4px; background: #111; color: #fff; font-size: 11.5px; outline: none; }
+.pvwave { position: absolute; left: 0; top: 2px; }
+.pvwave .w0 { stroke: rgba(124, 214, 190, 0.18); stroke-width: 1.2; }
+.pvwave .w1 { stroke: rgba(124, 214, 190, 0.75); stroke-width: 1.2; }
+.pvlane.mus .pvclip em { position: absolute; left: 4px; bottom: 2px; background: rgba(0,0,0,0.45); border-radius: 3px; }
