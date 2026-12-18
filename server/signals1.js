@@ -54,6 +54,8 @@ import { assTime, assText, assColor, chunkWords, timeWords, emphasis, buildOverl
 const FONTS_DIR = "/System/Library/Fonts/Supplemental";
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const PY = path.join(ROOT, "tts-env", "bin", "python");
+// the app's own music (scripts/music.py MOODS)
+export const MUSIC_MOODS = ["upbeat", "news", "corporate", "calm", "cinematic", "tech", "lofi", "inspire"];
 // the app's workspace (WORKSPACE_DIR, as in index.js), for caches shared by all projects
 const WORKSPACE = process.env.WORKSPACE_DIR || path.join(ROOT, "workspace");
 
@@ -161,7 +163,7 @@ export const DEFAULT_LOOK = {
   closerBgColor: "",
   // Background music under the whole Short, quieter while someone talks.
   music: true,
-  musicMood: "auto", // auto (the style's) | upbeat | news | corporate | calm | file
+  musicMood: "auto", // auto (the style's) | one of MUSIC_MOODS (scripts/music.py) | file | lib
   musicFile: "", // your own track (assets/…), used when musicMood is "file"
   musicVolume: 0.35, // 0 … 1
   // final loudness of the Short in LUFS (YouTube plays at about -14); 0 = leave it as mixed
@@ -1287,7 +1289,7 @@ export function tidyShort(short = {}, total = Infinity) {
   look.music = look.music !== false;
   look.introCards = look.introCards !== false;
   look.outroCards = look.outroCards !== false;
-  if (!["none", "color", "pop"].includes(look.wordHighlight)) look.wordHighlight = "none";
+  if (!["none", "color", "pop", "bounce", "box", "karaoke"].includes(look.wordHighlight)) look.wordHighlight = "none";
   if (!/^#[0-9a-f]{6}$/i.test(look.highlightColor || "")) look.highlightColor = "#FFD400";
   look.captionWords = look.captionWords === true;
   if (!/^#[0-9a-f]{6}$/i.test(look.unsaidColor || "")) look.unsaidColor = "";
@@ -1300,7 +1302,7 @@ export function tidyShort(short = {}, total = Infinity) {
   look.captionFont = typeof look.captionFont === "string" ? look.captionFont.replace(/[,\n\r]/g, "").slice(0, 60) : "";
   if (!/^#[0-9a-f]{6}$/i.test(look.captionColor || "")) look.captionColor = "";
   if (!/^#[0-9a-f]{6}$/i.test(look.closerBgColor || "")) look.closerBgColor = "";
-  if (!["auto", "upbeat", "news", "corporate", "calm", "file", "lib"].includes(look.musicMood)) look.musicMood = "auto";
+  if (!["auto", ...MUSIC_MOODS, "file", "lib"].includes(look.musicMood)) look.musicMood = "auto";
   look.musicFile = assetRef(look.musicFile);
   look.musicVolume = Math.max(0, Math.min(1, Number.isFinite(Number(look.musicVolume)) ? Number(look.musicVolume) : 0.35));
   look.loudness = look.loudness === 0 || look.loudness === "off" ? 0 : num(look.loudness, -14, -24, -9);
@@ -3395,11 +3397,13 @@ async function musicTrack({ look, st, dir, work, seconds }) {
 }
 
 // The app's own music for one mood, for the Preview: 90 seconds made once and kept (the page loops it).
+// Kept per version of scripts/music.py, so a changed mood is made again.
 const previewMusicJobs = new Map();
 export async function previewMusic(root, mood) {
-  if (!["upbeat", "news", "corporate", "calm"].includes(mood)) throw Object.assign(new Error("Unknown music mood."), { status: 400 });
+  if (!MUSIC_MOODS.includes(mood)) throw Object.assign(new Error("Unknown music mood."), { status: 400 });
   const dir = path.join(path.dirname(root), "signals1-music-preview");
-  const out = path.join(dir, `${mood}.wav`);
+  const ver = Math.round(fs.statSync(path.join(ROOT, "scripts", "music.py")).mtimeMs / 1000).toString(36);
+  const out = path.join(dir, `${mood}-${ver}.wav`);
   if (fs.existsSync(out)) return out;
   if (!previewMusicJobs.has(mood)) {
     fs.mkdirSync(dir, { recursive: true });

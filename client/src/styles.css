@@ -2416,3 +2416,7 @@ img, video { max-width: 100%; }
 .capdemo.pvhl-bounce { animation: hlbounce 0.5s ease-out infinite alternate; }
 .capdemo.pvhl-karaoke { animation: hlfill 1.4s linear infinite; }
 .capdemo.pvhl-pop { animation: none; }
+.musicplay .on { border-color: var(--accent); color: var(--accent); }
+.audnote { grid-column: 2; font-size: 12px; line-height: 1.4; margin-top: -6px; }
+.audnote code { font-size: 11.5px; }
+@media (max-width: 640px) { .audnote { grid-column: 1; } }

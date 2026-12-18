@@ -542,15 +542,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   }
 
   // ---------- captions ----------
-  // The word being said can light up (look.wordHighlight: none | color | pop).
-  const hl = look.wordHighlight === "color" || look.wordHighlight === "pop" ? look.wordHighlight : "";
+  // The word being said can light up (look.wordHighlight: none | color | pop | bounce | box | karaoke).
+  const hl = ["color", "pop", "bounce", "box", "karaoke"].includes(look.wordHighlight) ? look.wordHighlight : "";
   const hlCol = col(/^#[0-9a-f]{6}$/i.test(look.highlightColor || "") ? look.highlightColor : "#FFD400");
   // words already said take the caption colour; words still to come can have their own
   const saidCol = col(capInk || "#FFFFFF");
   const unsaidCol = /^#[0-9a-f]{6}$/i.test(look.unsaidColor || "") ? col(look.unsaidColor) : saidCol;
   const oneWord = look.captionWords === true;
   // one word's text with its timing tags; a = the line's start, next = when the next word starts
-  const wordTags = (w, a, next, { appear = false, upper = false, box = false } = {}) => {
+  const wordTags = (w, a, next, { appear = false, upper = false, box = false, lead = "" } = {}) => {
     const s0 = Math.max(0, Math.round((w.start - a) * 1000));
     const e0 = Math.max(s0 + 40, Math.round((next - a) * 1000));
     let tags = "";
@@ -558,11 +558,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if (hl) {
       const said = box ? col(capText) : saidCol;
       const before = look.unsaidColor ? unsaidCol : said;
-      tags += `\\1c${before}\\t(${s0},${s0 + 1},\\1c${hlCol})\\t(${e0},${e0 + 1},\\1c${said})`;
-      if (hl === "pop" && !box) tags += `\\fscx100\\fscy100\\t(${s0},${s0 + 90},\\fscx114\\fscy114)\\t(${e0},${e0 + 90},\\fscx100\\fscy100)`;
+      if (hl === "karaoke") {
+        // the colour sweeps across the word as it is said, and stays
+        tags += `\\2c${before}\\1c${hlCol}\\kf${Math.max(4, Math.round((e0 - s0) / 10))}`;
+      } else if (hl === "box" && box) {
+        // boxed captions: the word's own piece of the box turns the highlight colour while it is said
+        const ink = col(lightBg(look.highlightColor || "#FFD400") ? "#141414" : "#FFFFFF");
+        const base = col(capBgColor);
+        tags += `\\3c${base}\\3a&H${capBgAlpha}&\\1c${before}\\t(${s0},${s0 + 1},\\3c${hlCol}\\3a&H00&\\1c${ink})\\t(${e0},${e0 + 1},\\3c${base}\\3a&H${capBgAlpha}&\\1c${said})`;
+      } else if (hl === "box" && !box) {
+        // a marker-pen block behind the word: a thick outline in the highlight colour, shown while it is said
+        const ink = col(lightBg(look.highlightColor || "#FFD400") ? "#141414" : "#FFFFFF");
+        tags += `\\bord${Math.max(3, Math.round(capSize * 0.16))}\\shad0\\3c${hlCol}\\3a&HFF&\\1c${before}\\t(${s0},${s0 + 1},\\3a&H00&\\1c${ink})\\t(${e0},${e0 + 1},\\3a&HFF&\\1c${said})`;
+      } else {
+        tags += `\\1c${before}\\t(${s0},${s0 + 1},\\1c${hlCol})\\t(${e0},${e0 + 1},\\1c${said})`;
+        if (hl === "pop" && !box) tags += `\\fscx100\\fscy100\\t(${s0},${s0 + 90},\\fscx114\\fscy114)\\t(${e0},${e0 + 90},\\fscx100\\fscy100)`;
+        if (hl === "bounce") tags += `\\fscx100\\fscy100\\t(${s0},${s0 + 80},\\fscx118\\fscy124)\\t(${s0 + 80},${s0 + 200},\\fscx100\\fscy100)`;
+      }
     }
     const t = assText(upper ? w.text.toUpperCase() : w.text);
-    return tags ? `{${tags}}${t}` : t;
+    return tags ? `{${tags}}${lead}${t}` : `${lead}${t}`;
   };
   function captionsFor(words, t1) {
     const lines = chunkWords(words, capMax);
@@ -581,14 +596,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         line.forEach((w, j) => {
           const e = j + 1 < line.length ? line[j + 1].start : b;
           if (e - w.start < 0.06) return;
-          const ink = hl ? `\\1c${hlCol}` : "";
-          const pop = hl === "pop" || capVariant === "kinetic" ? "\\fscx80\\fscy80\\t(0,90,\\fscx100\\fscy100)" : "";
+          const ink = hl === "box" && sty === "CapBox" ? `\\3c${hlCol}\\3a&H00&\\1c${col(lightBg(look.highlightColor || "#FFD400") ? "#141414" : "#FFFFFF")}` : hl === "box" ? `\\bord${Math.max(3, Math.round(capSize * 0.16))}\\shad0\\3c${hlCol}\\1c${col(lightBg(look.highlightColor || "#FFD400") ? "#141414" : "#FFFFFF")}` : hl ? `\\1c${hlCol}` : "";
+          const pop = hl === "bounce" ? "\\fscx80\\fscy80\\t(0,80,\\fscx115\\fscy122)\\t(80,200,\\fscx100\\fscy100)" : hl === "pop" || capVariant === "kinetic" ? "\\fscx80\\fscy80\\t(0,90,\\fscx100\\fscy100)" : "";
           add(1, w.start, e, sty, `{${pos}${ink}${pop}}${assText(capVariant === "kinetic" ? w.text.toUpperCase() : w.text)}`);
         });
         continue;
       }
       // the words, each lit up while it is said (the last one until the line goes)
-      const timed = (opts) => line.map((w, j) => wordTags(w, a, j + 1 < line.length ? line[j + 1].start : b, opts)).join(" ");
+      const timed = (opts) => line.map((w, j) => wordTags(w, a, j + 1 < line.length ? line[j + 1].start : b, { ...opts, lead: j ? " " : "" })).join("");
       if (capVariant === "bold") {
         const big = Math.round(capSize * 1.32);
         const txt = hl ? timed() : line.map((w, j) => (j === k ? `{\\fs${big}}${assText(w.text)}{\\fs${capSize}}` : assText(w.text))).join(" ");

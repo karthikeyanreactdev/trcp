@@ -2192,11 +2192,6 @@ function FocusPicker({ t, frameUrl, focus, onPick, onClose }) {
 }
 
 // "fassounds-advertising-promo-music-412207.mp3" → "Advertising promo music"
-const trackName = (f) => {
-  const w = f.replace(/\.[^.]+$/, "").split("-").filter((x) => !/^\d+$/.test(x));
-  const t = w.slice(1).join(" ") || w.join(" ");
-  return t.charAt(0).toUpperCase() + t.slice(1);
-};
 
 // v3: the user's Bold / Fresh / Insightful lines. Each is found in the subtitles (its seconds
 // come from there); they play first, Bold then Fresh then Insightful, up to the set seconds,
@@ -2405,7 +2400,16 @@ function QuoteLines({ onPlaced, short, setShort, upload, assetUrl, projectId, pl
   );
 }
 
-const MOODS = { upbeat: "Upbeat (light beat)", news: "Newsroom pulse", corporate: "Corporate (soft piano)", calm: "Calm (no drums)" };
+const MOODS = {
+  upbeat: "Upbeat (bright, four-on-the-floor)",
+  news: "Newsroom pulse (stabs and a ticking clock)",
+  corporate: "Corporate (piano arpeggios)",
+  calm: "Calm (warm pad and bells, no drums)",
+  cinematic: "Cinematic (dark strings, deep booms)",
+  tech: "Tech (fast sequence, pumping)",
+  lofi: "Lo-fi (mellow keys, laid back)",
+  inspire: "Inspiring (rising piano)",
+};
 const LOGO_ANIMS = [["auto", "Style's own"], ["wipe", "Line wipe"], ["pop", "Pop"], ["slide", "Slide in"], ["rise", "Rise"], ["fade", "Fade"]];
 const KIND_COLOR = { bold: "#F97316", fresh: "#22C55E", insightful: "#0EA5E9" };
 const BLOCK_NAME = { opener: "Opener", card: "Card", speakers: "Speakers card", line: "Line", clip: "Clip", closer: "Closer" };
@@ -2552,6 +2556,37 @@ const SCREEN = { "9:16": "9 / 16", "4:5": "4 / 5", "1:1": "1 / 1", "16:9": "16 /
 // plays them in order (clips and lines from the video, cards as slides, with the flag, name strap
 // and captions drawn over), the chosen piece and checks on the right, and a timeline below with a
 // track each for video, graphics, captions and music. The finished render draws the real graphics.
+// Play / stop the chosen background track here, at the Volume setting
+function MusicPlay({ src, volume }) {
+  const ref = useRef(null);
+  const [on, setOn] = useState(false);
+  const [wait, setWait] = useState(false);
+  useEffect(() => {
+    if (ref.current) ref.current.volume = Math.max(0, Math.min(1, volume));
+  }, [volume, src]);
+  useEffect(() => () => ref.current?.pause(), []);
+  useEffect(() => {
+    setOn(false);
+    ref.current?.pause();
+  }, [src]);
+  if (!src) return null;
+  const toggle = () => {
+    const a = ref.current;
+    if (!a) return;
+    if (on) return a.pause();
+    setWait(true);
+    a.play().catch(() => setWait(false));
+  };
+  return (
+    <span className="musicplay">
+      <audio ref={ref} src={src} preload="none" loop onPlaying={() => (setOn(true), setWait(false))} onPause={() => setOn(false)} onError={() => (setOn(false), setWait(false))} />
+      <button type="button" className={`ghost sm${on ? " on" : ""}`} onClick={toggle} aria-label={on ? "Stop the music" : "Play the music"}>
+        <Icon name={on ? "pause" : "play"} size={14} /> {wait ? "Loading…" : on ? "Stop" : "Play"}
+      </button>
+    </span>
+  );
+}
+
 // The same "next step" button at the foot of every step
 function NextStep({ step, what, onClick }) {
   return (
@@ -3534,7 +3569,7 @@ function Graphics({ id, p, canMake, short, setShort, look, setLook, upload, asse
               <select value={look.musicMood === "lib" ? `lib:${look.musicLib}` : look.musicMood || "auto"} onChange={(e) => { const v = e.target.value; setShort({ ...short, look: { ...look, musicMood: v.startsWith("lib:") ? "lib" : v, ...(v.startsWith("lib:") ? { musicLib: v.slice(4) } : {}) } }); }}>
                 {library.length > 0 && (
                   <optgroup label="Music library">
-                    {library.map((f) => <option key={f} value={`lib:${f}`}>{trackName(f)}</option>)}
+                    {library.map((f) => <option key={f} value={`lib:${f}`}>{f.replace(/\.[^.]+$/, "")}</option>)}
                   </optgroup>
                 )}
                 <optgroup label="Made by the app">
@@ -3543,8 +3578,14 @@ function Graphics({ id, p, canMake, short, setShort, look, setLook, upload, asse
                 </optgroup>
                 <option value="file">My own music file</option>
               </select>
-              {look.musicMood === "lib" && look.musicLib && <audio src={`/music-library/${encodeURIComponent(look.musicLib)}`} controls preload="none" />}
+              <MusicPlay src={look.musicMood === "lib" ? (look.musicLib ? `/music-library/${encodeURIComponent(look.musicLib)}` : "") : look.musicMood === "file" ? (look.musicFile ? assetUrl(look.musicFile) : "") : `/api/signals1-music-preview/${!look.musicMood || look.musicMood === "auto" ? st?.music || "news" : look.musicMood}`} volume={look.musicVolume ?? 0.35} />
             </span>
+            {library.length === 0 && (
+              <>
+                <span className="audlab" />
+                <small className="muted audnote">No tracks in the music library yet: put MP3 / M4A / WAV files in <code>workspace/music-library</code> and they appear here, or pick “My own music file”.</small>
+              </>
+            )}
             {look.musicMood === "file" && (
               <>
                 <span className="audlab">Music file</span>

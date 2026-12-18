@@ -1,10 +1,14 @@
 """Makes a mild background music bed of any length, so a Short never needs licensed music.
 
 Moods:
-  upbeat     - 118 BPM, light four-on-the-floor, shaker, bright plucked chords, bass
-  news       - 122 BPM, pulsing synth eighths, ticking hats, minor chords (newsroom bed)
-  corporate  - 108 BPM, piano-like arpeggios, soft pad, light claps
-  calm       - 84 BPM, warm pad and soft plucks, no drums (documentary)
+  upbeat     - 118 BPM, four-on-the-floor, bright plucked chords, bouncing bass
+  news       - 122 BPM, minor chord stabs, a ticking clock, pulsing bass (newsroom bed)
+  corporate  - 104 BPM, piano arpeggios, soft pad, light claps
+  calm       - 76 BPM, warm pad and bells, no drums (documentary)
+  cinematic  - 68 BPM, dark swelling strings and pad, deep booms
+  tech       - 126 BPM, 16th-note sequence, pumping pad, crisp hats
+  lofi       - 78 BPM, swung mellow keys, laid-back drums, tape crackle
+  inspire    - 96 BPM, rising piano chords and bells, soft beat
 
 Input (stdin JSON): {"mood", "seconds", "out", "seed"}. Writes a 48 kHz stereo WAV with
 fades at both ends. Levels are kept low; the render mixes it under the speech.
@@ -103,16 +107,72 @@ def lowpass(x, cut):
 
 
 MOODS = {
-    # bpm, chords (midi roots + quality), instrument settings
-    "upbeat": {"bpm": 118, "prog": [(60, "maj"), (67, "maj"), (69, "min"), (65, "maj")], "drums": "four", "lead": "pluck", "bass": "eighths"},
-    "news": {"bpm": 122, "prog": [(57, "min"), (53, "maj"), (60, "maj"), (55, "maj")], "drums": "tick", "lead": "pulse", "bass": "pulse"},
-    "corporate": {"bpm": 108, "prog": [(62, "maj"), (69, "maj"), (71, "min"), (67, "maj")], "drums": "claps", "lead": "arp", "bass": "roots"},
-    "calm": {"bpm": 84, "prog": [(57, "min"), (65, "maj"), (60, "maj"), (67, "maj")], "drums": "none", "lead": "soft", "bass": "roots"},
+    # bpm, chords (midi roots + quality), and the parts that give each mood its own sound
+    "upbeat": {"bpm": 118, "prog": [(60, "maj"), (67, "maj"), (69, "min"), (65, "maj")], "pad": ("saw", 1800, 0.04), "lead": "pluck", "bass": "eighths", "drums": "four"},
+    "news": {"bpm": 122, "prog": [(57, "min"), (53, "maj"), (60, "maj"), (55, "maj")], "pad": ("saw", 900, 0.05), "lead": "stabs", "bass": "pulse", "drums": "news"},
+    "corporate": {"bpm": 104, "prog": [(62, "maj"), (69, "maj"), (71, "min"), (67, "maj")], "pad": ("tri", 2400, 0.035), "lead": "piano", "bass": "roots", "drums": "claps"},
+    "calm": {"bpm": 76, "prog": [(57, "min"), (65, "maj"), (60, "maj"), (67, "maj")], "pad": ("tri", 1200, 0.07), "lead": "bells", "bass": "long", "drums": "none"},
+    "cinematic": {"bpm": 68, "prog": [(50, "min"), (46, "maj"), (53, "maj"), (48, "maj")], "pad": ("saw", 700, 0.09), "lead": "strings", "bass": "long", "drums": "boom"},
+    "tech": {"bpm": 126, "prog": [(57, "min"), (57, "min"), (53, "maj"), (55, "maj")], "pad": ("square", 1500, 0.035), "lead": "seq16", "bass": "offbeat", "drums": "tech"},
+    "lofi": {"bpm": 78, "prog": [(62, "min7"), (55, "maj7"), (60, "maj7"), (57, "min7")], "pad": ("tri", 1000, 0.04), "lead": "keys", "bass": "roots", "drums": "lofi", "swing": 0.16, "crackle": True},
+    "inspire": {"bpm": 96, "prog": [(60, "maj"), (67, "maj"), (69, "min"), (65, "maj")], "pad": ("saw", 2200, 0.04), "lead": "rising", "bass": "eighths", "drums": "soft"},
 }
 
 
 def chord(root, q):
-    return [root, root + (4 if q == "maj" else 3), root + 7]
+    third = 4 if q.startswith("maj") else 3
+    out = [root, root + third, root + 7]
+    if q == "maj7":
+        out.append(root + 11)
+    elif q == "min7":
+        out.append(root + 10)
+    return out
+
+
+def square(freq, dur):
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    out = np.zeros(n)
+    for h in range(1, 10, 2):
+        out += np.sin(2 * np.pi * freq * h * t) / h
+    return out * 0.7
+
+
+def piano(freq, dur):
+    """a struck string: bright at first, the upper harmonics dying sooner"""
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    out = np.zeros(n)
+    for h, a in ((1, 1.0), (2, 0.5), (3, 0.25), (4, 0.12), (5, 0.06)):
+        out += a * np.sin(2 * np.pi * freq * h * t * (1 + 0.0004 * h)) * np.exp(-t * (2.2 + h * 1.6))
+    return out * 0.8
+
+
+def bell(freq, dur):
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    return (np.sin(2 * np.pi * freq * t) + 0.4 * np.sin(2 * np.pi * freq * 2.76 * t) * np.exp(-t * 3) + 0.2 * np.sin(2 * np.pi * freq * 5.4 * t) * np.exp(-t * 6)) * np.exp(-t * 1.6)
+
+
+def snare(rng, tone_hz=190):
+    n = int(0.22 * SR)
+    t = np.arange(n) / SR
+    noise = lowpass(rng.standard_normal(n), 5000) * np.exp(-t * 18)
+    body = np.sin(2 * np.pi * tone_hz * t) * np.exp(-t * 30)
+    return (noise * 0.5 + body * 0.4) * 0.6
+
+
+def tick():
+    n = int(0.03 * SR)
+    t = np.arange(n) / SR
+    return np.sin(2 * np.pi * 2400 * t) * np.exp(-t * 160)
+
+
+def boom():
+    n = int(1.6 * SR)
+    t = np.arange(n) / SR
+    f = 38 + 50 * np.exp(-t * 6)
+    return np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t * 2.2)
 
 
 def make(mood, seconds, seed=7):
@@ -124,82 +184,142 @@ def make(mood, seconds, seed=7):
     buf = np.zeros((2, int(total * SR)))
     pad = np.zeros((2, buf.shape[1]))
     k = kick(rng)
+    sn = snare(rng)
+    swing = cfg.get("swing", 0.0)
+    sw = lambda i8: (beat / 2) * swing if i8 % 2 else 0.0  # late off-beat eighths (lo-fi)
     bars = int(np.ceil(total / bar))
+    pkind, pcut, plvl = cfg["pad"]
     for b in range(bars):
         t0 = b * bar
         root, q = cfg["prog"][b % len(cfg["prog"])]
         notes = chord(root, q)
         intro = b == 0  # first bar: no drums, eases in
-        # ---- pad: the whole bar, soft
+        # ---- pad: the whole bar
         for m in notes:
-            x = tone(midi(m - 12), bar + 0.3, "saw", 0.45) * env(int((bar + 0.3) * SR), a=0.4, d=0.3, s=0.7, r=0.4)
-            add(pad, x * 0.05, t0, pan=(m % 3 - 1) * 0.3)
+            src = square(midi(m - 12), bar + 0.4) if pkind == "square" else tone(midi(m - 12), bar + 0.4, pkind, 0.5)
+            atk = 0.9 if cfg["lead"] in ("strings",) else 0.4
+            add(pad, src * env(len(src), a=atk, d=0.3, s=0.75, r=0.5) * plvl, t0, pan=(m % 3 - 1) * 0.35)
         # ---- bass
-        bass_root = midi(root - 24)
+        br = midi(root - 24)
         if cfg["bass"] == "eighths":
             for i in range(8):
-                x = tone(bass_root, beat / 2, "tri") * env(int(beat / 2 * SR), a=0.004, d=0.15, s=0.3, r=0.04)
-                add(buf, x * 0.16, t0 + i * beat / 2)
+                x = tone(br, beat / 2, "tri") * env(int(beat / 2 * SR), a=0.004, d=0.15, s=0.3, r=0.04)
+                add(buf, x * 0.16, t0 + i * beat / 2 + sw(i))
         elif cfg["bass"] == "pulse":
             for i in range(8):
-                x = tone(bass_root, beat / 2, "saw", 0.35) * env(int(beat / 2 * SR), a=0.003, d=0.12, s=0.2, r=0.03)
+                x = tone(br, beat / 2, "saw", 0.35) * env(int(beat / 2 * SR), a=0.003, d=0.12, s=0.2, r=0.03)
                 add(buf, x * 0.12, t0 + i * beat / 2)
+        elif cfg["bass"] == "offbeat":
+            for i in range(4):
+                x = square(br, beat / 2) * env(int(beat / 2 * SR), a=0.003, d=0.1, s=0.4, r=0.03)
+                add(buf, lowpass(x, 600) * 0.2, t0 + i * beat + beat / 2)
+        elif cfg["bass"] == "long":
+            x = tone(br, bar, "sine") * env(int(bar * SR), a=0.3, d=0.5, s=0.7, r=0.4)
+            add(buf, x * 0.18, t0)
         else:
             for i in (0, 2):
-                x = tone(bass_root, beat * 2, "sine") * env(int(beat * 2 * SR), a=0.01, d=0.5, s=0.5, r=0.2)
-                add(buf, x * 0.2, t0 + i * beat)
-        # ---- lead / texture
-        if cfg["lead"] == "pluck":
-            pattern = [0, 1.5, 2, 3, 3.5]
-            for j, p in enumerate(pattern):
+                x = tone(br, beat * 2, "sine") * env(int(beat * 2 * SR), a=0.01, d=0.5, s=0.5, r=0.2)
+                add(buf, x * 0.2, t0 + i * beat + sw(i * 2))
+        # ---- lead: what each mood is recognised by
+        lead = cfg["lead"]
+        if lead == "pluck":
+            for j, p in enumerate([0, 1.5, 2, 3, 3.5]):
                 m = notes[j % 3] + 12
                 x = tone(midi(m), 0.4, "saw", 0.6) * env(int(0.4 * SR), a=0.002, d=0.25, s=0.0, r=0.05)
-                add(buf, x * 0.07, t0 + p * beat, pan=0.25 if j % 2 else -0.25)
-        elif cfg["lead"] == "pulse":
-            for i in range(8):
-                m = notes[i % 3] + 12
-                x = tone(midi(m), beat / 2, "saw", 0.5) * env(int(beat / 2 * SR), a=0.003, d=0.1, s=0.25, r=0.03)
-                add(buf, x * 0.05, t0 + i * beat / 2, pan=0.3 if i % 2 else -0.3)
-        elif cfg["lead"] == "arp":
-            seq = [0, 1, 2, 1, 0, 1, 2, 1]
+                add(buf, x * 0.08, t0 + p * beat, pan=0.25 if j % 2 else -0.25)
+        elif lead == "stabs":
+            # short minor-chord stabs on an urgent off-beat pattern
+            for p in (0, 0.75, 1.5, 2.5, 3.25):
+                for m in notes:
+                    x = tone(midi(m + 12), 0.18, "saw", 0.7) * env(int(0.18 * SR), a=0.002, d=0.12, s=0.0, r=0.03)
+                    add(buf, x * 0.045, t0 + p * beat, pan=-0.2)
+        elif lead == "piano":
+            for i, si in enumerate([0, 1, 2, 1, 0, 2, 1, 2]):
+                m = notes[si] + 12
+                add(buf, piano(midi(m), 1.2) * 0.09, t0 + i * beat / 2, pan=-0.2 + 0.4 * (i % 2))
+        elif lead == "bells":
+            for i, si in enumerate([2, 0, 1, 0]):
+                m = notes[si] + 24
+                add(buf, bell(midi(m), 2.0) * 0.05, t0 + i * beat, pan=-0.3 + 0.2 * i)
+        elif lead == "strings":
+            # a slow melody line over the pad, swelling in
+            m = notes[(b // 1) % 3] + 12
+            x = tone(midi(m), bar, "saw", 0.4) * env(int(bar * SR), a=1.2, d=0.4, s=0.8, r=0.6)
+            add(buf, lowpass(x, 2200) * 0.09, t0, pan=0.2)
+        elif lead == "seq16":
+            seq = [0, 2, 1, 2, 0, 2, 1, 2, 0, 2, 1, 2, 0, 1, 2, 1]
             for i, si in enumerate(seq):
-                m = notes[si] + 12
-                x = (tone(midi(m), 0.5, "sine") + 0.3 * tone(midi(m) * 2, 0.5, "sine")) * env(int(0.5 * SR), a=0.003, d=0.35, s=0.0, r=0.1)
-                add(buf, x * 0.07, t0 + i * beat / 2, pan=-0.2 + 0.4 * (i % 2))
-        else:  # soft
-            for i, si in enumerate([0, 2, 1, 2]):
-                m = notes[si] + 12
-                x = tone(midi(m), 1.0, "sine") * env(int(1.0 * SR), a=0.02, d=0.8, s=0.0, r=0.2)
-                add(buf, x * 0.06, t0 + i * beat, pan=-0.3 + 0.2 * i)
+                m = notes[si] + 12 + (12 if i in (6, 14) else 0)
+                x = square(midi(m), beat / 4) * env(int(beat / 4 * SR), a=0.002, d=0.08, s=0.0, r=0.02)
+                add(buf, lowpass(x, 3000) * 0.05, t0 + i * beat / 4, pan=0.3 if i % 2 else -0.3)
+        elif lead == "keys":
+            # mellow electric-piano chords with a slow wobble
+            for p in (0, 1.5, 2.5):
+                for m in notes:
+                    x = tone(midi(m), 1.0, "sine") * env(int(1.0 * SR), a=0.01, d=0.8, s=0.2, r=0.2)
+                    tt = np.arange(len(x)) / SR
+                    x = x * (1 + 0.25 * np.sin(2 * np.pi * 5 * tt))
+                    add(buf, x * 0.035, t0 + p * beat + sw(int(p * 2)), pan=-0.15)
+        elif lead == "rising":
+            # piano chords every beat, the top note climbing through the bar
+            for i in range(4):
+                for m in notes:
+                    add(buf, piano(midi(m), 1.0) * 0.04, t0 + i * beat)
+                add(buf, bell(midi(notes[i % 3] + 24 + (2 if i == 3 else 0)), 1.2) * 0.04, t0 + i * beat + beat / 2, pan=0.3)
         # ---- drums
-        if intro or cfg["drums"] == "none":
+        dr = cfg["drums"]
+        if intro or dr == "none":
             continue
         for i in range(4):
             tb = t0 + i * beat
-            if cfg["drums"] in ("four", "tick"):
-                add(buf, k * (0.32 if cfg["drums"] == "four" else 0.22), tb)
-            if cfg["drums"] == "claps" and i in (0, 2):
-                add(buf, k * 0.22, tb)
-            if cfg["drums"] == "claps" and i in (1, 3):
-                add(buf, clap(rng), tb, pan=0.1)
-            # hats / shaker on off-beats and sixteenths
-            for s16 in range(4):
-                if cfg["drums"] == "four":
-                    lvl = 0.05 if s16 == 2 else 0.018
-                elif cfg["drums"] == "tick":
-                    lvl = 0.035 if s16 % 2 == 0 else 0.015
+            if dr == "four":
+                add(buf, k * 0.32, tb)
+                add(buf, hat(rng, 70) * 0.12, tb + beat / 2, pan=0.35)
+            elif dr == "news":
+                if i in (0, 2):
+                    add(buf, k * 0.28, tb)
+                add(buf, tick() * 0.05, tb, pan=0.4)  # the clock
+                add(buf, tick() * 0.025, tb + beat / 2, pan=0.4)
+            elif dr == "claps":
+                if i in (0, 2):
+                    add(buf, k * 0.22, tb)
                 else:
-                    lvl = 0.02 if s16 == 2 else 0.0
-                if lvl:
-                    add(buf, hat(rng, 70 if s16 == 2 else 110) * lvl * 6, tb + s16 * beat / 4, pan=0.35)
-    # soften the pad and the whole mix, then a gentle stereo widening via the pad
-    pad[0] = lowpass(pad[0], 1800)
-    pad[1] = lowpass(pad[1], 1800)
+                    add(buf, clap(rng) * 0.45, tb, pan=0.1)
+            elif dr == "boom":
+                if i == 0 and b % 2 == 0:
+                    add(buf, boom() * 0.45, tb)
+            elif dr == "tech":
+                add(buf, k * 0.3, tb)
+                if i in (1, 3):
+                    add(buf, clap(rng) * 0.8, tb)
+                for s16 in range(4):
+                    add(buf, hat(rng, 140) * (0.07 if s16 % 2 else 0.035), tb + s16 * beat / 4, pan=0.3)
+            elif dr == "lofi":
+                if i in (0, 2):
+                    add(buf, lowpass(k, 900) * 0.3, tb + (beat * 0.04 if i == 2 else 0))
+                else:
+                    add(buf, lowpass(sn, 3000) * 0.5, tb + beat * 0.03)
+                add(buf, lowpass(hat(rng, 50), 4000) * 0.06, tb + beat / 2 + sw(1), pan=0.3)
+            elif dr == "soft":
+                if i == 0:
+                    add(buf, k * 0.22, tb)
+                if i == 2:
+                    add(buf, lowpass(sn, 4000) * 0.35, tb)
+    # tape crackle under lo-fi
+    if cfg.get("crackle"):
+        n = buf.shape[1]
+        dots = rng.random(n) < 0.0006
+        buf += np.vstack([dots * rng.standard_normal(n) * 0.05] * 2) + np.vstack([lowpass(rng.standard_normal(n), 2500) * 0.004] * 2)
+    pad[0] = lowpass(pad[0], pcut)
+    pad[1] = lowpass(pad[1], pcut)
+    # a pumping pad for tech (ducks on every beat)
+    if cfg["drums"] == "tech":
+        t = np.arange(pad.shape[1]) / SR
+        pad *= 0.35 + 0.65 * np.clip(((t % beat) / beat) * 2.2, 0, 1)
     mix = buf + pad
     mix[0] = lowpass(mix[0], 9000)
     mix[1] = lowpass(mix[1], 9000)
     mix = mix[:, : int(seconds * SR)]
-    # fades
     n = mix.shape[1]
     fi, fo = min(n, int(1.0 * SR)), min(n, int(2.0 * SR))
     mix[:, :fi] *= np.linspace(0, 1, fi)

@@ -35,7 +35,7 @@ test("beats.py finds the tempo and beat of a made music bed", () => {
   const make = spawnSync(py, [path.join(ROOT, "scripts", "music.py")], { input: JSON.stringify({ mood: "corporate", seconds: 30, out: wav }) });
   assert.equal(make.status, 0, String(make.stderr));
   const r = JSON.parse(spawnSync(py, [path.join(ROOT, "scripts", "beats.py")], { input: JSON.stringify({ file: wav }) }).stdout);
-  assert.ok(Math.abs(r.bpm - 108) < 0.3, JSON.stringify(r));
+  assert.ok(Math.abs(r.bpm - 104) < 0.3, JSON.stringify(r)); // corporate is made at 104 BPM
   const d = Math.min(r.phase % r.period, r.period - (r.phase % r.period)); // the bed's beats start at 0
   assert.ok(d < 0.035, `phase ${r.phase}`);
   fs.rmSync(dir, { recursive: true, force: true });
