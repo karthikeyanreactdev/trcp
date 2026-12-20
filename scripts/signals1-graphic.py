@@ -1020,6 +1020,47 @@ TEMPLATES = {"slide": sc_slide, "live": sc_live, "session": sc_session, "hero": 
              "counter": sc_counter, "speed": sc_speed, "features": sc_features}
 
 
+# ---------- HyperFrames slides ----------
+# A slide rendered ahead by HyperFrames (server/signals1-hyperframes.js) comes as "_hf": a video of
+# the whole slide at the canvas's size, starting at the slide's start. Its frames are read in order
+# (the frames here are drawn in order too) and used in place of drawing the slide.
+class HFClip:
+    def __init__(self, path, fps):
+        self.path, self.fps, self.idx, self.last, self.proc, self.size = path, fps, -1, None, None, None
+
+    def _open(self):
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", self.path], capture_output=True, text=True, check=True).stdout
+        w, h = (int(v) for v in out.strip().split(",")[:2]); self.size = (w, h)
+        self.proc = subprocess.Popen(["ffmpeg", "-v", "error", "-i", self.path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+
+    def frame(self, t):
+        """The clip's frame at t seconds into the slide (its last one past its end), at the canvas's size."""
+        if self.proc is None: self._open()
+        want = max(0, int(round(t * self.fps)))
+        n = self.size[0] * self.size[1] * 3
+        while self.idx < want and self.proc.stdout:
+            buf = self.proc.stdout.read(n)
+            if len(buf) < n: self.proc.stdout.close(); self.proc.stdout = None; break
+            self.last = Image.frombytes("RGB", self.size, buf); self.idx += 1
+        if self.last is None: return None
+        return self.last if self.last.size == (G.w, G.h) else self.last.resize((G.w, G.h), Image.LANCZOS)
+
+
+_hf = {}
+FPS = [30]
+
+
+def hf_frame(sc, t):
+    path = sc.get("_hf")
+    if not path or not os.path.exists(path): return None
+    if path not in _hf: _hf[path] = HFClip(path, FPS[0])
+    try:
+        im = _hf[path].frame(t - sc["start"])
+    except Exception as e:  # a clip that cannot be read: drawn by Pillow from here on
+        print(f"HyperFrames clip not read ({e}); slide drawn as before", file=sys.stderr, flush=True); sc.pop("_hf", None); return None
+    return im.copy() if im is not None else None
+
+
 # ---------- frames ----------
 def scene_frame(t, scenes, strap=True):
     img = BASE.copy(); d = ImageDraw.Draw(img)
@@ -1028,7 +1069,9 @@ def scene_frame(t, scenes, strap=True):
             bg = BASE
             if sc.get("type") == "slide":
                 bg = _slide_bg(sc.get("_i", 0), G.w, G.h); img = bg.copy(); d = ImageDraw.Draw(img)
-            TEMPLATES.get(sc.get("type"), sc_hero)(d, t, sc)
+            hf = hf_frame(sc, t) if sc.get("_hf") else None
+            if hf is not None: img = hf; d = ImageDraw.Draw(img)
+            else: TEMPLATES.get(sc.get("type"), sc_hero)(d, t, sc)
             if strap: name_strap(d, t, sc)
             fo = clamp((t - (sc["end"] - 0.35)) / 0.35) if i < len(scenes) - 1 else 0
             fi = 1 - clamp((t - sc["start"]) / 0.25) if i > 0 else 0
@@ -1193,6 +1236,7 @@ def main():
     job = json.load(sys.stdin)
     if job.get("mode") == "bookend": return bookend_main(job)
     fps = int(job.get("fps", 30)); dur = float(job["duration"]); mode = job.get("mode", "full"); half = mode == "half"
+    FPS[0] = fps
     job["scenes"] = sorted(job.get("scenes") or [], key=lambda s: s["start"])
     LOGOS.update({k: v for k, v in (job.get("logos") or {}).items() if v and os.path.exists(v)})
     STRAPS[:] = sorted(job.get("straps") or [], key=lambda x: x["t0"])

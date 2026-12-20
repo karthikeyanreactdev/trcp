@@ -19,6 +19,7 @@ import { rosterLine, dateline, toRoster, saveHeadshot } from "./signals1-events.
 import { concatSession, concatBin } from "./signals1-concat.js";
 import { parseJsonText, num as numIn } from "./safe.js";
 import { normalizeFile } from "./loudness.js";
+import { renderHfSlides, hyperframesInstalled } from "./signals1-hyperframes.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PY = path.join(ROOT, "tts-env", "bin", "python");
@@ -388,7 +389,7 @@ export function graphicView(p, dir) {
       items: shortClips(p).map((x, i) => ({ id: x.id, n: i + 1, start: Number(x.start), end: Number(x.end), length: +(x.parts?.length >= 2 ? x.parts.reduce((a, q) => a + q.end - q.start, 0) : x.end - x.start).toFixed(1), speaker: String(x.speaker || "").split(",")[0], note: x.note || x.text || "", on: !(g.clipsOff || []).includes(x.id) })),
       shorts: madeShorts(p, dir).map((r) => ({ id: r.id, title: r.title || "Short", duration: r.duration, aspect: r.aspect, createdAt: r.createdAt })), shortId: pickedShort(p, dir, g)?.id || "",
       url: src.kind === "short" ? `/signals1-files/${p.id}/${src.short.file}` : src.kind === "clips" && fs.existsSync(path.join(gdir(dir), srcFile)) ? `/signals1-files/${p.id}/graphic/${srcFile}` : "" },
-    show: tidyShow(g.show), bookends: tidyBookends(g.bookends), bookendText: bookendView(p, dir, g), stale: staleScenes(g, src), aspect: g.aspect === "16:9" ? "16:9" : "9:16" };
+    show: tidyShow(g.show), hyperframes: hyperframesInstalled(), bookends: tidyBookends(g.bookends), bookendText: bookendView(p, dir, g), stale: staleScenes(g, src), aspect: g.aspect === "16:9" ? "16:9" : "9:16" };
 }
 export function setGraphic(p, dir, { scenes, layout, pip, cut, fx, source, shortId, bookends, clipsOff, show, aspect }) {
   const g = loadGraphic(dir);
@@ -476,7 +477,8 @@ function tidyBeats(raw) {
 // What is shown: the speakers card (the intro's photos and names; off unless switched on) and
 // the name straps (on unless switched off).
 export function tidyShow(v = {}) {
-  return { speakers: v.speakers === true, straps: v.straps !== false };
+  // hyperframes: quote slides rendered by HyperFrames (a trial; server/signals1-hyperframes.js)
+  return { speakers: v.speakers === true, straps: v.straps !== false, hyperframes: v.hyperframes === true };
 }
 function forRenderer(s, dir, photos, show = tidyShow()) {
   const inside = (t) => (t == null ? undefined : Math.max(s.start + 0.3, Math.min(s.end - 0.8, t)));
@@ -901,15 +903,21 @@ export async function renderGraphic(p, dir, { layout = "split", preview = false 
   onStop(() => [out, tmp].forEach((f) => fs.rmSync(f, { force: true })));
 
   const photos = await speakerPhotos(p, dir, g.scenes);
-  update({ step: `Drawing ${g.scenes.length} scenes${preview ? " (quick preview)" : ""}…`, progress: 0.02 });
-  await runPython(
-    {
-      out: tmp, duration: total, fps, ...fr.job,
-      captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g), avoid: avoidBox(g, layout),
-      crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
-    },
-    update, 0.02, 0.85
-  );
+  const job = {
+    out: tmp, duration: total, fps, ...fr.job,
+    captions: p.graphicSource?.kind === "short" ? [] : captionChunks(p.srtText), logos: logosOf(p, dir), scenes: drawnScenes(g).map((s) => forRenderer(s, dir, photos, tidyShow(g.show))), straps: await strapsFor(p, dir, g), avoid: avoidBox(g, layout),
+    crf: preview ? 28 : 18, preset: preview ? "ultrafast" : "medium",
+  };
+  let drawFrom = 0.02;
+  if (tidyShow(g.show).hyperframes) {
+    const hf = await renderHfSlides(job, path.join(gdir(dir), "hf-cache"), update, { from: 0.02, to: 0.3 });
+    if (hf.rendered + hf.cached + hf.failed) update({ log: `HyperFrames: ${hf.rendered} quote slide(s) rendered in ${hf.seconds} s, ${hf.cached} from cache, ${hf.failed} failed` });
+    drawFrom = 0.3;
+  }
+  update({ step: `Drawing ${g.scenes.length} scenes${preview ? " (quick preview)" : ""}…`, progress: drawFrom });
+  const drawStart = Date.now();
+  await runPython(job, update, drawFrom, 0.85);
+  update({ log: `Scenes drawn in ${((Date.now() - drawStart) / 1000).toFixed(1)} s` });
 
   update({ step: `Putting it together: ${LAYOUTS[layout].toLowerCase()}…`, progress: 0.87 });
   const audio = info.hasAudio ? ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"] : [];

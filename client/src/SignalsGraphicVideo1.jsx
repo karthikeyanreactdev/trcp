@@ -659,6 +659,8 @@ export function SignalsGraphicVideo1({ id, p, cfg, setCfg, engines, ollama, setE
             })}
             {g.source?.kind !== "short" && <Opt on={!!g.show?.speakers} disabled={locked} onChange={(v) => setShow({ speakers: v })} name="Speakers card" desc="The speakers' photos and names on the event intro. Off: just the event logo, date and session title." />}
             <Opt on={g.show?.straps !== false} disabled={locked} onChange={(v) => setShow({ straps: v })} name="Name straps" desc="Who's speaking, at the bottom; it changes when the speaker does." />
+            <Opt on={!!g.show?.hyperframes} disabled={locked || !g.hyperframes} onChange={(v) => setShow({ hyperframes: v })} name="HyperFrames quotes (trial)"
+              desc={g.hyperframes ? "Quote slides made as web pages and rendered by HyperFrames (smoother motion, real fonts); every other slide is drawn as before." : "HyperFrames is not installed: run npm install."} />
             {g.source?.kind !== "short" && <p className="hint">The opener's and closer's words and logos come from the Style step.</p>}
           </div>
           <div className="sgoptgroup">
