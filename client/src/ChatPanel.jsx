@@ -129,12 +129,12 @@ function pieces(text) {
       // the AI's questions, as choice groups: { groups: [{ label, options: [...], suggest?, many? }] }
       const groups = (plan?.groups || []).map((g) => ({ label: String(g.label || "").slice(0, 40), options: (g.options || []).map(String).filter(Boolean).slice(0, 8), suggest: g.suggest, many: !!g.many })).filter((g) => g.label && g.options.length);
       if (m[3] && groups.length) out.push({ options: groups });
-      else if (!m[3]) out.push({ pending: true, options: true });
+      else if (!m[3]) out.push({ pending: "options" });
       from = m.index + m[0].length;
       continue;
     }
     if (chapters && plan && !Array.isArray(plan.chapters)) plan = null;
-    out.push(m[3] ? (plan ? (chapters ? { chapters: plan } : { plan }) : { text: "(The plan didn't come through. Ask again.)" }) : { pending: true, chapters });
+    out.push(m[3] ? (plan ? (chapters ? { chapters: plan } : { plan }) : { text: "(The plan didn't come through. Ask again.)" }) : { pending: chapters ? "chapters" : "plan" });
     from = m.index + m[0].length;
   }
   if (from < text.length) out.push({ text: text.slice(from) });
@@ -540,12 +540,12 @@ export default function ChatPanel({ projectId, src, title, onSeek, onClose, chat
                 pieces(m.text).map((x, j) =>
                   x.plan ? (
                     <PlanCard key={j} plan={x.plan} signals={signals} speakers={speakers} chapters={chapters} state={plans[`${m.at || i}-${j}`]} onCreate={(plan) => onCreate?.(plan, `${m.at || i}-${j}`)} onOpen={onOpenShorts} />
-                  ) : x.chapters ? (
+                  ) : x.chapters?.chapters ? (
                     <ChaptersCard key={j} block={x.chapters} saved={chapters.length} state={plans[`${m.at || i}-${j}`]} onSave={(list, style) => onSaveChapters?.(list, style, `${m.at || i}-${j}`)} />
-                  ) : x.options ? (
+                  ) : Array.isArray(x.options) ? (
                     <Choices key={j} groups={x.options} done={i < msgs.length - 1 || busy} onSend={(t) => ask(t)} />
                   ) : x.pending ? (
-                    <p key={j} className="qplanwait"><span className="qloader" aria-hidden="true" /> {x.chapters ? "Writing the chapters…" : x.options ? "Writing the choices…" : "Writing the plan…"}</p>
+                    <p key={j} className="qplanwait"><span className="qloader" aria-hidden="true" /> {x.pending === "chapters" ? "Writing the chapters…" : x.pending === "options" ? "Writing the choices…" : "Writing the plan…"}</p>
                   ) : (
                     <Answer key={j} text={x.text} onSeek={onSeek} />
                   ),
