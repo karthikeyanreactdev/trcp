@@ -54,6 +54,11 @@ const PATHS = {
   send: "M4 12l16-8-6 16-2.5-6.5zM11.5 13.5L20 4",
   chat: "M4 5h16v11H9l-5 4zM8 9h8M8 12h5",
   stop: "M7 7h10v10H7z",
+  star: "M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z",
+  upload: "M12 16V4M7 9l5-5 5 5M4 16v4h16v-4",
+  alert: "M12 4l9 16H3zM12 10v4M12 17v.5",
+  expand: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5",
+  shrink: "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5",
   user: "M12 12a4 4 0 100-8 4 4 0 000 8zM4 21a8 8 0 0116 0",
 };
 

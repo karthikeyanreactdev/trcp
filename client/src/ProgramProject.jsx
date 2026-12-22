@@ -1,12 +1,14 @@
 // New UI: one session's project (/programs/<program>/p/<project>).
 //   the video, in our own player (no browser controls), with the transcript beside it, as on YouTube;
 //   then the session's speakers; then its Signals (click one to hear it).
+//   Tabs: Watch, Shorts (made from Ask AI plans) and Settings (the program's, changeable per project).
 import { useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
-import { api } from "./api.js";
+import { api, waitForJob } from "./api.js";
 import { replayLinks } from "./gftn/api.js";
 import SignalsPulse from "./SignalsPulse.jsx";
 import ChatPanel from "./ChatPanel.jsx";
+import ProjectShorts from "./ProjectShorts.jsx";
 import { go } from "./route.js";
 import { Shell } from "./Portal.jsx";
 import { ProgramSettings } from "./ProgramTabs.jsx";
@@ -122,7 +124,7 @@ function VolumeBar({ value, onChange }) {
 
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
-function Player({ src, poster, cues, marks, control, onTime }) {
+function Player({ src, poster, cues, marks, chapters = [], control, onTime }) {
   const box = useRef(null);
   const v = useRef(null);
   const bar = useRef(null);
@@ -313,6 +315,9 @@ function Player({ src, poster, cues, marks, control, onTime }) {
             <i className="qpbuf" style={{ width: pct(st.buf) }} />
             {hover && <i className="qphov" style={{ width: `${hover.f * 100}%` }} />}
             <i className="qpplayed" style={{ width: pct(shown) }} />
+            {chapters.slice(1).map((c) => (
+              <u key={c.id} className="qpcut" style={{ left: pct(c.start) }} />
+            ))}
             {marks.map((m, i) => (
               <b key={i} className={`qpmark K-${m.kind}`} style={{ left: pct(m.t) }} title={m.label} />
             ))}
@@ -320,6 +325,10 @@ function Player({ src, poster, cues, marks, control, onTime }) {
           <i className="qpknob" style={{ left: pct(shown) }} />
           {hover && st.dur > 0 && (
             <span className="qptip" style={{ left: hover.x }}>
+              {(() => {
+                const ch = chapters[chapterAt(chapters, hover.t)];
+                return ch ? <b className="qptipchap">{ch.title}</b> : null;
+              })()}
               {clock(hover.t)}
               {(() => {
                 const c = cues[cueAt(cues, hover.t)];
@@ -341,6 +350,10 @@ function Player({ src, poster, cues, marks, control, onTime }) {
             <VolumeBar value={st.muted ? 0 : st.vol} onChange={setVol} />
           </div>
           <span className="qptime"><b>{clock(shown)}</b> / {clock(st.dur)}</span>
+          {(() => {
+            const ch = chapters[chapterAt(chapters, shown)];
+            return ch ? <span className="qpchapnow" title={ch.title}>· {ch.title}</span> : null;
+          })()}
           <span className="qpgap" />
           <button type="button" className={`qptxt${cc ? " on" : ""}`} onClick={() => setCc((x) => !x)} aria-pressed={cc} aria-label="Captions (c)" title={cues.length ? "Captions (c)" : "No captions for this video"} disabled={!cues.length}>
             <Icon name="cc" size={20} />
@@ -373,8 +386,68 @@ function Player({ src, poster, cues, marks, control, onTime }) {
 }
 
 // ---------- the transcript beside it ----------
-function Transcript({ cues, now, onPick, note, thumb }) {
+// which chapter a time is in (-1 before the first)
+const chapterAt = (chapters, t) => {
+  let k = -1;
+  for (let i = 0; i < chapters.length && chapters[i].start <= t + 0.01; i++) k = i;
+  return k;
+};
+const STYLE_NAME = { topics: "by topic", speakers: "by speaker", questions: "by question", story: "as a story" };
+
+// the session's chapters, beside the video (a tab of the transcript area)
+function Chapters({ chapters, made, now, onPick, thumb, onShortOf, onRedo, onRemove }) {
+  const at = chapterAt(chapters, now);
   const list = useRef(null);
+  useEffect(() => {
+    const row = list.current?.querySelector(`[data-c="${at}"]`);
+    if (row) row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [at]);
+  return (
+    <div className="qchaplist" ref={list}>
+      {chapters.map((c, i) => (
+        <div key={c.id} data-c={i} className={`qchap${i === at ? " on" : ""}`}>
+          <button type="button" className="qchapgo" onClick={() => onPick(c.start)} title={`Play from ${clock(c.start)}`}>
+            {thumb && (
+              <span className="qchapthumb">
+                <img src={thumb(c.start + 2)} alt="" loading="lazy" decoding="async" onError={(e) => (e.currentTarget.style.visibility = "hidden")} />
+                <small>{clock(c.end - c.start)}</small>
+              </span>
+            )}
+            <span className="qchaptext">
+              <small>
+                {i + 1} · {clock(c.start)}–{clock(c.end)}
+              </small>
+              <b>{c.title}</b>
+              {c.about && <em>{c.about}</em>}
+            </span>
+          </button>
+          <button type="button" className="qchapshort" onClick={() => onShortOf(c, i)} title="Make a Short of this chapter in Ask AI">
+            <Icon name="film" size={13} /> Short
+          </button>
+        </div>
+      ))}
+      <div className="qchapfoot">
+        <small>
+          {chapters.length} chapters{made?.style && STYLE_NAME[made.style] ? `, ${STYLE_NAME[made.style]}` : ""}
+        </small>
+        <button type="button" className="linkish" onClick={onRedo}>Redo in Ask AI</button>
+        <button type="button" className="linkish danger" onClick={onRemove}>Remove</button>
+      </div>
+    </div>
+  );
+}
+
+function Transcript({ cues, now, onPick, note, thumb, chapters = [], chaptersMade, onShortOf, onRedoChapters, onRemoveChapters }) {
+  const list = useRef(null);
+  const has = chapters.length > 0;
+  const [view, setView] = useState(has ? "chapters" : "transcript");
+  const hadChapters = useRef(has);
+  useEffect(() => {
+    if (has && !hadChapters.current) setView("chapters"); // new chapters: show them
+    if (!has) setView("transcript");
+    hadChapters.current = has;
+  }, [has]);
+  const showChapters = has && view === "chapters";
   const [q, setQ] = useState("");
   const [follow, setFollow] = useState(true);
   const [pics, setPics] = useState(false); // a picture of each moment beside its time: off unless asked for
@@ -384,13 +457,13 @@ function Transcript({ cues, now, onPick, note, thumb }) {
   const rows = useMemo(() => cues.map((c, i) => ({ ...c, i })).filter((c) => !needle || c.text.toLowerCase().includes(needle)), [cues, needle]);
 
   useEffect(() => {
-    if (!follow || needle || at < 0 || Date.now() - touched.current < 4000) return;
+    if (showChapters || !follow || needle || at < 0 || Date.now() - touched.current < 4000) return;
     const box = list.current;
     const row = box?.querySelector(`[data-i="${at}"]`);
     if (!row) return;
     const want = row.offsetTop - box.clientHeight / 2 + row.clientHeight / 2;
     if (Math.abs(box.scrollTop - want) > 4) box.scrollTo({ top: want, behavior: "smooth" });
-  }, [at, follow, needle]);
+  }, [at, follow, needle, showChapters]);
 
   const mark = (text) => {
     if (!needle) return text;
@@ -408,32 +481,57 @@ function Transcript({ cues, now, onPick, note, thumb }) {
   return (
     <aside className="qtrans" aria-label="Transcript">
       <div className="qtranshead">
-        <span className="qtranstitle">
-          <b>Transcript</b>
-          {note && <small>{note}</small>}
-        </span>
-        <label className="gqtoggle sm" title="Keep the line being said in view">
-          <input type="checkbox" checked={follow} onChange={(e) => ((touched.current = 0), setFollow(e.target.checked))} />
-          <span /> Follow
-        </label>
-        {thumb && (
+        {has ? (
+          <div className="qtranstabs" role="tablist" aria-label="Chapters or transcript">
+            <button type="button" role="tab" aria-selected={showChapters} className={showChapters ? "on" : ""} onClick={() => setView("chapters")}>
+              Chapters <span>{chapters.length}</span>
+            </button>
+            <button type="button" role="tab" aria-selected={!showChapters} className={showChapters ? "" : "on"} onClick={() => setView("transcript")}>
+              Transcript
+            </button>
+          </div>
+        ) : (
+          <span className="qtranstitle">
+            <b>Transcript</b>
+            {note && <small>{note}</small>}
+          </span>
+        )}
+        {!showChapters && (
+          <label className="gqtoggle sm" title="Keep the line being said in view">
+            <input type="checkbox" checked={follow} onChange={(e) => ((touched.current = 0), setFollow(e.target.checked))} />
+            <span /> Follow
+          </label>
+        )}
+        {!showChapters && thumb && (
           <label className="gqtoggle sm" title="Show a picture of each moment beside its time">
             <input type="checkbox" checked={pics} onChange={(e) => setPics(e.target.checked)} />
             <span /> Thumbnails
           </label>
         )}
       </div>
-      {cues.length > 0 && (
+      {showChapters && <Chapters chapters={chapters} made={chaptersMade} now={now} onPick={onPick} thumb={thumb} onShortOf={onShortOf} onRedo={onRedoChapters} onRemove={onRemoveChapters} />}
+      {!showChapters && cues.length > 0 && (
         <div className="qtranssearch">
           <Icon name="search" size={14} />
           <input type="text" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === "Escape" && setQ("")} placeholder="Search the transcript" aria-label="Search the transcript" />
           {needle && <small>{rows.length}</small>}
         </div>
       )}
-      <div className={`qtranslist${pics && thumb ? " pics" : ""}`} ref={list} onWheel={() => (touched.current = Date.now())} onTouchMove={() => (touched.current = Date.now())}>
+      <div className={`qtranslist${pics && thumb ? " pics" : ""}`} hidden={showChapters} ref={list} onWheel={() => (touched.current = Date.now())} onTouchMove={() => (touched.current = Date.now())}>
         {!cues.length && <p className="qtransnone">This video has no transcript yet.</p>}
         {needle && !rows.length && <p className="qtransnone">Nothing in the transcript matches “{q}”.</p>}
-        {rows.map((c) => (
+        {rows.map((c, n) => [
+          // a chapter's title above its first line (not while searching)
+          ...(!needle && has
+            ? chapters
+                .map((ch, k) => ({ ch, k }))
+                .filter(({ ch }) => ch.start <= c.start + 0.01 && (n === 0 || ch.start > rows[n - 1].start + 0.01))
+                .map(({ ch, k }) => (
+                  <div key={`ch-${ch.id}`} className="qtranschap">
+                    <small>Chapter {k + 1}</small> {ch.title}
+                  </div>
+                ))
+            : []),
           <button key={c.i} type="button" data-i={c.i} className={`qline${c.i === at ? " on" : ""}`} onClick={() => ((touched.current = 0), onPick(c.start))}>
             {pics && thumb ? (
               <span className="qlinethumb">
@@ -444,8 +542,8 @@ function Transcript({ cues, now, onPick, note, thumb }) {
               <span className="qlinet">{clock(c.start)}</span>
             )}
             <span className="qlinex">{mark(c.text)}</span>
-          </button>
-        ))}
+          </button>,
+        ])}
       </div>
     </aside>
   );
@@ -477,6 +575,71 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
     api.get(`/api/signals1/${id}`).then((x) => (setP(x), setSrcId((s) => s || x.sources?.[0]?.id || ""))).catch((e) => setError(e.message));
   };
   useEffect(load, [id]);
+
+  // ---- Shorts: the ones made (Shorts tab) and the one being made (from an Ask AI plan) ----
+  const [shorts, setShorts] = useState({ list: [], loading: true });
+  const [making, setMaking] = useState(null); // { jobId, title, step, progress, key, error }
+  const [plans, setPlans] = useState({}); // chat plan card → "making" | "done" | "error"
+  const [fresh, setFresh] = useState(""); // the newest Short, picked out for a moment
+  const loadShorts = () => api.get(`/api/signals1/${id}/shorts`).then((x) => setShorts({ list: x.shorts || [], loading: false })).catch(() => setShorts((s) => ({ ...s, loading: false })));
+  useEffect(() => void loadShorts(), [id]);
+  const follow = (jobId, title, key) => {
+    setMaking({ jobId, title, key, step: "Starting…", progress: 0 });
+    waitForJob(jobId, (j) => setMaking((m) => (m?.jobId === jobId ? { ...m, step: j.step, progress: j.progress, log: j.log || m.log } : m)))
+      .then((r) => {
+        setMaking(null);
+        if (key) setPlans((x) => ({ ...x, [key]: "done" }));
+        setFresh(r?.renders?.[r.renders.length - 1] || "");
+        loadShorts();
+      })
+      .catch((e) => {
+        if (key) setPlans((x) => ({ ...x, [key]: undefined }));
+        setMaking((m) => (m?.jobId === jobId ? { ...m, error: /stopped/i.test(e.message) ? "Stopped." : e.message } : m));
+        loadShorts();
+      });
+  };
+  // a Short still being made when the page opened (or after a refresh): follow it
+  useEffect(() => {
+    if (p?.job?.kind === "shorts-make" && !making) follow(p.job.id, "your Short");
+  }, [p?.job?.id]);
+  const createShort = async (plan, key) => {
+    if (making && !making.error) return alert("A Short is already being made for this project. Wait for it or stop it first.");
+    setPlans((x) => ({ ...x, [key]: "making" }));
+    try {
+      const r = await api.post(`/api/signals1/${id}/make-short`, { ...plan, provider: (chatModel[0] || "claude:").split(":")[0] });
+      follow(r.jobId, plan.title, key);
+      go(`/programs/${programId}/p/${id}/shorts`);
+    } catch (e) {
+      setPlans((x) => ({ ...x, [key]: "error" }));
+      alert(e.message);
+    }
+  };
+  const stopMaking = () => {
+    if (!making) return;
+    if (making.error) return setMaking(null);
+    if (confirm("Stop making this Short? What's done so far is thrown away.")) api.post(`/api/jobs/${making.jobId}/stop`, {}).catch(() => {});
+  };
+  // chapters: saved from Ask AI's chapters card, removed from the Chapters tab
+  const [send, setSend] = useState(null); // a request for the chat, from the page
+  const askChat = (text) => (setChat(true), setSend({ text }));
+  const saveChapters = async (list, style, key) => {
+    try {
+      const x = await api.put(`/api/signals1/${id}/chapters`, { chapters: list, style, by: String(chatModel || "").split(":")[0] });
+      setP((old) => ({ ...old, chapters: x.chapters, chaptersMade: x.chaptersMade }));
+      if (key) setPlans((m) => ({ ...m, [key]: "saved" }));
+    } catch {
+      if (key) setPlans((m) => ({ ...m, [key]: "error" }));
+    }
+  };
+  const removeChapters = async () => {
+    if (!confirm("Remove this session's chapters? You can make new ones in Ask AI.")) return;
+    const x = await api.put(`/api/signals1/${id}/chapters`, { chapters: [] });
+    setP((old) => ({ ...old, chapters: x.chapters, chaptersMade: x.chaptersMade }));
+  };
+  const deleteShort = async (rid) => {
+    await api.del(`/api/signals1/${id}/renders/${rid}`);
+    await loadShorts();
+  };
 
   const sources = p?.sources || [];
   const source = sources.find((s) => s.id === srcId) || sources[0];
@@ -545,7 +708,37 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
       kicker={p?.gftn?.eventTitle || ev.title || "Project"}
       title={p ? session.title || p.gftn?.sessionTitle || p.title : error ? "Project" : "Loading…"}
       back={{ href: `/programs/${programId}/projects`, label: "Projects" }}
-      side={p && chat ? <ChatPanel projectId={p.id} src={source?.id} title={session.title || p.title} onSeek={chatSeek} onClose={() => setChat(false)} chat={chatLog} model={chatModel} /> : null}
+      side={
+        p && chat ? (
+          <ChatPanel
+            projectId={p.id}
+            src={source?.id}
+            title={session.title || p.title}
+            onSeek={chatSeek}
+            onClose={() => setChat(false)}
+            chat={chatLog}
+            model={chatModel}
+            signals={(p.short?.quotes || []).filter((q) => q.text)}
+            speakers={people.map((x) => x.name).filter(Boolean)}
+            plans={plans}
+            onCreate={createShort}
+            chapters={p.chapters || []}
+            onSaveChapters={saveChapters}
+            facts={{
+              minutes: (p.duration || 0) / 60,
+              speakers: people.filter((x) => x.role !== "moderator").length,
+              moderator: people.some((x) => x.role === "moderator"),
+              signals: quotes.length,
+              matched: quotes.filter((q) => q.t != null).length,
+              topics: (p.topics || p.gftn?.topics || []).length,
+              lines: cues.length,
+            }}
+            send={send}
+            onSent={() => setSend(null)}
+            onOpenShorts={() => go(`/programs/${programId}/p/${id}/shorts`)}
+          />
+        ) : null
+      }
     >
       {error && (
         <div className="portalerror" role="alert">
@@ -556,9 +749,14 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
         <>
           {when && <p className="portalnote">{when}</p>}
           <nav className="gqtabs" aria-label="Project">
-            {[["watch", "Watch", "play", `/programs/${programId}/p/${id}`], ["settings", "Settings", "gear", `/programs/${programId}/p/${id}/settings`]].map(([k, label, icon, href]) => (
+            {[
+              ["watch", "Watch", "play", `/programs/${programId}/p/${id}`],
+              ["shorts", "Shorts", "film", `/programs/${programId}/p/${id}/shorts`, making && !making.error ? "…" : shorts.list.length || ""],
+              ["settings", "Settings", "gear", `/programs/${programId}/p/${id}/settings`],
+            ].map(([k, label, icon, href, n]) => (
               <a key={k} href={href} className={tab === k ? "on" : ""} aria-current={tab === k ? "page" : undefined}>
                 <Icon name={icon} size={15} /> {label}
+                {n !== undefined && n !== "" && <span className="gqtabn">{n}</span>}
               </a>
             ))}
             {!chat && (
@@ -568,6 +766,9 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
             )}
           </nav>
         </>
+      )}
+      {p && tab === "shorts" && (
+        <ProjectShorts shorts={shorts.list} loading={shorts.loading} making={making} fresh={fresh} onStop={stopMaking} onDelete={deleteShort} onAsk={() => setChat(true)} />
       )}
       {p && tab === "settings" && <ProgramSettings id={programId} event={{ title: p.gftn?.eventTitle || ev.title }} project={id} />}
       {p && tab === "watch" && (
@@ -586,10 +787,21 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
               poster={p.gftn?.videoId ? `/api/gftn/thumbs/${p.gftn.videoId}` : ""}
               cues={cues}
               marks={marks}
+              chapters={p.chapters || []}
               control={control}
               onTime={setNow}
             />
-            <Transcript cues={cues} now={now} onPick={jump} note={subsNote} thumb={(t) => `/api/signals1/${p.id}/thumb?t=${t.toFixed(1)}${source ? `&src=${source.id}` : ""}`} />
+            <Transcript
+              cues={cues}
+              now={now}
+              onPick={jump}
+              note={subsNote}
+              chapters={p.chapters || []}
+              chaptersMade={p.chaptersMade}
+              onShortOf={(c, i) => askChat(`Make a Short of chapter ${i + 1}, "${c.title}" (${clock(c.start)}–${clock(c.end)}).`)}
+              onRedoChapters={() => (setChat(true), setSend({ form: "chapters" }))}
+              onRemoveChapters={removeChapters}
+              thumb={(t) => `/api/signals1/${p.id}/thumb?t=${t.toFixed(1)}${source ? `&src=${source.id}` : ""}`} />
           </section>
 
           <section className="qsect">

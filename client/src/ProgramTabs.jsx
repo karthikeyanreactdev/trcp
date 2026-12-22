@@ -88,7 +88,46 @@ const SECTIONS = [
   ["theme", "Theme", "sparkle"],
   ["style", "Style template", "film"],
   ["speaker", "Speaker template", "mic"],
+  ["sound", "Background sound", "volume"],
 ];
+// the background music: the app's moods (scripts/music.py), with what each sounds like
+const MOODS = [
+  ["corporate", "Corporate", "Steady and polished"],
+  ["upbeat", "Upbeat", "Bright, energetic"],
+  ["calm", "Calm", "Soft and slow"],
+  ["news", "News", "Newsroom pulse"],
+  ["cinematic", "Cinematic", "Big, building"],
+  ["tech", "Tech", "Electronic, modern"],
+  ["lofi", "Lo-fi", "Relaxed beat"],
+  ["inspire", "Inspiring", "Warm, uplifting"],
+];
+const SOUND_SOURCES = [["template", "Template's own"], ["mood", "Pick a mood"], ["library", "Music library"], ["file", "Your own"], ["none", "No music"]];
+const AUDIO_TYPES = "audio/mpeg,audio/mp4,audio/x-m4a,audio/wav,audio/x-wav,audio/ogg,.mp3,.m4a,.wav,.ogg";
+
+// one preview at a time: Listen / Stop for a mood or a track
+let previewAudio = null;
+function Listen({ src, label = "Listen" }) {
+  const [state, setState] = useState("idle"); // idle | loading | playing
+  useEffect(() => () => previewAudio?.dataset.src === src && previewAudio.pause(), [src]);
+  const toggle = () => {
+    if (state !== "idle") return previewAudio?.pause();
+    previewAudio?.pause();
+    const a = new Audio(src);
+    a.dataset.src = src;
+    a.volume = 0.8;
+    previewAudio = a;
+    setState("loading");
+    a.onplaying = () => setState("playing");
+    a.onpause = a.onended = a.onerror = () => setState("idle");
+    a.play().catch(() => setState("idle"));
+  };
+  return (
+    <button type="button" className={`gqlisten ${state}`} onClick={toggle} aria-label={state === "idle" ? `${label}: play` : "Stop"}>
+      {state === "loading" ? <span className="qloader" aria-hidden="true" /> : <Icon name={state === "playing" ? "stop" : "play"} size={12} />}
+      {state === "playing" ? "Stop" : state === "loading" ? "Loading" : label}
+    </button>
+  );
+}
 const OPENERS = [["corporate", "Corporate"], ["wire", "Wire"], ["news", "News"], ["breaking", "Breaking news"], ["kinetic", "Kinetic"], ["documentary", "Documentary"], ["minimal", "Minimal"], ["data", "Data"], ["none", "No opener graphic"]];
 const LOGO_ANIMS = [["wipe", "Wipe"], ["pop", "Pop"], ["slide", "Slide"], ["rise", "Rise"], ["fade", "Fade"]];
 const CAPTION_STYLES = [["clean", "Clean"], ["bold", "Bold"], ["boxed", "Boxed"], ["kinetic", "Kinetic"], ["minimal", "Minimal"], ["editorial", "Editorial"], ["doc", "Documentary"]];
@@ -330,7 +369,7 @@ function TplCard({ on, onPick, children, label, tools, badge }) {
 }
 
 // The sections a project can change, and the part of the settings each one is.
-const PART_OF = { details: "info", logos: "logos", sponsors: "sponsors", theme: "theme", style: "style", speaker: "speaker" };
+const PART_OF = { details: "info", logos: "logos", sponsors: "sponsors", theme: "theme", style: "style", speaker: "speaker", sound: "sound" };
 
 // project: when set, this project's settings: its program's, with what this project changes
 export function ProgramSettings({ id, event, project }) {
@@ -346,6 +385,8 @@ export function ProgramSettings({ id, event, project }) {
   const [moment, setMoment] = useState("clip");
   const [browse, setBrowse] = useState(false); // the template list, open or closed
   const [shape, setShape] = useState("9:16"); // the shape in the preview
+  const [tracks, setTracks] = useState([]); // the music library (workspace/music-library)
+  const [songBusy, setSongBusy] = useState(false);
   const [spMoment, setSpMoment] = useState("clip"); // speaker preview: name strap or speakers card
   const synced = useRef(false);
 
@@ -364,6 +405,7 @@ export function ProgramSettings({ id, event, project }) {
   useEffect(() => {
     api.get("/api/shorts-styles").then(setBuiltins).catch(() => {});
     api.get("/api/gftn/templates").then(setLib).catch(() => {});
+    api.get("/api/signals1-music").then((x) => setTracks(Array.isArray(x) ? x : [])).catch(() => {});
   }, []);
 
   const dirty = useMemo(() => {
@@ -717,17 +759,6 @@ export function ProgramSettings({ id, event, project }) {
                 </div>
               </div>
 
-              {/* music */}
-              <div className="gqblock">
-                <div className="gqblockhead"><Icon name="volume" size={15} /><b>Music</b></div>
-                <div className="gqopts">
-                  <Opt label="Mood">
-                    <Sel value={st.music} options={[["auto", "The template's own"], ["corporate", "Corporate"], ["upbeat", "Upbeat"], ["calm", "Calm"], ["news", "News"], ["none", "No music"]]} onChange={(v) => set("style", { music: v })} />
-                  </Opt>
-                  <Opt label={`Volume under speech · ${look.musicVolume}%`}><input type="range" min="0" max="100" step="5" value={look.musicVolume} onChange={(e) => setLook({ musicVolume: +e.target.value })} disabled={st.music === "none"} /></Opt>
-                </div>
-              </div>
-
               {/* shapes */}
               <div className="gqblock">
                 <div className="gqblockhead"><Icon name="fit" size={15} /><b>Shapes to make</b><span className="gqhint">Every video is made in each shape you pick.</span></div>
@@ -858,6 +889,97 @@ export function ProgramSettings({ id, event, project }) {
                 ))}
               </div>
             </aside>
+          </div>
+        </section>
+
+        <section id="gqset-sound" className="gqcardset">
+          <header>
+            <h3>Background sound <Own k="sound" /></h3>
+            <p>The music under every video from this {project ? "project" : "program"}. It plays quieter while someone talks.</p>
+          </header>
+          <div className="gqblock">
+            <div className="gqblockhead"><Icon name="volume" size={15} /><b>Music</b></div>
+            <Seg value={s.sound.source} options={SOUND_SOURCES} onChange={(v) => set("sound", { source: v })} label="Where the music comes from" />
+            {s.sound.source === "template" && <p className="gqhint gqsoundnote">Each style template has a mood of its own: the music changes with the template you pick.</p>}
+            {s.sound.source === "none" && <p className="gqhint gqsoundnote">No music: only the speakers' voices.</p>}
+            {s.sound.source === "mood" && (
+              <div className="gqmoods" role="radiogroup" aria-label="Mood">
+                {MOODS.map(([v, name, about]) => (
+                  <div key={v} className={`gqmood${s.sound.mood === v ? " on" : ""}`}>
+                    <button type="button" role="radio" aria-checked={s.sound.mood === v} onClick={() => set("sound", { mood: v })}>
+                      <b>{name}</b>
+                      <small>{about}</small>
+                    </button>
+                    <Listen src={`/api/signals1-music-preview/${v}`} />
+                  </div>
+                ))}
+              </div>
+            )}
+            {s.sound.source === "library" && (
+              tracks.length ? (
+                <div className="gqtracks" role="radiogroup" aria-label="Track">
+                  {tracks.map((t) => (
+                    <div key={t} className={`gqtrack${s.sound.track === t ? " on" : ""}`}>
+                      <button type="button" role="radio" aria-checked={s.sound.track === t} onClick={() => set("sound", { track: t })}>
+                        <Icon name={s.sound.track === t ? "check" : "volume"} size={14} /> {t.replace(/\.[^.]+$/, "").replace(/[-_]+/g, " ")}
+                      </button>
+                      <Listen src={`/music-library/${encodeURIComponent(t)}`} />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="gqhint gqsoundnote">The music library is empty. Put MP3, M4A, WAV or OGG files in workspace/music-library, or choose Your own.</p>
+              )
+            )}
+            {s.sound.source === "file" && (
+              <div className="gqownsong">
+                {s.sound.file ? (
+                  <>
+                    <Icon name="volume" size={16} />
+                    <b>{s.sound.file.replace(/-[a-z0-9]+(\.[^.]+)$/, "$1")}</b>
+                    <Listen src={`${base}${s.sound.file}`} />
+                  </>
+                ) : (
+                  <span className="gqhint">No track yet.</span>
+                )}
+                <label className={`ghost sm gqupload${songBusy ? " busy" : ""}`}>
+                  {songBusy ? <span className="qloader" aria-hidden="true" /> : <Icon name="upload" size={14} />} {s.sound.file ? "Replace" : "Upload a track"}
+                  <input
+                    type="file"
+                    accept={AUDIO_TYPES}
+                    hidden
+                    disabled={songBusy}
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!f) return;
+                      setError("");
+                      if (f.size > 14 * 1024 * 1024) return setError("That music file is over 14 MB.");
+                      setSongBusy(true);
+                      try {
+                        const { file } = await api.post(`/api/gftn/events/${id}/settings/asset`, { name: f.name, data: await readFile(f) });
+                        set("sound", { file });
+                      } catch (err) {
+                        setError(err.message);
+                      } finally {
+                        setSongBusy(false);
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+          <div className={`gqblock${s.sound.source === "none" ? " off" : ""}`}>
+            <div className="gqblockhead"><Icon name="sliders" size={15} /><b>Mix</b></div>
+            <div className="gqopts">
+              <Opt label={`Music volume under speech · ${s.sound.volume}%`}>
+                <input type="range" min="0" max="100" step="5" value={s.sound.volume} disabled={s.sound.source === "none"} onChange={(e) => set("sound", { volume: +e.target.value })} aria-label="Music volume under speech" />
+              </Opt>
+              <Opt label="Cuts on the beat">
+                <Toggle checked={s.sound.beatSync} onChange={(v) => set("sound", { beatSync: v })}>Start the music on a beat and land cuts on it</Toggle>
+              </Opt>
+            </div>
           </div>
         </section>
       </div>

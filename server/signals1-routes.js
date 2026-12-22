@@ -2,6 +2,8 @@
 // projects (workspace/signals1), defaults and code (signals1.js, signals1-graphic.js, …); v5 is untouched.
 import { lineThumb } from "./line-thumbs.js";
 import { streamChat, chatProviders } from "./project-chat.js";
+import { makeShort } from "./make-short.js";
+import { saveChapters } from "./project-chapters.js";
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
@@ -136,6 +138,21 @@ export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTem
       res.status(404).end();
     }
   });
+  // "Create Short" from an Ask AI plan: plan the moments, then make each shape (server/make-short.js)
+  app.post(`${B}/:id/make-short`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "shorts-make", (update) => makeShort(store, inStep, p.id, req.body || {}, update));
+  }));
+  // the Shorts made for a project, newest first, with where to watch each
+  // the project's chapters, as Ask AI proposes them and the user saves them (an empty list removes them)
+  app.put(`${B}/:id/chapters`, express.json({ limit: "256kb" }), chapterRoute((req) => saveChapters(store, req.params.id, req.body || {})));
+  app.get(`${B}/:id/shorts`, chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    const dir = store.dirOf(p.id);
+    return {
+      shorts: (p.renders || []).filter((r) => fs.existsSync(path.join(dir, r.file))).map((r) => ({ id: r.id, title: r.title, duration: r.duration, aspect: r.aspect, createdAt: r.createdAt, made: r.made || null, url: `/signals1-files/${p.id}/${r.file}`, captions: r.captions ? `/signals1-files/${p.id}/${r.captions}` : "" })),
+    };
+  }));
   // the AIs the chat can use here, with their models
   app.get("/api/ai-chat/providers", async (req, res) => res.json({ providers: await chatProviders() }));
   // the AI chat beside the project: answers stream back as plain text

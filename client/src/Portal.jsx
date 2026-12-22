@@ -716,7 +716,7 @@ export default function Portal() {
   const [path, setPath] = useState(location.pathname);
   useEffect(() => onRoute(() => setPath(location.pathname)), []);
   if (PROGRAMS_ONLY) {
-    const proj = /^\/programs\/([\w-]+)\/p\/([\w-]+)(?:\/(settings))?$/.exec(path);
+    const proj = /^\/programs\/([\w-]+)\/p\/([\w-]+)(?:\/(settings|shorts))?$/.exec(path);
     if (proj) return <ProgramProject key={proj[2]} programId={proj[1]} id={proj[2]} tab={proj[3] || "watch"} />;
     const one = /^\/programs\/([\w-]+)(?:\/(projects|settings))?$/.exec(path);
     return one ? <ProgramSessions key={one[1]} id={one[1]} tab={one[2] || "sessions"} /> : <Forums />;

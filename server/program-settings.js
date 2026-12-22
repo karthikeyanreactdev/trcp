@@ -14,6 +14,10 @@ const date = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) ? String(v) : "
 const time = (v) => (/^\d{2}:\d{2}$/.test(String(v || "")) ? String(v) : "");
 const url = (v) => (/^https?:\/\/\S+$/i.test(clean(v, 400)) ? clean(v, 400) : "");
 const file = (v) => (/^[\w-]+\.(png|jpe?g|webp|svg)$/i.test(String(v || "")) ? String(v) : "");
+const audio = (v) => (/^[\w-]+\.(mp3|m4a|wav|ogg)$/i.test(String(v || "")) ? String(v) : "");
+// the background sound: where the music comes from, and how loud it plays
+export const MUSIC_MOODS = ["corporate", "upbeat", "calm", "news", "cinematic", "tech", "lofi", "inspire"];
+const OLD_MOODS = ["corporate", "upbeat", "calm", "news"];
 const pick = (v, list, d) => (list.includes(v) ? v : d);
 
 export const STRAP_STYLES = ["auto", "minimal", "wire", "red", "business", "corporate", "terminal", "exec", "doc", "kinetic"];
@@ -63,6 +67,18 @@ export function tidySettings(s = {}) {
   const t = s.theme || {};
   const st = s.style || {};
   const sp = s.speaker || {};
+  // before the Background sound section, the music was a mood in style.music and a volume in its config
+  const so = s.sound || { source: st.music === "none" ? "none" : st.music && st.music !== "auto" ? "mood" : "template", mood: st.music, volume: st.config?.musicVolume };
+  const sound = {
+    source: pick(so.source, ["template", "mood", "library", "file", "none"], "template"),
+    mood: pick(so.mood, MUSIC_MOODS, "corporate"),
+    track: clean(so.track, 120).replace(/[\\/]/g, ""), // a file in the music library
+    file: audio(so.file), // your own, kept next to the settings
+    volume: num(so.volume, 0, 100, 35), // % under speech
+    beatSync: so.beatSync !== false, // cuts land on the music's beat
+  };
+  if (sound.source === "library" && !sound.track) sound.source = "template";
+  if (sound.source === "file" && !sound.file) sound.source = "template";
   return {
     info: {
       name: clean(i.name, 160),
@@ -101,12 +117,13 @@ export function tidySettings(s = {}) {
       colors: pick(st.colors, ["theme", "style"], "theme"), // the program's theme colours, or the template's own
       aspects: [...new Set((Array.isArray(st.aspects) ? st.aspects : []).filter((a) => ASPECTS.includes(a)))].slice(0, 4),
       captions: st.captions !== false,
-      music: pick(st.music, ["auto", "corporate", "upbeat", "calm", "news", "none"], "auto"),
+      music: pick(st.music, ["auto", ...OLD_MOODS, "none"], "auto"), // before the sound section: read once into it
       opener: st.opener !== false,
       closer: st.closer !== false,
       sponsorsOnCloser: st.sponsorsOnCloser !== false,
       config: tidyLook(st.config),
     },
+    sound,
     speaker: {
       strapStyle: strapOk(sp.strapStyle) ? sp.strapStyle : "auto",
       strapPos: pick(sp.strapPos, ["bl", "bc", "br", "tl", "tc", "tr"], "bl"),
@@ -192,7 +209,7 @@ export function withChanges(base, over) {
   for (const [k, v] of Object.entries(over)) out[k] = withChanges(base[k], v);
   return out;
 }
-const SETTING_PARTS = ["info", "logos", "sponsors", "theme", "style", "speaker"];
+const SETTING_PARTS = ["info", "logos", "sponsors", "theme", "style", "speaker", "sound"];
 const partsOnly = (x) => Object.fromEntries(SETTING_PARTS.map((k) => [k, x[k]]));
 
 export function mountProgramSettings(app, { root, chapterRoute }) {
@@ -263,14 +280,17 @@ export function mountProgramSettings(app, { root, chapterRoute }) {
     return loadProject(req.params.eid, req.params.pid);
   }));
 
-  // { name, data: "data:image/png;base64,…" } → { file } (a logo, kept next to the settings)
+  // { name, data: "data:image/png;base64,…" } → { file } (a logo, or a music track, kept next to the settings)
+  const AUDIO = { mpeg: "mp3", mp3: "mp3", mp4: "m4a", "x-m4a": "m4a", m4a: "m4a", wav: "wav", "x-wav": "wav", wave: "wav", ogg: "ogg" };
   app.post("/api/gftn/events/:eid/settings/asset", chapterRoute((req) => {
-    const m = /^data:image\/(png|jpe?g|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)$/.exec(String(req.body?.data || ""));
-    if (!m) throw Object.assign(new Error("Pick a PNG, JPG, WebP or SVG image."), { status: 400 });
+    const data = String(req.body?.data || "");
+    const snd = /^data:audio\/([\w.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(data);
+    const m = snd ? (AUDIO[snd[1]] ? [null, AUDIO[snd[1]], snd[2]] : null) : /^data:image\/(png|jpe?g|webp|svg\+xml);base64,([A-Za-z0-9+/=]+)$/.exec(data);
+    if (!m) throw Object.assign(new Error(snd ? "Pick an MP3, M4A, WAV or OGG file." : "Pick a PNG, JPG, WebP or SVG image."), { status: 400 });
     const buf = Buffer.from(m[2], "base64");
-    if (buf.length > 8 * 1024 * 1024) throw Object.assign(new Error("That image is over 8 MB."), { status: 400 });
+    if (buf.length > (snd ? 14 : 8) * 1024 * 1024) throw Object.assign(new Error(snd ? "That music file is over 14 MB." : "That image is over 8 MB."), { status: 400 });
     const ext = m[1] === "svg+xml" ? "svg" : m[1] === "jpeg" ? "jpg" : m[1];
-    const stem = clean(req.body?.name, 40).replace(/\.[a-z0-9]+$/i, "").replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase() || "logo";
+    const stem = clean(req.body?.name, 40).replace(/\.[a-z0-9]+$/i, "").replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase() || (snd ? "music" : "logo");
     const dir = dirOf(req.params.eid);
     fs.mkdirSync(dir, { recursive: true });
     const name = `${stem}-${Date.now().toString(36)}.${ext}`;
