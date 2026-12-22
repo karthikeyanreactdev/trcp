@@ -395,7 +395,113 @@ const chapterAt = (chapters, t) => {
 const STYLE_NAME = { topics: "by topic", speakers: "by speaker", questions: "by question", story: "as a story" };
 
 // the session's chapters, beside the video (a tab of the transcript area)
-function Chapters({ chapters, made, now, onPick, thumb, onShortOf, onRedo, onRemove }) {
+// "12:31", "1:02:03" or "75" → seconds (NaN when it isn't a time)
+const secsOf = (t) => {
+  const v = String(t ?? "").trim();
+  if (/^\d+$/.test(v)) return +v;
+  const m = /^(?:(\d+):)?(\d{1,2}):(\d{2})$/.exec(v);
+  return m ? +(m[1] || 0) * 3600 + +m[2] * 60 + +m[3] : NaN;
+};
+
+// the chapters, by hand: change times, titles and summaries, remove some, add new ones
+function ChaptersEdit({ chapters, now, duration, onSave, onCancel, onPick }) {
+  const [rows, setRows] = useState(() => chapters.map((c) => ({ key: c.id, start: clock(c.start), title: c.title, about: c.about || "" })));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const box = useRef(null);
+  const put = (i, k, v) => setRows((r) => r.map((x, j) => (j === i ? { ...x, [k]: v } : x)));
+  const bad = (r, i) => {
+    const t = secsOf(r.start);
+    if (i === 0) return "";
+    if (!Number.isFinite(t)) return "Write the time as m:ss";
+    if (duration && t >= duration) return "After the end of the video";
+    return "";
+  };
+  // a new chapter at a time: in its place by time, its title box ready to type in
+  const add = (t) => {
+    const key = `new-${Date.now()}`;
+    setRows((r) => {
+      const at = r.findIndex((x, i) => i > 0 && secsOf(x.start) > t);
+      const row = { key, start: clock(t), title: "", about: "" };
+      return at < 0 ? [...r, row] : [...r.slice(0, at), row, ...r.slice(at)];
+    });
+    setTimeout(() => box.current?.querySelector(`[data-k="${key}"] input[name=title]`)?.focus(), 30);
+  };
+  // "at the end": halfway between the last chapter and the end of the video
+  const from = rows.reduce((m, r) => Math.max(m, Number.isFinite(secsOf(r.start)) ? secsOf(r.start) : 0), 0);
+  const endAdd = duration ? from + Math.max(10, (duration - from) / 2) : from + 60;
+  const nowTaken = rows.some((r) => Math.abs(secsOf(r.start) - now) < 10);
+  async function save() {
+    setError("");
+    const list = rows.map((r, i) => ({ start: i === 0 ? 0 : secsOf(r.start), title: r.title.trim(), about: r.about.trim() }));
+    if (list.some((c) => !c.title)) return setError("Every chapter needs a title.");
+    if (rows.some((r, i) => bad(r, i))) return setError("Fix the times marked in red.");
+    const sorted = [...list].sort((a, b) => a.start - b.start);
+    if (sorted.some((c, i) => i && c.start - sorted[i - 1].start < 10)) return setError("Chapters must start at least 10 seconds apart.");
+    setBusy(true);
+    try {
+      await onSave(sorted);
+    } catch (e) {
+      setError(e.message || "Couldn't save the chapters.");
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="qchaplist editing" ref={box}>
+      <p className="qchapedithelp">Change a time, a title or what it's about. The first chapter always starts at 0:00.</p>
+      {rows.map((r, i) => {
+        const why = bad(r, i);
+        return (
+          <div key={r.key} data-k={r.key} className="qchapedit">
+            <span className="qchapn">{i + 1}</span>
+            <div className="qchapeditf">
+              <div className="qchapeditrow">
+                <input
+                  name="start"
+                  className={why ? "bad" : ""}
+                  value={i === 0 ? "0:00" : r.start}
+                  disabled={i === 0 || busy}
+                  title={why || (i === 0 ? "The first chapter starts the video" : "When it starts (m:ss)")}
+                  aria-label={`Chapter ${i + 1} start`}
+                  onChange={(e) => put(i, "start", e.target.value)}
+                />
+                <button type="button" className="iconbtn" title="Use the video's time now" aria-label={`Set chapter ${i + 1} to the video's time`} disabled={i === 0 || busy} onClick={() => put(i, "start", clock(now))}>
+                  <Icon name="clock" size={13} />
+                </button>
+                <input name="title" value={r.title} disabled={busy} placeholder="Chapter title" aria-label={`Chapter ${i + 1} title`} onChange={(e) => put(i, "title", e.target.value)} />
+                <button type="button" className="iconbtn danger" title="Remove this chapter" aria-label={`Remove chapter ${i + 1}`} disabled={rows.length < 2 || busy} onClick={() => setRows((x) => x.filter((_, j) => j !== i))}>
+                  <Icon name="trash" size={13} />
+                </button>
+              </div>
+              <input name="about" value={r.about} disabled={busy} placeholder="What it's about (optional)" aria-label={`Chapter ${i + 1} summary`} onChange={(e) => put(i, "about", e.target.value)} />
+              {why && <small className="qchapbad">{why}</small>}
+              {Number.isFinite(secsOf(r.start)) && (
+                <button type="button" className="linkish" onClick={() => onPick(i === 0 ? 0 : secsOf(r.start))}>Play from here</button>
+              )}
+            </div>
+          </div>
+        );
+      })}
+      <div className="qchapadd">
+        <button type="button" className="ghost sm" disabled={busy || nowTaken} title={nowTaken ? "A chapter already starts near here" : ""} onClick={() => add(Math.floor(now))}>
+          <Icon name="plus" size={13} /> Add at {clock(now)}
+        </button>
+        <button type="button" className="ghost sm" disabled={busy} onClick={() => add(Math.floor(endAdd))}>
+          <Icon name="plus" size={13} /> Add at the end
+        </button>
+      </div>
+      {error && <p className="qchapbad" role="alert">{error}</p>}
+      <div className="qchapfoot sticky">
+        <button type="button" className="qplango" disabled={busy} onClick={save}>
+          {busy ? <span className="qloader" aria-hidden="true" /> : <Icon name="check" size={14} />} Save chapters
+        </button>
+        <button type="button" className="ghost sm" disabled={busy} onClick={onCancel}>Cancel</button>
+      </div>
+    </div>
+  );
+}
+
+function Chapters({ chapters, made, now, onPick, thumb, onShortOf, onRedo, onRemove, onEdit }) {
   const at = chapterAt(chapters, now);
   const list = useRef(null);
   useEffect(() => {
@@ -430,6 +536,7 @@ function Chapters({ chapters, made, now, onPick, thumb, onShortOf, onRedo, onRem
         <small>
           {chapters.length} chapters{made?.style && STYLE_NAME[made.style] ? `, ${STYLE_NAME[made.style]}` : ""}
         </small>
+        <button type="button" className="ghost sm" onClick={onEdit}><Icon name="edit" size={13} /> Edit or add</button>
         <button type="button" className="linkish" onClick={onRedo}>Redo in Ask AI</button>
         <button type="button" className="linkish danger" onClick={onRemove}>Remove</button>
       </div>
@@ -437,7 +544,8 @@ function Chapters({ chapters, made, now, onPick, thumb, onShortOf, onRedo, onRem
   );
 }
 
-function Transcript({ cues, now, onPick, note, thumb, chapters = [], chaptersMade, onShortOf, onRedoChapters, onRemoveChapters }) {
+function Transcript({ cues, now, onPick, note, thumb, chapters = [], chaptersMade, onShortOf, onRedoChapters, onRemoveChapters, onEditChapters, duration }) {
+  const [editing, setEditing] = useState(false);
   const list = useRef(null);
   const has = chapters.length > 0;
   const [view, setView] = useState(has ? "chapters" : "transcript");
@@ -509,7 +617,12 @@ function Transcript({ cues, now, onPick, note, thumb, chapters = [], chaptersMad
           </label>
         )}
       </div>
-      {showChapters && <Chapters chapters={chapters} made={chaptersMade} now={now} onPick={onPick} thumb={thumb} onShortOf={onShortOf} onRedo={onRedoChapters} onRemove={onRemoveChapters} />}
+      {showChapters &&
+        (editing ? (
+          <ChaptersEdit chapters={chapters} now={now} duration={duration} onPick={onPick} onCancel={() => setEditing(false)} onSave={async (list) => (await onEditChapters(list), setEditing(false))} />
+        ) : (
+          <Chapters chapters={chapters} made={chaptersMade} now={now} onPick={onPick} thumb={thumb} onShortOf={onShortOf} onRedo={onRedoChapters} onRemove={onRemoveChapters} onEdit={() => setEditing(true)} />
+        ))}
       {!showChapters && cues.length > 0 && (
         <div className="qtranssearch">
           <Icon name="search" size={14} />
@@ -630,6 +743,11 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
     } catch {
       if (key) setPlans((m) => ({ ...m, [key]: "error" }));
     }
+  };
+  // by hand, from the Chapters tab (throws when it can't save, for the editor to show)
+  const editChapters = async (list) => {
+    const x = await api.put(`/api/signals1/${id}/chapters`, { chapters: list, style: p.chaptersMade?.style || "custom", by: "you" });
+    setP((old) => ({ ...old, chapters: x.chapters, chaptersMade: x.chaptersMade }));
   };
   const removeChapters = async () => {
     if (!confirm("Remove this session's chapters? You can make new ones in Ask AI.")) return;
@@ -801,6 +919,8 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
               onShortOf={(c, i) => askChat(`Make a Short of chapter ${i + 1}, "${c.title}" (${clock(c.start)}–${clock(c.end)}).`)}
               onRedoChapters={() => (setChat(true), setSend({ form: "chapters" }))}
               onRemoveChapters={removeChapters}
+              onEditChapters={editChapters}
+              duration={p.duration}
               thumb={(t) => `/api/signals1/${p.id}/thumb?t=${t.toFixed(1)}${source ? `&src=${source.id}` : ""}`} />
           </section>
 

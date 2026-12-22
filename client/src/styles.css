@@ -3956,3 +3956,28 @@ img, video { max-width: 100%; }
 .qchoicefoot small { color: var(--gq-muted); font-size: 11.5px; }
 .qchapform { margin: 12px 0 4px; padding: 12px; border-radius: 14px; border: 1px solid var(--gq-lime); background: var(--gq-surface); }
 .qchapform .qchoices { margin: 10px 0 0; padding: 0; border: 0; background: none; }
+
+/* the Chapters tab, editing: times, titles, summaries; add and remove */
+.qchapfoot .ghost.sm { display: inline-flex; align-items: center; gap: 5px; }
+.qchapedithelp { margin: 2px 4px 4px; color: var(--gq-muted); font-size: 12px; }
+.qchapedit { display: flex; gap: 8px; padding: 10px 8px; border-radius: 12px; border: 1px solid var(--gq-edge); background: var(--gq-surface); }
+.qchapn { flex: none; width: 20px; height: 20px; margin-top: 7px; border-radius: 50%; display: grid; place-items: center; background: rgba(var(--gq-ink-rgb), 0.1); color: var(--gq-strong); font: 700 11px var(--gq-head); }
+.qchapeditf { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.qchapeditrow { display: flex; align-items: center; gap: 5px; width: 100%; }
+.qchapedit input { height: 34px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--gq-edge); background: var(--gq-field); color: var(--gq-strong); font-size: 13px; min-width: 0; }
+.qchapedit input[name=start] { flex: 0 0 72px; text-align: center; font-variant-numeric: tabular-nums; font-weight: 600; }
+.qchapedit input[name=title] { flex: 1; font-weight: 700; font-family: var(--gq-head); }
+.qchapedit input[name=about] { width: 100%; height: 32px; font-size: 12.5px; color: var(--gq-text); }
+.qchapedit input:focus { border-color: var(--gq-lime); outline: none; }
+.qchapedit input.bad { border-color: #ff7a59; }
+.qchapedit input:disabled { opacity: 0.7; }
+.qchapedit .iconbtn { flex: none; width: 30px; height: 30px; padding: 0; display: grid; place-items: center; border-radius: 8px; border: 1px solid var(--gq-edge); background: none; color: var(--gq-muted); box-shadow: none; }
+.qchapedit .iconbtn:hover:not(:disabled) { color: var(--gq-strong); border-color: var(--gq-edge-strong); }
+.qchapedit .iconbtn.danger:hover:not(:disabled) { color: #ff7a59; border-color: #ff7a59; }
+.qchapedit .iconbtn:disabled { opacity: 0.35; }
+.qchapedit .linkish { font-size: 11.5px; }
+.qchapbad { margin: 0; color: #ff7a59; font-size: 12px; }
+:root[data-theme="light"] .gq .qchapbad { color: #c62828; }
+.qchapadd { display: flex; gap: 8px; flex-wrap: wrap; padding: 4px 2px; }
+.qchapadd .ghost.sm { display: inline-flex; align-items: center; gap: 5px; border-style: dashed; }
+.qchapfoot.sticky { position: sticky; bottom: -10px; margin-top: 4px; padding: 10px 6px; background: var(--gq-field); }
