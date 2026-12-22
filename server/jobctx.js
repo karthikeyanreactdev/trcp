@@ -8,7 +8,10 @@ export const jobCtx = new AsyncLocalStorage();
 export const STOPPED = "Stopped: nothing was saved.";
 
 // a new job's context
-export const newCtx = () => ({ stopped: false, children: new Set(), cleanups: [] });
+export const newCtx = () => ({ stopped: false, children: new Set(), cleanups: [], abort: new AbortController() });
+
+// the current job's stop signal, for work that can be cut off at once (a download)
+export const stopSignal = () => jobCtx.getStore()?.abort?.signal;
 
 // a program the current job started (returned as is)
 export function track(child) {
@@ -30,6 +33,7 @@ export function onStop(fn) {
 export function stopCtx(c) {
   if (!c || c.stopped) return;
   c.stopped = true;
+  c.abort?.abort(new Error(STOPPED));
   for (const ch of c.children) ch.kill("SIGTERM");
   setTimeout(() => {
     for (const ch of c.children) ch.kill("SIGKILL");

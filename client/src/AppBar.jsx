@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import Icon from "./Icon.jsx";
 import { SignIn } from "./SignIn.jsx";
 import { onRoute, sectionOf } from "./route.js";
+import { PROGRAMS_ONLY } from "./ui.js";
 import { getConfig, getUser, signOut } from "./gftn/session.js";
 
 // System / Light / Dark. Kept in this browser, because the sign-in page needs it before anyone is
@@ -18,7 +19,7 @@ const THEME_KEY = "clipforge.theme";
 function savedTheme() {
   try {
     const t = localStorage.getItem(THEME_KEY);
-    return THEMES.some((x) => x.id === t) ? t : "light";
+    return THEMES.some((x) => x.id === t) ? t : "dark";
   } catch {
     return "light";
   }
@@ -42,6 +43,29 @@ export function ThemeSwitch() {
         <button key={t.id} role="radio" aria-checked={theme === t.id} className={theme === t.id ? "on" : ""} onClick={() => choose(t.id)}>
           <span className={`themeswatch ${t.id}`} aria-hidden="true" />
           <span className="themelabel"><Icon name={t.icon} size={14} /> {t.label}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// Dark / light, in the account menu (same saved choice as the Settings theme cards)
+function ModeToggle() {
+  const [mode, setMode] = useState(() => (document.documentElement.dataset.theme === "light" ? "light" : "dark"));
+  function choose(id) {
+    setMode(id);
+    document.documentElement.dataset.theme = id;
+    try {
+      localStorage.setItem(THEME_KEY, id);
+    } catch {
+      /* no localStorage */
+    }
+  }
+  return (
+    <div className="modetoggle" role="radiogroup" aria-label="Appearance">
+      {[["dark", "moon", "Dark"], ["light", "sun", "Light"]].map(([id, icon, label]) => (
+        <button key={id} type="button" role="radio" aria-checked={mode === id} className={mode === id ? "on" : ""} onClick={() => choose(id)}>
+          <Icon name={icon} size={14} /> {label}
         </button>
       ))}
     </div>
@@ -105,6 +129,7 @@ function Account() {
         <div className="accountmenu">
           <b>{name}</b>
           {user.email && user.email !== name && <span>{user.email}</span>}
+          <ModeToggle />
           <button className="ghost" onClick={signOut}>Sign out</button>
         </div>
       )}
@@ -112,7 +137,9 @@ function Account() {
   );
 }
 
-const PLACES = [
+// new UI, step 1: only Programs (Studio and Settings are hidden, not removed)
+const PROGRAMS = [{ id: "events", href: "/programs", icon: "calendar", label: "Programs" }];
+const PLACES = PROGRAMS_ONLY ? PROGRAMS : [
   { id: "events", href: "/forums", icon: "calendar", label: "Events" },
   { id: "studio", href: "/signals", icon: "film", label: "Studio" },
   { id: "settings", href: "/settings", icon: "gear", label: "Settings" },
@@ -123,7 +150,7 @@ export function AppBar() {
   useEffect(() => onRoute(() => setHere(sectionOf())), []);
   return (
     <header className="appbar">
-      <a className="brand" href="/forums" aria-label="ClipForge Studio">
+      <a className="brand" href={PROGRAMS_ONLY ? "/programs" : "/forums"} aria-label="ClipForge Studio">
         <div className="logo" aria-hidden="true">C</div>
         <div className="brandname">
           <b>ClipForge</b>

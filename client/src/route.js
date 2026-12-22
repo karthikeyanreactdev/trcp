@@ -1,15 +1,19 @@
 // The app's addresses (plain paths; the server answers each with the same page):
+//   /programs   /programs/<id>[/projects|/settings]   new UI: GFTN programs; one program's tabs
+//   /programs/<id>/p/<project>                 new UI: a session's project (player, transcript, speakers, Signals)
 //   /forums   /forums/<id>   /forums/<id>/new      GFTN forums
 //   /signals  /signals/<id>                        Signals v1 and one of its projects
 //   /settings                                     AI, models, storage and appearance, for every tool
 //   /shorts5/<id> (and /shorts4, /shorts3, /shorts, /chapters, /recap)   the other tools
 import { useEffect, useState } from "react";
+import { PROGRAMS_ONLY } from "./ui.js";
 
 const TOOLS = { settings: "settings", signals: "signals1", shorts5: "shorts5", shorts4: "shorts4", shorts3: "shorts3", shorts: "shorts", chapters: "chapters", recap: "recap" };
-const PAGE = new RegExp(`^/(forums|${Object.keys(TOOLS).join("|")})(/|$)`);
+// /programs: the new UI's name for the forums list
+const PAGE = new RegExp(`^/(programs|forums|${Object.keys(TOOLS).join("|")})(/|$)`);
 const CHANGED = "app:route";
 
-export const inStudio = () => PAGE.test(location.pathname) && !/^\/forums(\/|$)/.test(location.pathname);
+export const inStudio = () => !PROGRAMS_ONLY && PAGE.test(location.pathname) && !/^\/(forums|programs)(\/|$)/.test(location.pathname);
 // Which top-bar section the address belongs to: Events, Studio or Settings.
 export const sectionOf = () => (!inStudio() ? "events" : location.pathname.startsWith("/settings") ? "settings" : "studio");
 export const toolOf = () => TOOLS[location.pathname.split("/")[1]] || "signals1";
@@ -36,6 +40,8 @@ function tidy() {
   const m = /^#\/forum\/([\w-]+)(\/new)?$/.exec(h) || /^#(signals1|shorts[345]?)(\/[\w-]+)?$/.exec(h);
   if (h.startsWith("#/forum/") && m) return go(`/forums/${m[1]}${m[2] || ""}`, { replace: true });
   if (m) return go(toolPath(m[1]) + (m[2] || ""), { replace: true });
+  // new UI, step 1: every other page is hidden, so every address shows Programs
+  if (PROGRAMS_ONLY && !/^\/programs(\/[\w-]+(\/(projects|settings|p\/[\w-]+(\/settings)?))?)?$/.test(location.pathname)) return go("/programs", { replace: true });
   if (h === "#/" || !PAGE.test(location.pathname)) go("/forums", { replace: true });
 }
 
@@ -44,6 +50,7 @@ function tidy() {
 export function startRouter() {
   tidy();
   window.addEventListener("hashchange", tidy);
+  if (PROGRAMS_ONLY) window.addEventListener("popstate", tidy);
   document.addEventListener("click", (e) => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     const a = e.target.closest?.("a[href]");

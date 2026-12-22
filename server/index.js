@@ -32,6 +32,8 @@ import { createTemplateStore } from "./card-templates.js";
 import { aiStatus, initKeys, saveKey, startLogin } from "./auth.js";
 import { createGftnAuth } from "./gftn-auth.js";
 import { mountGftnImport } from "./gftn-import.js";
+import { mountGftnThumbs } from "./gftn-thumbs.js";
+import { mountProgramSettings } from "./program-settings.js";
 import { ENGINES, availableEngines, runCli } from "./cli.js";
 import { jobCtx, newCtx, stopCtx, STOPPED } from "./jobctx.js";
 import { localOnly } from "./safe.js";
@@ -716,6 +718,9 @@ mountShorts5(app, { root: path.join(WORKSPACE, "shorts5"), jobs, startJob, chapt
 const signals1Store = mountSignals1(app, { root: path.join(WORKSPACE, "signals1"), jobs, startJob, chapterRoute, cardTemplates });
 // GFTN sessions become Signals v1 projects (several sessions in one project)
 mountGftnImport(app, { store: signals1Store, eventsRoot: path.join(WORKSPACE, "signals1-events"), uploads: UPLOADS, startJob, chapterRoute });
+mountGftnThumbs(app, { root: path.join(WORKSPACE, "gftn-thumbs"), uploads: UPLOADS, chapterRoute });
+// new UI: a GFTN program's own settings (logos, details, theme, templates)
+mountProgramSettings(app, { root: path.join(WORKSPACE, "program-settings"), chapterRoute });
 
 // Production: serve the built React app.
 const dist = path.join(ROOT, "dist");

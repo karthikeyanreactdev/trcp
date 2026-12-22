@@ -1,5 +1,7 @@
 // ---------- Signals v1: a copy of Shorts v5 (everything in it, Graphic video included) with its own
 // projects (workspace/signals1), defaults and code (signals1.js, signals1-graphic.js, …); v5 is untouched.
+import { lineThumb } from "./line-thumbs.js";
+import { streamChat, chatProviders } from "./project-chat.js";
 import fs from "node:fs";
 import path from "node:path";
 import express from "express";
@@ -130,6 +132,36 @@ export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTem
     try {
       const p = store.load(req.params.id);
       res.sendFile(await frameAt(p, store.dirOf(p.id), req.query.t));
+    } catch {
+      res.status(404).end();
+    }
+  });
+  // the AIs the chat can use here, with their models
+  app.get("/api/ai-chat/providers", async (req, res) => res.json({ providers: await chatProviders() }));
+  // the AI chat beside the project: answers stream back as plain text
+  app.post(`${B}/:id/chat`, express.json({ limit: "1mb" }), async (req, res) => {
+    let p;
+    try {
+      p = store.load(req.params.id);
+    } catch {
+      return res.status(404).json({ error: "No such project." });
+    }
+    try {
+      await streamChat(p, req.body, res);
+    } catch (e) {
+      if (!res.headersSent) res.status(500).json({ error: e.message });
+      else res.end();
+    }
+  });
+  // a small picture of one video of the project at ?t (seconds), for the transcript
+  app.get(`${B}/:id/thumb`, async (req, res) => {
+    try {
+      const p = store.load(req.params.id);
+      const src = sourcesOf(p).find((s) => s.id === req.query.src) || sourcesOf(p)[0];
+      if (!src?.path || !fs.existsSync(src.path)) return res.status(404).end();
+      const t = Math.min(Number(req.query.t) || 0, Math.max(0, (src.duration || 0) - 0.2));
+      res.set("Cache-Control", "private, max-age=604800");
+      res.sendFile(await lineThumb(src.path, store.dirOf(p.id), src.id, t));
     } catch {
       res.status(404).end();
     }

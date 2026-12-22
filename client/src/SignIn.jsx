@@ -6,6 +6,7 @@
 // key), shown in an iframe; the page posts {type: token|error|expired} back to this window.
 import { useEffect, useRef, useState } from "react";
 import { signIn, useToken as signInWithToken } from "./gftn/session.js";
+import QuantumField, { QuantumOrbit } from "./QuantumField.jsx";
 
 function pageTheme() {
   const t = document.documentElement.dataset.theme;
@@ -99,7 +100,7 @@ function TokenForm({ onDone, onCancel, title = "Use a token" }) {
 
 // The sign-in page; with `onClose` it opens over the page instead (when signing in is optional).
 export function SignIn({ config, onSignedIn, onClose }) {
-  const page = `authpage${onClose ? " tokenback" : ""}`;
+  const page = `authpage gq${onClose ? " tokenback" : ""}`;
   const [email, setEmail] = useState(DEFAULT_EMAIL);
   const [password, setPassword] = useState(DEFAULT_PASSWORD);
   const [show, setShow] = useState(false);
@@ -128,17 +129,11 @@ export function SignIn({ config, onSignedIn, onClose }) {
     }
   }
 
-  if (paste) return <div className={page}><TokenForm onDone={onSignedIn} onCancel={() => setPaste(false)} /></div>;
-  return (
-    <div className={page}>
-      <form className="authcard" onSubmit={submit} noValidate>
-        <div className="brand">
-          <div className="logo" aria-hidden="true">C</div>
-          <div>
-            <b>ClipForge</b>
-            <span>Studio</span>
-          </div>
-        </div>
+  const form = paste ? (
+    <TokenForm onDone={onSignedIn} onCancel={() => setPaste(false)} />
+  ) : (
+      <form className="authcard gqspot" onSubmit={submit} noValidate>
+        <span className="gqbadge"><i /> Secure sign-in</span>
         <h1>Sign in</h1>
         <p className="authsub">Use your GFTN account.</p>
 
@@ -175,6 +170,69 @@ export function SignIn({ config, onSignedIn, onClose }) {
         <button type="button" className="ghost" onClick={() => setPaste(true)} disabled={busy}>Paste a token instead</button>
         {onClose && <button type="button" className="ghost" onClick={onClose} disabled={busy}>Cancel</button>}
       </form>
+  );
+  // over the page (signing in is optional there): just the form
+  if (onClose) return <div className={page}><QuantumField />{form}</div>;
+  // the full GFTN sign-in page: a header, the hero and the form side by side (centred), a footer
+  return (
+    <div className={page}>
+      <QuantumField />
+      <div className="gqframe">
+        <header className="gqtop">
+          <div className="brand">
+            <div className="logo" aria-hidden="true">C</div>
+            <div>
+              <b>ClipForge</b>
+              <span>Studio</span>
+            </div>
+          </div>
+          <span className="gqtopnote"><i className="gqdot" /> A <b>GFTN</b> studio</span>
+        </header>
+        <main className="gqstage">
+          <section className="gqhero">
+            <span className="gqkicker">Global Finance &amp; Technology Network</span>
+            <h2>Every session,<br /><em>a story worth sharing.</em></h2>
+            <p>Turn GFTN programme replays into Shorts, Signals and highlight videos, framed on the speaker and captioned in minutes.</p>
+            <ul className="gqstats">
+              <li className="gqspot"><i className="gqdot" /><b>Programs</b><span>Forums and replays</span></li>
+              <li className="gqspot"><i className="gqdot" /><b>Shorts</b><span>9:16 and 16:9</span></li>
+              <li className="gqspot"><i className="gqdot" /><b>Signals</b><span>Key ideas, as video</span></li>
+            </ul>
+            <Waves />
+          </section>
+          <div className="gqcardwrap">
+            <QuantumOrbit />
+            {form}
+          </div>
+        </main>
+        <footer className="gqfoot">
+          <span>© {new Date().getFullYear()} Global Finance &amp; Technology Network</span>
+          <span>Innovating Finance. For Everyone.</span>
+        </footer>
+      </div>
     </div>
+  );
+}
+
+// a few slow waves under the hero text (a wavefunction)
+function Waves() {
+  const path = (amp, ph) => {
+    let d = "";
+    for (let x = 0; x <= 600; x += 10) d += `${x ? "L" : "M"}${x},${(40 + amp * Math.sin(x / 48 + ph)).toFixed(1)}`;
+    return d;
+  };
+  return (
+    <svg className="gqwaves" viewBox="0 0 600 80" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="gqwg" x1="0" x2="1">
+          <stop offset="0" stopColor="#11d7f7" stopOpacity="0" />
+          <stop offset="0.5" stopColor="#11d7f7" />
+          <stop offset="1" stopColor="#d0ef1b" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <path d={path(18, 0)} />
+      <path d={path(12, 1.6)} />
+      <path d={path(24, 3.1)} />
+    </svg>
   );
 }

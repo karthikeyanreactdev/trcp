@@ -1,0 +1,12 @@
+<!-- The Signals mark: a heartbeat (ECG) trace, from the MyGFTN web app (SignalsPulseMark, SIGNALS_PULSE).
+     Transparent; the stroke is currentColor (lime #B7E900 where nothing sets it). The bright piece runs
+     along a faint copy of the line; with reduced motion it is one still line. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 28" width="48" height="28" fill="none" color="#B7E900">
+  <style>
+    @media (prefers-reduced-motion: reduce) { .ghost { display: none; } .trace { stroke-dasharray: none; } }
+  </style>
+  <path class="ghost" d="M2 18 H12 q1.5 -2.5 3 0 H18 l1 2.5 l2.2 -11 l2.4 13.5 l1.6 -5 H30 q2.5 -4 5 0 H45" pathLength="100" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path class="trace" d="M2 18 H12 q1.5 -2.5 3 0 H18 l1 2.5 l2.2 -11 l2.4 13.5 l1.6 -5 H30 q2.5 -4 5 0 H45" pathLength="100" stroke="currentColor" stroke-width="2.2" stroke-dasharray="26 200" stroke-linecap="round" stroke-linejoin="round">
+    <animate attributeName="stroke-dashoffset" from="26" to="-100" dur="2.4s" repeatCount="indefinite"/>
+  </path>
+</svg>

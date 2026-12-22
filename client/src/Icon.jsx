@@ -42,6 +42,19 @@ const PATHS = {
   gear: "M12 9a3 3 0 100 6 3 3 0 000-6zM12 2v3M12 19v3M4.9 4.9L7 7M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1",
   calendar: "M4 6h16v14H4zM4 10h16M8 3v5M16 3v5",
   volume: "M4 9h4l5-4v14l-5-4H4zM16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12",
+  mute: "M4 9h4l5-4v14l-5-4H4zM16 9l5 6M21 9l-5 6",
+  volumelow: "M4 9h4l5-4v14l-5-4H4zM16.5 8.5a5 5 0 010 7",
+  full: "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5",
+  unfull: "M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5",
+  pip: "M3 5h18v14H3zM12 12h7v5h-7z",
+  cc: "M3 5h18v14H3zM10.5 10a2.5 2.5 0 100 4M17 10a2.5 2.5 0 100 4",
+  back10: "M4 12a8 8 0 108-8H8M10 1L7 4l3 3M10 10v5M13 10h2v5h-2z",
+  fwd10: "M20 12a8 8 0 11-8-8h4M14 1l3 3-3 3M10 10v5M13 10h2v5h-2z",
+  quote: "M5 18c2-1 3-3 3-6H5V6h5v6c0 4-2 6-5 7zM14 18c2-1 3-3 3-6h-3V6h5v6c0 4-2 6-5 7z",
+  send: "M4 12l16-8-6 16-2.5-6.5zM11.5 13.5L20 4",
+  chat: "M4 5h16v11H9l-5 4zM8 9h8M8 12h5",
+  stop: "M7 7h10v10H7z",
+  user: "M12 12a4 4 0 100-8 4 4 0 000 8zM4 21a8 8 0 0116 0",
 };
 
 export default function Icon({ name, size = 16, className = "" }) {

@@ -11,6 +11,7 @@ import path from "node:path";
 import { downloadMovie } from "./download.js";
 import { createEventStore, slimEvent, rosterLine } from "./signals1-events.js";
 import { parseSrt } from "./srt.js";
+import { onStop } from "./jobctx.js";
 import { sourcesOf, makeSource, setSources } from "./signals1-sources.js";
 
 const TAGS = ["bold", "fresh", "insightful"];
@@ -106,6 +107,7 @@ export function mountGftnImport(app, { store, eventsRoot, uploads, startJob, cha
         sessionTitle: p.gftn.sessionTitle,
         duration: p.duration,
         thumbnail: p.gftn.thumbnail || "",
+        videoId: p.gftn.videoId || "",
         updatedAt: p.updatedAt,
         videos: (p.sources || []).length || 1,
         sessions: (p.gftn.sessions || []).map((x) => x.title),
@@ -175,6 +177,8 @@ export function mountGftnImport(app, { store, eventsRoot, uploads, startJob, cha
         if (!p) {
           const title = added.length === 1 ? added[0].title : `${forum.title} · ${added.length} sessions`;
           p = await store.create(added[0].path, title.slice(0, 120));
+          const made = p.id;
+          onStop(() => store.remove(made)); // cancelled before it was ready: no half-made project
         }
         const before = into ? sourcesOf(store.load(p.id)) : [];
         p = await setSources(store, p.id, [...before, ...added], { quotes, update });

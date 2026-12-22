@@ -4,7 +4,7 @@
 //   /forums/<id>/new    the forum's sessions with replays: search and filters (day, stage, topic, access, Signals);
 //                       the picked sessions become one Signals v1 project (one video each, on one timeline)
 //   /forums/<id>/add/<project>   the same, adding the picked sessions to that project
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
 import { go, onRoute } from "./route.js";
 import { AppBar } from "./AppBar.jsx";
@@ -15,14 +15,21 @@ import {
 } from "./gftn/api.js";
 import { getConfig } from "./gftn/session.js";
 import { CATEGORY_LABEL, TOPIC_LABEL } from "./gftn/signal.js";
+import { PROGRAMS_ONLY } from "./ui.js";
+import QuantumField from "./QuantumField.jsx";
+import { ProgramProjects, ProgramSettings } from "./ProgramTabs.jsx";
+import SessionImage from "./SessionImage.jsx";
+import SignalsPulse from "./SignalsPulse.jsx";
+import ProgramProject from "./ProgramProject.jsx";
 
 function dateRange(e) {
   return String(e.displaydate || [e.sdate, e.edate].filter(Boolean).map((d) => d.slice(0, 10)).join(" – ")).replace(/​/g, "");
 }
 
-function Shell({ title, back, actions, children }) {
+export function Shell({ title, kicker, back, actions, children, side, className = "" }) {
   return (
-    <div className="portal">
+    <div className={`portal gq${side ? " withside" : ""} ${className}`.trim()}>
+      <QuantumField />
       <AppBar />
       <main className="portalmain">
         <div className="portalhead">
@@ -32,12 +39,14 @@ function Shell({ title, back, actions, children }) {
                 <Icon name="prev" size={14} /> {back.label}
               </a>
             )}
+            {kicker && <span className="gqkicker">{kicker}</span>}
             <h1>{title}</h1>
           </div>
           {actions}
         </div>
         {children}
       </main>
+      {side}
     </div>
   );
 }
@@ -82,20 +91,27 @@ function Forums() {
   useEffect(load, []);
 
   return (
-    <Shell title="Forums">
-      <p className="portalnote">Past and ongoing forums that have session replays. Pick one to see its videos or make a new one.</p>
-      {state.loading && <Loading text="Loading forums and their replays…" />}
+    <Shell title={PROGRAMS_ONLY ? "Programs" : "Forums"} kicker="GFTN" actions={state.forums?.length ? <span className="gqcount"><b>{state.forums.length}</b> with replays</span> : null}>
+      <p className="portalnote">{PROGRAMS_ONLY ? "Past and ongoing programs that have session replays." : "Past and ongoing forums that have session replays. Pick one to see its videos or make a new one."}</p>
+      {state.loading && <Loading text={PROGRAMS_ONLY ? "Loading programs and their replays…" : "Loading forums and their replays…"} />}
+      {state.loading && (
+        <div className="forumgrid" aria-hidden="true">
+          {Array.from({ length: 6 }, (_, i) => <div key={i} className="forumcard gqskel"><div className="forumimg" /><div className="forumbody"><i /><i /></div></div>)}
+        </div>
+      )}
       {state.error && <Failed error={state.error} retry={load} />}
-      {state.forums && !state.forums.length && <p className="portalnote">No forum has replays yet.</p>}
+      {state.forums && !state.forums.length && <p className="portalnote">{PROGRAMS_ONLY ? "No program has replays yet." : "No forum has replays yet."}</p>}
       <div className="forumgrid">
         {state.forums?.map((f) => (
-          <a key={f.id} className="forumcard" href={`/forums/${f.id}`}>
-            <div className="forumimg">{f.thumbnail ? <img src={f.thumbnail} alt="" loading="lazy" /> : <Icon name="film" size={28} />}</div>
-            <div className="forumbody">
+          // new UI: a program opens its sessions (/programs/<id>)
+          <a key={f.id} className="forumcard gqspot" href={PROGRAMS_ONLY ? `/programs/${f.id}` : `/forums/${f.id}`}>
+            <div className="forumimg"><SessionImage src={f.thumbnail} size={28} /><span className="gqsheen" />
               <div className="forumtags">
                 {f.phase === "live" ? <span className="pill live">Live</span> : <span className="pill">Past</span>}
                 {f.replays != null && <span className="pill soft">{f.replays} replays</span>}
               </div>
+            </div>
+            <div className="forumbody">
               <b>{f.title}</b>
               <span>{[dateRange(f), f.city || f.country].filter(Boolean).join(" · ")}</span>
             </div>
@@ -439,7 +455,7 @@ function PickSessions({ id, into }) {
                       {s.stage && <span className="chip">{s.stage}</span>}
                       {s.category && <span className="chip">{s.category}</span>}
                       {accessOf(s) && <span className={`chip${/premium/i.test(accessOf(s)) ? " gold" : ""}`}>{accessOf(s)}</span>}
-                      {hasSignals(s) && <span className="chip sig"><Icon name="sparkle" size={12} /> Signals</span>}
+                      {hasSignals(s) && <span className="chip sig"><SignalsPulse width={20} /> Signals</span>}
                     </span>
                     {via.length > 0 && <span className="sessvia">With {via.join(", ")}</span>}
                     {no && <span className="sessvia">{inProject.has(s.id) ? "In the project already" : "Replay locked for this account"}</span>}
@@ -457,9 +473,254 @@ function PickSessions({ id, into }) {
   );
 }
 
+// ---------- new UI, step 2: one program's sessions ----------
+// Every session of the program (from the GFTN agenda, asked each time), with search, day tabs and
+// filters. Nothing is picked or made here yet.
+const DAY_FMT = { day: "numeric", month: "short" };
+const dayOf = (s) => (s.session_date ? new Date(`${s.session_date.slice(0, 10)}T00:00:00`).toLocaleDateString(undefined, DAY_FMT) : "");
+
+// The program page: three tabs (Sessions, Projects, Settings), each its own address:
+//   /programs/<id>   /programs/<id>/projects   /programs/<id>/settings
+const PROGRAM_TABS = [
+  { id: "sessions", label: "Sessions", icon: "calendar" },
+  { id: "projects", label: "Projects", icon: "film" },
+  { id: "settings", label: "Settings", icon: "gear" },
+];
+
+function ProgramSessions({ id, tab = "sessions" }) {
+  const [agenda, setAgenda] = useState(null);
+  const [error, setError] = useState("");
+  const [filters, setFilters] = useState({ ...NO_FILTERS, replayOnly: false });
+  const set = (patch) => setFilters((f) => ({ ...f, ...patch }));
+  const [projects, setProjects] = useState(null); // our projects made from this program's sessions
+  const load = () => {
+    setError("");
+    setAgenda(null);
+    forumAgenda(id).then(setAgenda).catch((e) => setError(e.message));
+    api.get(`/api/gftn/events/${id}/projects`).then(setProjects).catch(() => setProjects([]));
+  };
+  useEffect(load, [id]);
+
+  const all = agenda?.sessions || [];
+  const replays = useMemo(() => all.filter(hasReplay).length, [all]);
+  const options = useMemo(() => {
+    const topics = topicOptions(all);
+    const counted = (names, key) => names.map((name) => [name, `${name} (${all.filter((s) => String(s[key] || "").trim() === name).length})`]);
+    return {
+      days: dayOptions(all),
+      stages: counted(stageOptions(all), "stage"),
+      topics: counted(topics, "category"),
+      topicLabel: topicWord(topics),
+      access: accessOptions(all),
+      signals: [true, false].every((v) => all.some((s) => hasSignals(s) === v)) ? [["yes", "With Signals"], ["no", "Without Signals"]] : [],
+    };
+  }, [all]);
+  // which projects each session is in (a project keeps its first session's id and every session's title)
+  const projectsOf = useMemo(() => {
+    const m = new Map();
+    for (const s of all) {
+      const title = String(s.title || "").trim();
+      const of = (projects || []).filter((p) => String(p.sessionId) === String(s.id) || (title && (p.sessions || []).some((t) => String(t).trim() === title)));
+      if (of.length) m.set(s.id, of);
+    }
+    return m;
+  }, [all, projects]);
+  const rows = useMemo(() => filterSessions(all, filters), [all, filters]);
+  const clean = { ...NO_FILTERS, replayOnly: false };
+  const filtered = Object.keys(clean).some((k) => (k === "query" ? filters.query.trim() : filters[k] !== clean[k]));
+  const ev = agenda?.event || {};
+
+  // a session → its own project (made the first time: the replay is downloaded with its
+  // subtitles and Signals), then opened
+  const [making, setMaking] = useState(null); // { session, step, progress, jobId? } or { session, error }
+  const cancelled = useRef(false);
+  async function cancelMaking() {
+    cancelled.current = true;
+    const jobId = making?.jobId;
+    setMaking((m) => m && { ...m, stopping: true, step: "Cancelling…" });
+    if (jobId) await api.post(`/api/jobs/${jobId}/stop`, {}).catch(() => {});
+    else setMaking(null); // still asking GFTN for the links: nothing to stop on our side
+  }
+  async function openSession(s) {
+    if (making && !making.error) return;
+    const mine = (projects || []).find((p) => String(p.sessionId) === String(s.id) && p.videos === 1);
+    if (mine) return go(`/programs/${id}/p/${mine.id}`);
+    cancelled.current = false;
+    setMaking({ session: s, step: "Getting the replay and its Signals…", progress: 0 });
+    try {
+      const [links, signals] = await Promise.all([replayLinks(s.video.id), sessionSignals(id, s).catch(() => [])]);
+      if (!links.fileUrl) throw new Error("This session's replay has no video link on GFTN.");
+      const items = [{ session: s, fileUrl: links.fileUrl, subtitleUrl: links.subtitleUrl, signals: signals.map((x) => ({ kind: x.category, text: x.quote, speakerName: x.speakerName })) }];
+      if (cancelled.current) return;
+      const { jobId } = await api.post("/api/gftn/import", { event: { ...ev, id }, sessions: all, items });
+      setMaking((m) => m && { ...m, jobId });
+      if (cancelled.current) await api.post(`/api/jobs/${jobId}/stop`, {}).catch(() => {});
+      const result = await waitForJob(jobId, (j) => setMaking((m) => m && (m.stopping ? m : { ...m, step: j.step || m.step, progress: j.progress ?? m.progress })));
+      const pid = result?.projects?.[0];
+      if (!pid) throw new Error("The project wasn't made.");
+      go(`/programs/${id}/p/${pid}`);
+    } catch (e) {
+      if (cancelled.current) return setMaking(null); // cancelled: the download and any half-made project are gone
+      setMaking((m) => ({ ...m, error: e.message }));
+    }
+  }
+
+  return (
+    <Shell
+      kicker="Program"
+      title={ev.title || (error ? "Program" : "Loading…")}
+      back={{ href: "/programs", label: "All programs" }}
+      actions={agenda ? <span className="gqcount"><b>{all.length}</b> sessions · {replays} with replays</span> : null}
+    >
+      {agenda && <p className="portalnote">{[dateRange(ev), ev.city || ev.country].filter(Boolean).join(" · ") || "All sessions of this program."}</p>}
+      <nav className="gqtabs" aria-label="Program">
+        {PROGRAM_TABS.map((t) => (
+          <a key={t.id} href={t.id === "sessions" ? `/programs/${id}` : `/programs/${id}/${t.id}`} className={tab === t.id ? "on" : ""} aria-current={tab === t.id ? "page" : undefined}>
+            <Icon name={t.icon} size={15} /> {t.label}
+            {t.id === "sessions" && agenda && <small>{all.length}</small>}
+            {t.id === "projects" && projects && <small>{projects.length}</small>}
+          </a>
+        ))}
+      </nav>
+      {error && <Failed error={error} retry={load} />}
+      {making && (
+        <div className="gqmodal" role="presentation">
+          <div className="gqmaking" role="dialog" aria-modal="true" aria-label="Making the project">
+            <span className="gqkicker">{making.error ? "Couldn't make the project" : "New project"}</span>
+            <h3>{making.session.title}</h3>
+            {making.error ? (
+              <>
+                <p className="gqerr" role="alert">{making.error}</p>
+                <div className="gqmakingbtns">
+                  <button type="button" className="ghost" onClick={() => setMaking(null)}>Close</button>
+                  <button type="button" onClick={() => openSession(making.session)}>Try again</button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p>{making.step}</p>
+                <div className="gqmakingbar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((making.progress || 0) * 100)}>
+                  <i style={{ width: `${Math.max(4, (making.progress || 0) * 100)}%` }} />
+                </div>
+                <small>The replay is downloaded once; next time the project opens at once.</small>
+                <div className="gqmakingbtns">
+                  <button type="button" className="ghost" onClick={cancelMaking} disabled={making.stopping}>
+                    {making.stopping ? "Cancelling…" : "Cancel"}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+      {tab === "projects" && <ProgramProjects projects={projects} projectsOf={projectsOf} sessions={all} programId={id} />}
+      {tab === "settings" && <ProgramSettings id={id} event={ev} sessions={all} />}
+      {tab === "sessions" && !agenda && !error && (
+        <div className="gqsesslist" aria-hidden="true">
+          {Array.from({ length: 6 }, (_, i) => <div key={i} className="gqsess gqskel"><div className="gqsessimg forumimg" /><div className="gqsessbody"><i /><i /></div></div>)}
+        </div>
+      )}
+      {tab === "sessions" && agenda && (
+        <>
+          <div className="filters gqfilters">
+            <div className="searchbox">
+              <Icon name="search" size={15} />
+              <input
+                type="text"
+                placeholder="Search sessions, speakers, stages"
+                value={filters.query}
+                onChange={(e) => set({ query: e.target.value })}
+                onKeyDown={(e) => e.key === "Escape" && set({ query: "" })}
+                aria-label="Search sessions"
+              />
+              {filters.query && <button className="linkbtn" onClick={() => set({ query: "" })} aria-label="Clear search"><Icon name="x" size={14} /></button>}
+            </div>
+            <FilterMenu label="Stage" all="All stages" options={options.stages} value={filters.stage} onChange={(stage) => set({ stage })} />
+            <FilterMenu label={options.topicLabel} all={options.topicLabel === "Rewiring" ? "All Rewirings" : "All topics"} options={options.topics} value={filters.topic} onChange={(topic) => set({ topic })} />
+            <FilterMenu label="Access" all="All access" options={options.access} value={filters.access} onChange={(access) => set({ access })} />
+            <FilterMenu label="Signals" all="Signals: any" options={options.signals} value={filters.signals} onChange={(signals) => set({ signals })} />
+            <label className="gqtoggle">
+              <input type="checkbox" checked={filters.replayOnly} onChange={(e) => set({ replayOnly: e.target.checked })} />
+              <span /> Replays only
+            </label>
+            {filtered && <button className="linkbtn" onClick={() => setFilters(clean)}>Clear filters</button>}
+          </div>
+          {options.days.length > 1 && (
+            <div className="daytabs gqdays" role="group" aria-label="Day">
+              {[{ value: "", label: "All days" }, ...options.days].map((d) => (
+                <button key={d.value} aria-pressed={filters.day === d.value} className={filters.day === d.value ? "on" : ""} onClick={() => set({ day: d.value })}>
+                  {d.label} {d.sub && <small>{d.sub}</small>}
+                </button>
+              ))}
+            </div>
+          )}
+          <p className="portalnote gqshown">
+            Showing <b>{rows.length}</b> of {all.length} sessions
+          </p>
+          <div className="gqsesslist">
+            {rows.map(({ s, via }) => {
+              const ppl = people(s);
+              const replay = hasReplay(s);
+              const used = projectsOf.get(s.id) || [];
+              return (
+                <article
+                  key={s.id}
+                  className={`gqsess gqspot${replay ? "" : " noreplay"}${canFetchReplay(s) ? " open" : ""}`}
+                  {...(canFetchReplay(s) ? { role: "link", tabIndex: 0, onClick: () => openSession(s), onKeyDown: (e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), openSession(s)), "aria-label": `Open ${s.title}` } : {})}
+                >
+                  <div className="gqsessimg forumimg">
+                    <SessionImage src={s.video?.thumbnail_url} videoId={s.video?.id} icon={replay ? "film" : "calendar"} />
+                    <span className="gqsheen" />
+                    <div className="forumtags">
+                      {replay ? <span className="pill live gqplay">Replay</span> : <span className="pill">No replay yet</span>}
+                      {used.length > 0 && <span className="pill soft gqinproj" title={used.map((p) => p.title).join("\n")}>In {used.length} project{used.length === 1 ? "" : "s"}</span>}
+                    </div>
+                  </div>
+                  <div className="gqsessbody">
+                    <span className="gqwhen">
+                      {[dayOf(s), s.stime && `${hhmm(s.stime)}–${hhmm(s.etime)}`].filter(Boolean).join(" · ")}
+                    </span>
+                    <h3>{s.title}</h3>
+                    {ppl.length > 0 && (
+                      <div className="gqpeople">
+                        <span className="gqfaces" aria-hidden="true">
+                          {ppl.slice(0, 4).map((p, i) => (p.image || p.photo ? <img key={i} src={p.image || p.photo} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <i key={i}>{String(p.name || "?").slice(0, 1)}</i>))}
+                        </span>
+                        <span className="gqnames">{ppl.map((p) => p.name).join(", ")}</span>
+                      </div>
+                    )}
+                    <div className="gqchips">
+                      {s.stage && <span className="chip">{s.stage}</span>}
+                      {s.category && <span className="chip">{s.category}</span>}
+                      {accessOf(s) && <span className={`chip${/premium/i.test(accessOf(s)) ? " gold" : ""}`}>{accessOf(s)}</span>}
+                      {hasSignals(s) && <span className="chip sig"><SignalsPulse width={20} /> Signals</span>}
+                    </div>
+                    {via.length > 0 && <span className="sessvia">Matches {via.join(", ")}</span>}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+          {!rows.length && (
+            <p className="portalnote">
+              No sessions match your search or filters. <button className="linkbtn" onClick={() => setFilters(clean)}>Clear filters</button>
+            </p>
+          )}
+        </>
+      )}
+    </Shell>
+  );
+}
+
 export default function Portal() {
   const [path, setPath] = useState(location.pathname);
   useEffect(() => onRoute(() => setPath(location.pathname)), []);
+  if (PROGRAMS_ONLY) {
+    const proj = /^\/programs\/([\w-]+)\/p\/([\w-]+)(?:\/(settings))?$/.exec(path);
+    if (proj) return <ProgramProject key={proj[2]} programId={proj[1]} id={proj[2]} tab={proj[3] || "watch"} />;
+    const one = /^\/programs\/([\w-]+)(?:\/(projects|settings))?$/.exec(path);
+    return one ? <ProgramSessions key={one[1]} id={one[1]} tab={one[2] || "sessions"} /> : <Forums />;
+  }
   const add = /^\/forums\/([\w-]+)\/add\/([\w-]+)$/.exec(path);
   if (add) return <PickSessions key={path} id={add[1]} into={add[2]} />;
   const m = /^\/forums\/([\w-]+)(\/new)?$/.exec(path);

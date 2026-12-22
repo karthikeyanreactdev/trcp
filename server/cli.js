@@ -34,7 +34,7 @@ const GROK_RULES =
   "You are answering a writing request, not doing a coding task. Do not create, read or edit files, do not run commands, do not use subagents. Put the complete answer directly in your reply.";
 
 // Every Grok tool except web search/fetch: without them it can only answer in the reply.
-const GROK_NO_TOOLS = [
+export const GROK_NO_TOOLS = [
   "read_file", "write", "search_replace", "run_terminal_command", "grep", "list_dir", "todo_write",
   "get_command_or_subagent_output", "kill_command_or_subagent", "monitor", "ask_user_question",
   "search_tool", "image_gen", "image_edit", "reference_to_video",

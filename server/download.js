@@ -6,6 +6,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { probe } from "./ffmpeg.js";
+import { STOPPED, stopSignal } from "./jobctx.js";
 
 const VIDEO_EXT = /\.(mp4|mkv|mov|avi|webm|m4v|ts|mpg|mpeg|wmv|flv)$/i;
 const TYPE_EXT = { "video/mp4": ".mp4", "video/x-matroska": ".mkv", "video/quicktime": ".mov", "video/webm": ".webm", "video/x-msvideo": ".avi", "video/mp2t": ".ts" };
@@ -55,7 +56,8 @@ export async function downloadMovie(link, uploadsDir, update) {
   }
 
   update({ step: "Connecting…", progress: 0 });
-  const res = await fetch(url, { redirect: "follow", headers: { "User-Agent": "Mozilla/5.0 (Macintosh) TamilRecapStudio" } });
+  const signal = stopSignal(); // Stop cuts the download off at once
+  const res = await fetch(url, { signal, redirect: "follow", headers: { "User-Agent": "Mozilla/5.0 (Macintosh) TamilRecapStudio" } });
   if (!res.ok) throw new Error(`The link answered ${res.status} ${res.statusText}. Check it opens in a browser without signing in.`);
   const type = (res.headers.get("content-type") || "").toLowerCase();
   if (type.startsWith("text/html")) {
@@ -81,12 +83,17 @@ export async function downloadMovie(link, uploadsDir, update) {
     const speed = got / ((now - t0) / 1000);
     const left = total && speed ? (total - got) / speed : 0;
     const eta = left ? ` · ${left >= 90 ? `${Math.round(left / 60)} min` : `${Math.round(left)} s`} left` : "";
-    update({ step: `Downloading ${mb(got)}${total ? ` of ${mb(total)}` : ""} · ${mb(speed)}/s${eta}`, progress: total ? got / total : 0, quiet: true });
+    try {
+      update({ step: `Downloading ${mb(got)}${total ? ` of ${mb(total)}` : ""} · ${mb(speed)}/s${eta}`, progress: total ? got / total : 0, quiet: true });
+    } catch (e) {
+      body.destroy(e); // the job was stopped
+    }
   });
   try {
-    await pipeline(body, fs.createWriteStream(part));
+    await pipeline(body, fs.createWriteStream(part), ...(signal ? [{ signal }] : []));
   } catch (e) {
-    fs.rmSync(part, { force: true });
+    fs.rmSync(part, { force: true }); // nothing half downloaded is kept
+    if (signal?.aborted) throw new Error(STOPPED);
     throw new Error(`The download stopped: ${e.message}`);
   }
   fs.renameSync(part, out);
