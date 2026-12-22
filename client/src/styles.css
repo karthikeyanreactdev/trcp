@@ -2627,10 +2627,7 @@ img, video { max-width: 100%; }
 .gqstage { display: grid; grid-template-columns: minmax(0, 1fr) 440px; align-items: center; gap: clamp(48px, 7vw, 112px); padding: 24px 0 48px; }
 .gqhero { animation: qrise 0.8s 0.1s var(--gq-ease) both; }
 .gqhero h2 { margin: 24px 0 24px; font: 800 clamp(40px, 5.2vw, 72px)/1.02 var(--gq-head); letter-spacing: -0.035em; color: var(--gq-strong); text-shadow: 0 0 40px rgba(var(--gq-cyan-rgb), 0.25); }
-.gqhero h2 em {
-  font-style: normal; background: none; color: var(--gq-lime-ink);
-  -webkit-background-clip: text; background-clip: text; color: transparent; text-shadow: none; animation: qshine 6s linear infinite;
-}
+.gqhero h2 em { font-style: normal; color: var(--gq-lime-ink); text-shadow: none; }
 .gqhero p { max-width: 520px; margin: 0; font-size: 18px; line-height: 1.65; color: var(--gq-muted); }
 .gqstats { list-style: none; padding: 0; margin: 40px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; max-width: 560px; }
 .gqstats li {
