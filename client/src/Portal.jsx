@@ -4,6 +4,7 @@
 //   /forums/<id>/new    the forum's sessions with replays: search and filters (day, stage, topic, access, Signals);
 //                       the picked sessions become one Signals v1 project (one video each, on one timeline)
 //   /forums/<id>/add/<project>   the same, adding the picked sessions to that project
+import { ask } from "./dialog.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
 import { go, onRoute } from "./route.js";
@@ -137,7 +138,7 @@ function Forum({ id }) {
   useEffect(load, [id]);
   async function remove(p) {
     const n = p.renders.length;
-    if (!confirm(`Delete the project “${p.title}”${n ? ` and its ${n} finished video${n === 1 ? "" : "s"}` : ""}? This can't be undone. The session's original video is kept.`)) return;
+    if (!(await ask(`Delete the project “${p.title}”${n ? ` and its ${n} finished video${n === 1 ? "" : "s"}` : ""}? This can't be undone. The session's original video is kept.`, { ok: "Delete", danger: true }))) return;
     try {
       await api.del(`/api/signals1/${p.id}`);
       setProjects((list) => list.filter((x) => x.id !== p.id));

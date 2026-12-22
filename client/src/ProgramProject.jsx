@@ -2,6 +2,7 @@
 //   the video, in our own player (no browser controls), with the transcript beside it, as on YouTube;
 //   then the session's speakers; then its Signals (click one to hear it).
 //   Tabs: Watch, Shorts (made from Ask AI plans) and Settings (the program's, changeable per project).
+import { ask, notice } from "./dialog.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
 import { api, waitForJob } from "./api.js";
@@ -698,7 +699,7 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
   useEffect(() => void loadShorts(), [id]);
   const follow = (jobId, title, key) => {
     setMaking({ jobId, title, key, step: "Starting…", progress: 0 });
-    waitForJob(jobId, (j) => setMaking((m) => (m?.jobId === jobId ? { ...m, step: j.step, progress: j.progress, log: j.log || m.log } : m)))
+    waitForJob(jobId, (j) => setMaking((m) => (m?.jobId === jobId ? { ...m, step: j.step, progress: j.progress, log: j.log || m.log, review: j.review || null } : m)))
       .then((r) => {
         setMaking(null);
         if (key) setPlans((x) => ({ ...x, [key]: "done" }));
@@ -716,7 +717,7 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
     if (p?.job?.kind === "shorts-make" && !making) follow(p.job.id, "your Short");
   }, [p?.job?.id]);
   const createShort = async (plan, key) => {
-    if (making && !making.error) return alert("A Short is already being made for this project. Wait for it or stop it first.");
+    if (making && !making.error) return notice("A Short is already being made for this project. Wait for it or stop it first.");
     setPlans((x) => ({ ...x, [key]: "making" }));
     try {
       const r = await api.post(`/api/signals1/${id}/make-short`, { ...plan, provider: (chatModel[0] || "claude:").split(":")[0] });
@@ -724,13 +725,18 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
       go(`/programs/${programId}/p/${id}/shorts`);
     } catch (e) {
       setPlans((x) => ({ ...x, [key]: "error" }));
-      alert(e.message);
+      notice(e.message);
     }
   };
-  const stopMaking = () => {
+  // the clean-up review: the changes approved go back to the job, which then cuts the video
+  const answerReview = async (accept) => {
+    await api.post(`/api/signals1/${id}/review`, { accept });
+    setMaking((m) => (m ? { ...m, review: null, step: "Applying your review…" } : m));
+  };
+  const stopMaking = async () => {
     if (!making) return;
     if (making.error) return setMaking(null);
-    if (confirm("Stop making this Short? What's done so far is thrown away.")) api.post(`/api/jobs/${making.jobId}/stop`, {}).catch(() => {});
+    if (await ask("Stop making this Short? What's done so far is thrown away.", { ok: "Stop", danger: true })) api.post(`/api/jobs/${making.jobId}/stop`, {}).catch(() => {});
   };
   // chapters: saved from Ask AI's chapters card, removed from the Chapters tab
   const [send, setSend] = useState(null); // a request for the chat, from the page
@@ -750,7 +756,7 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
     setP((old) => ({ ...old, chapters: x.chapters, chaptersMade: x.chaptersMade }));
   };
   const removeChapters = async () => {
-    if (!confirm("Remove this session's chapters? You can make new ones in Ask AI.")) return;
+    if (!(await ask("Remove this session's chapters? You can make new ones in Ask AI.", { ok: "Remove", danger: true }))) return;
     const x = await api.put(`/api/signals1/${id}/chapters`, { chapters: [] });
     setP((old) => ({ ...old, chapters: x.chapters, chaptersMade: x.chaptersMade }));
   };
@@ -869,7 +875,7 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
           <nav className="gqtabs" aria-label="Project">
             {[
               ["watch", "Watch", "play", `/programs/${programId}/p/${id}`],
-              ["shorts", "Shorts", "film", `/programs/${programId}/p/${id}/shorts`, making && !making.error ? "…" : shorts.list.length || ""],
+              ["shorts", "Shorts", "film", `/programs/${programId}/p/${id}/shorts`, making && !making.error ? (making.review ? "Review" : "…") : shorts.list.length || ""],
               ["settings", "Settings", "gear", `/programs/${programId}/p/${id}/settings`],
             ].map(([k, label, icon, href, n]) => (
               <a key={k} href={href} className={tab === k ? "on" : ""} aria-current={tab === k ? "page" : undefined}>
@@ -886,7 +892,7 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
         </>
       )}
       {p && tab === "shorts" && (
-        <ProjectShorts shorts={shorts.list} loading={shorts.loading} making={making} fresh={fresh} onStop={stopMaking} onDelete={deleteShort} onAsk={() => setChat(true)} />
+        <ProjectShorts shorts={shorts.list} loading={shorts.loading} making={making} fresh={fresh} onStop={stopMaking} onReview={answerReview} onDelete={deleteShort} onAsk={() => setChat(true)} />
       )}
       {p && tab === "settings" && <ProgramSettings id={programId} event={{ title: p.gftn?.eventTitle || ev.title }} project={id} />}
       {p && tab === "watch" && (
@@ -926,8 +932,7 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
 
           <section className="qsect">
             <header>
-              <h2><Icon name="user" size={18} /> Speakers</h2>
-              <span>{people.length || ""}</span>
+              <h2><Icon name="user" size={18} /> Speakers {people.length > 0 && <span className="qcount">{people.length}</span>}</h2>
             </header>
             {people.length ? (
               <div className="qpeople">
@@ -938,8 +943,8 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
                       <b>{x.name}</b>
                       {x.title && <span>{x.title}</span>}
                       {x.org && <small>{x.org}</small>}
+                      {/moderator/i.test(x.role || "") && <em className="qrole">Moderator</em>}
                     </div>
-                    {/moderator/i.test(x.role || "") && <em className="qrole">Moderator</em>}
                   </article>
                 ))}
               </div>

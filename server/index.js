@@ -64,6 +64,13 @@ const jobs = new Map();
 const jobDisk = jobStore(path.join(WORKSPACE, "jobs"));
 for (const j of jobDisk.load()) jobs.set(j.id, j);
 const jobCtl = new Map(); // a running job's context, for Stop
+// a stopped job's progress report from a timer (nothing there to catch it) must not take the
+// whole server down: the job itself ends at its next step
+process.on("uncaughtException", (e) => {
+  if (e?.message === STOPPED) return;
+  console.error(e);
+  process.exit(1);
+});
 function startJob(kind, fn) {
   const id = crypto.randomUUID();
   const job = { id, kind, status: "running", step: "Starting", progress: 0, log: [], result: null, error: null };
@@ -71,9 +78,11 @@ function startJob(kind, fn) {
   jobDisk.save(job, true);
   const ctx = newCtx();
   jobCtl.set(id, ctx);
-  const update = ({ step, progress, log, quiet }) => {
+  const update = ({ step, progress, log, quiet, review }) => {
     // a stopped job ends at its next step
     if (ctx.stopped) throw new Error(STOPPED);
+    // something for the user to look at and answer while the job waits (null: answered)
+    if (review !== undefined) job.review = review || undefined;
     if (step) job.step = step;
     if (progress != null) job.progress = progress;
     if (log) job.log.push(log);
@@ -93,7 +102,7 @@ function startJob(kind, fn) {
       console.error(err);
       Object.assign(job, { status: "error", error: err.message || String(err) });
     })
-    .finally(() => (jobCtl.delete(id), jobDisk.save(job, true)));
+    .finally(() => (delete job.review, jobCtl.delete(id), jobDisk.save(job, true)));
   return id;
 }
 // Stop a running job: the programs it started end now, the job at its next step

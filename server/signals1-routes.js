@@ -3,6 +3,7 @@
 import { lineThumb } from "./line-thumbs.js";
 import { streamChat, chatProviders } from "./project-chat.js";
 import { makeShort } from "./make-short.js";
+import { answerReview } from "./clip-clean.js";
 import { saveChapters } from "./project-chapters.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -142,6 +143,15 @@ export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTem
   app.post(`${B}/:id/make-short`, chapterRoute((req) => {
     const p = store.load(req.params.id);
     return start(p.id, "shorts-make", (update) => makeShort(store, inStep, p.id, req.body || {}, update));
+  }));
+  // the user's answer to the clean-up review of a Short being made: the changes they approve
+  app.post(`${B}/:id/review`, express.json({ limit: "256kb" }), chapterRoute((req) => {
+    if (!answerReview(req.params.id, req.body?.accept)) {
+      const e = new Error("Nothing is waiting for a review on this project.");
+      e.status = 409;
+      throw e;
+    }
+    return { ok: true };
   }));
   // the Shorts made for a project, newest first, with where to watch each
   // the project's chapters, as Ask AI proposes them and the user saves them (an empty list removes them)

@@ -1,7 +1,9 @@
 // The project's Shorts tab: every Short made for it (newest first), each with a small player of
 // its own (no native controls), what it was made from, Download and Delete; and, while one is
 // being made, its progress with Stop.
+import { ask } from "./dialog.jsx";
 import { useEffect, useRef, useState } from "react";
+import CleanReview from "./CleanReview.jsx";
 import Icon from "./Icon.jsx";
 
 const KIND = { speaker: "Speaker", summary: "Summary", signals: "Signals", topic: "Topic", chapter: "Chapter", narrative: "Narrative", insights: "Boldest statements" };
@@ -118,10 +120,10 @@ function Steps({ log = [], live }) {
   );
 }
 
-export default function ProjectShorts({ shorts, loading, making, onStop, onDelete, onAsk, fresh }) {
+export default function ProjectShorts({ shorts, loading, making, onStop, onDelete, onAsk, onReview, fresh }) {
   const [busy, setBusy] = useState("");
   async function remove(s) {
-    if (!confirm(`Delete "${s.title || "this Short"}" (${s.aspect})? The video file is removed and can't be brought back.`)) return;
+    if (!(await ask(`Delete "${s.title || "this Short"}" (${s.aspect})? The video file is removed and can't be brought back.`, { ok: "Delete", danger: true }))) return;
     setBusy(s.id);
     try {
       await onDelete(s.id);
@@ -140,7 +142,7 @@ export default function ProjectShorts({ shorts, loading, making, onStop, onDelet
             {!making.error && (
               <div className="qmakingbar"><i style={{ width: `${Math.round((making.progress || 0) * 100)}%` }} /></div>
             )}
-            <Steps log={making.log} live={!making.error} />
+            <Steps log={making.log} live={!making.error && !making.review} />
           </div>
           {making.error ? (
             <button type="button" className="ghost sm" onClick={onStop}>Close</button>
@@ -149,6 +151,8 @@ export default function ProjectShorts({ shorts, loading, making, onStop, onDelet
           )}
         </section>
       )}
+
+      {making?.review && !making.error && <CleanReview key={making.jobId} review={making.review} onSubmit={onReview} />}
 
       {!shorts.length && !making && (
         <div className="qshortsnone">

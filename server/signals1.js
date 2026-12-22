@@ -25,6 +25,7 @@ import { cached } from "./analysis-cache.js";
 import { cachedPiece, prunePieces, fileStamp, fileHash, codeStamp } from "./piece-cache.js";
 import { calmTrack } from "./calm.js";
 import { rulePunch, findPunch, keyWord, punchAss, quietCaptions, pushInFilter, sfxCues } from "./signals1-flair.js";
+import { cleanClips } from "./clip-clean.js";
 import { sourcesOf, sourcesView, cuesWithin, keepInOwnVideo, splitSrt, videosBrief, videoRef, partAt, inputAt, boundsAt, refFiles, refExists, perVideo } from "./signals1-sources.js";
 import { measure as measureLoudness, gainTo, normalizeFile, DEFAULTS as LOUD } from "./loudness.js";
 // v4: every program a job starts is tracked, so Stop can end it at once
@@ -814,7 +815,7 @@ export async function timePartsByEar(videoPath, parts, words) {
 
 // v4: reply words count only with their punctuation ("Right." / "Yeah," and not "right now");
 // the fillers at the very start of a scene count as they are ("You know, so ultimately…")
-const REPLY_WORDS = new Set(["right", "yeah", "yes", "yep", "okay", "ok", "absolutely", "exactly", "sure", "correct", "true", "indeed", "no", "now", "well"]);
+const REPLY_WORDS = new Set(["right", "yeah", "yes", "yep", "okay", "ok", "absolutely", "exactly", "sure", "correct", "true", "indeed", "no", "now", "well", "perfect", "great", "thanks"]);
 const FILLERS = [["you", "know"], ["i", "mean"], ["so"], ["and"], ["um"], ["uh"], ["erm"]];
 function fillerLead(texts) {
   let k = 0;
@@ -2038,7 +2039,11 @@ Reply with ONLY one JSON object: {"title": "...", "segments": [{"start": "HH:MM:
   const t0 = Date.now();
   const timer = setInterval(() => {
     const s = Math.round((Date.now() - t0) / 1000);
-    update({ step: `The AI is watching for the best moments… ${s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`} (${summary ? "summarising a whole talk reads all of it: often 3–8 min with Grok, Claude or Gemini CLI" : "a long video usually takes 1–5 min"}; it is still working)`, quiet: true });
+    try {
+      update({ step: `The AI is watching for the best moments… ${s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`} (${summary ? "summarising a whole talk reads all of it: often 3–8 min with Grok, Claude or Gemini CLI" : "a long video usually takes 1–5 min"}; it is still working)`, quiet: true });
+    } catch {
+      clearInterval(timer); // the job was stopped: the AI call is ended by the stop itself
+    }
   }, 1000);
   let out;
   try {
@@ -3483,7 +3488,12 @@ function shortWords(it) {
     }
     return group[group.length - 1].t1;
   };
-  return s.sayTimed.map((w) => ({ text: w.text, start: map(w.start), end: Math.max(map(w.start) + 0.06, map(w.end)) })).filter((w) => w.start >= it.t0 - 0.01 && w.start < group[group.length - 1].t1 - 0.3);
+  const a = group[0].seg.start - 0.05;
+  const b = group[group.length - 1].seg.end;
+  return s.sayTimed
+    .filter((w) => w.start >= a && w.start < b)
+    .map((w) => ({ text: w.text, start: map(w.start), end: Math.max(map(w.start) + 0.06, map(w.end)) }))
+    .filter((w) => w.start >= it.t0 - 0.01 && w.start < group[group.length - 1].t1 - 0.3);
 }
 
 const punchSchema = { type: "object", properties: { clips: { type: "array", items: { type: "object", properties: { n: { type: "integer" }, punch: { type: "string" } }, required: ["n", "punch"], additionalProperties: false } } }, required: ["clips"], additionalProperties: false };
@@ -3824,7 +3834,7 @@ export async function renderShort(p, dir, update, opts = {}) {
   });
   if (finished) update({ log: `Extended ${finished} scene(s) to finish the sentence.` });
   if (started) update({ log: `Started ${started} scene(s) earlier, at the start of the sentence.` });
-  const segsHeard = await alignAll(segs0, "scene");
+  let segsHeard = await alignAll(segs0, "scene");
   // captions timed by the voice also when the clip edges are left as they are (Full sentences off)
   if (!subWords && look.wordTimes && cues.length) {
     const ws = wordsOf(cues);
@@ -3845,7 +3855,15 @@ export async function renderShort(p, dir, update, opts = {}) {
   if (heardNone) update({ log: `⚠ ${heardNone} clip(s) couldn't be checked by ear; the subtitle times are used.` });
   // v4: an edge still not found by ear may cut a word or run into the next sentence
   for (const u of unsureEdges) update({ log: `⚠ Check ${u}: couldn't hear where the sentence starts or ends there; the subtitle time is used.` });
-  {
+  if (opts.ai?.engine && look.cleanSpeech !== false) {
+    // the second clean-up: whole sentences at the edges, words checked against Whisper, junk out
+    const r = await cleanClips(
+      { p, lines: quoteClips, scenes: segsHeard, words: subWords, video: videoRef(p), sound, look, ai: opts.ai, review: !!opts.review, update },
+      cleanKit,
+    );
+    quoteClips = r.lines;
+    segsHeard = r.scenes;
+  } else {
     // v4: what each clip says (as heard, else its subtitle words), for the AI's sentence check
     const ws = allWords || wordsOf(cues);
     const sayOf = (sg) => (sg.sayTimed?.length ? sg.sayTimed.map((w) => w.text) : ws.filter((w) => (w.start + w.end) / 2 >= sg.start && (w.start + w.end) / 2 <= sg.end).map((w) => w.text)).join(" ");
@@ -4397,3 +4415,6 @@ export async function previewStyle(p, dir, look) {
     throw e;
   }
 }
+
+// what the second clean-up (clip-clean.js) uses from here
+export const cleanKit = { askAI, parseJson, heardTimed, timeByEar, norm, sameWord, pausesNear, endsSentence };

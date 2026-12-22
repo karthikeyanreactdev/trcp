@@ -2,6 +2,7 @@
 // transcript (templates: hero, cards, merge, orbit, checklist, counter, speed, features); you
 // edit them, pick a layout (graphics only, corner inset, split screen), make a quick preview,
 // then the final video. Everything is saved in the project (graphic/).
+import { ask } from "./dialog.jsx";
 import { useEffect, useRef, useState } from "react";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
@@ -229,8 +230,8 @@ export function SignalsGraphicVideo1({ id, p, cfg, setCfg, engines, ollama, setE
       setJob(null);
     }
   }
-  const plan = (ask = true, then) => {
-    if (ask && g?.scenes?.length && !g.stale && !confirm("Replace your scenes with a new plan from the AI?")) return;
+  const plan = async (askFirst = true, then) => {
+    if (askFirst && g?.scenes?.length && !g.stale && !(await ask("Replace your scenes with a new plan from the AI?", { ok: "Replace" }))) return;
     run("plan", `/api/signals1/${id}/graphic/plan`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel }, (r) => {
       setOpen(0);
       setNotice(`The AI planned ${r?.scenes?.length || 0} scenes. Check the words, then make a preview.`);
@@ -241,7 +242,7 @@ export function SignalsGraphicVideo1({ id, p, cfg, setCfg, engines, ollama, setE
   const toConcat = () => run("concat", `/api/signals1/${id}/graphic/concat`, {}, () => setNotice("Opened in Concat: edit it there, then export from Concat."));
   const stop = () => job?.id && api.post(`/api/jobs/${job.id}/stop`, {}).catch(() => {});
   const delRender = async (r) => {
-    if (!confirm("Delete this video?")) return;
+    if (!(await ask("Delete this video?", { ok: "Delete", danger: true }))) return;
     try {
       setG({ ...g, ...(await api.del(`/api/signals1/${id}/graphic/renders/${r.id}`)) });
     } catch (e) {

@@ -105,7 +105,7 @@ export async function makeShort(store, inStep, id, body, update) {
       const share = 0.7 / plan.aspects.length;
       const tag = plan.aspects.length > 1 ? `${aspect} (${i + 1} of ${plan.aspects.length}): ` : "";
       update({ step: `${tag}Making the video`, log: `Making the ${aspect} video${plan.aspects.length > 1 ? ` (${i + 1} of ${plan.aspects.length})` : ""}` });
-      const r = await renderShort(one, store.dirOf(id), part(0.3 + share * i, 0.3 + share * (i + 1), tag), {});
+      const r = await renderShort(one, store.dirOf(id), part(0.3 + share * i, 0.3 + share * (i + 1), tag), { ai: { engine: ENGINES[plan.provider] }, review: true });
       store.addRender(id, { ...r, title, made: { kind: plan.kind, seconds: plan.seconds, focus: plan.focus, speaker: plan.speaker, topic: plan.topic, from: plan.from, to: plan.to, aspects: plan.aspects, strap: plan.strap, graphics: plan.graphics, signals: use.size, by: plan.provider, at: new Date().toISOString() } });
       made.push(r.id);
     }

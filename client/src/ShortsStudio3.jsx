@@ -1,3 +1,4 @@
+import { ask, choose, askText } from "./dialog.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
@@ -60,7 +61,7 @@ export function ShortsStudio3({ cfg, setCfg, engines, ollama, whisper, setError,
     }
   }
   async function remove(p) {
-    if (!confirm(`Delete the Shorts project “${p.title}” and its rendered Shorts? The source video is kept.`)) return;
+    if (!(await ask(`Delete the Shorts project “${p.title}” and its rendered Shorts? The source video is kept.`, { ok: "Delete", danger: true }))) return;
     await api.del(`/api/shorts3/${p.id}`).catch((e) => setError(e.message));
     if (openId === p.id) setOpenId(null);
     refresh();
@@ -224,7 +225,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     }
   }
   async function draft() {
-    if (short.segments.length && !confirm("Replace the current clips and card text with the AI's picks? Logos and pictures you added are kept.")) return;
+    if (short.segments.length && !(await ask("Replace the current clips and card text with the AI's picks? Logos and pictures you added are kept.", { ok: "Replace" }))) return;
     const ok = await runJob("draft", `/api/shorts3/${id}/draft`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, seconds, focus, mode, cuts: !!look.pickCuts, topicIds: topicIds.filter((t) => p.topics?.some((x) => x.id === t)) });
     if (ok) setNotice("The AI picked the moments. Check each clip, then make the Short.");
   }
@@ -255,7 +256,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     }
   }
   async function removeRender(r) {
-    if (!confirm("Delete this Short?")) return;
+    if (!(await ask("Delete this Short?", { ok: "Delete", danger: true }))) return;
     setP(await api.del(`/api/shorts3/${id}/renders/${r.id}`).catch((e) => (setError(e.message), p)));
   }
 
@@ -506,8 +507,9 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
             busy={busy} job={job}
             fillAI={async () => {
               const filled = ["openerTitle", "dateline", "event", "label", "tickerText", "endSub"].some((k) => String(look[k] || "").trim());
-              const replace = filled && confirm("Replace the graphics text you already have? (Cancel fills only the empty fields.)");
-              const ok = await runJob("graphics", `/api/shorts3/${id}/fill-graphics`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, replace });
+              const replace = filled ? await choose("Replace the graphics text you already have?", [{ label: "Fill the empty fields only", value: "empty" }, { label: "Replace all", value: "all" }], { body: "Or keep what you wrote and let the AI fill only the empty fields." }) : "empty";
+              if (replace === null) return;
+              const ok = await runJob("graphics", `/api/shorts3/${id}/fill-graphics`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, replace: replace === "all" });
               if (ok) setNotice("The AI filled in the graphics text. Check it, then preview the style.");
             }}
           />
@@ -1378,7 +1380,7 @@ function Cards({ label, kind, list, onChange, now, upload, assetUrl, frameUrl, t
             l.splice(k + d, 0, x);
             onChange(l);
           }}
-          onRemove={() => confirm("Remove this card?") && onChange((l) => l.filter((x) => x.id !== c.id))}
+          onRemove={() => ask("Remove this card?", { ok: "Remove", danger: true }).then((yes) => yes && onChange((l) => l.filter((x) => x.id !== c.id)))}
         />
       ))}
     </section>
@@ -1426,7 +1428,7 @@ function CardBlock({ c, k, n, kind, now, upload, assetUrl, frameUrl, templates, 
         </select>
         <div className="tools">
           <button className="ghost xs" onClick={() => setChanging(!changing)}>Change design</button>
-          <button className="ghost xs" onClick={() => { const name = prompt("Save this design as a template for future Shorts. Name:", tpl && !tpl.builtin ? tpl.name : ""); if (name) tplActions.onSave(c, name, kind); }}>Save as template</button>
+          <button className="ghost xs" onClick={() => { askText("Save this design as a template for future Shorts. Name:", { value: tpl && !tpl.builtin ? tpl.name : "" }).then((name) => name && tplActions.onSave(c, name, kind)); }}>Save as template</button>
           <button className="ghost xs" onClick={check} disabled={checking} title="Render this card exactly as the video will show it">{checking ? "Rendering…" : "Check final look"}</button>
           <button className="iconbtn" onClick={() => onMove(-1)} disabled={k === 0} title="Move up"><Icon name="up" /></button>
           <button className="iconbtn" onClick={() => onMove(1)} disabled={k === n - 1} title="Move down"><Icon name="down" /></button>

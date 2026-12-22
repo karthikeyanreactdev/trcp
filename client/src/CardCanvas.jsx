@@ -1,3 +1,4 @@
+import { ask, askText } from "./dialog.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
 
@@ -356,8 +357,8 @@ export function TemplateGallery({ templates, kind, frameUrl, assetUrl, onPick, o
                     </button>
                     {!t.builtin && (
                       <span className="tactions">
-                        <button className="ghost xs" onClick={() => { const n = prompt("Template name", t.name); if (n) onRename(t, n); }}>Rename</button>
-                        <button className="ghost xs" onClick={() => confirm(`Delete the template “${t.name}”?`) && onDelete(t)}>Delete</button>
+                        <button className="ghost xs" onClick={() => { askText("Template name", { value: t.name }).then((n) => n && onRename(t, n)); }}>Rename</button>
+                        <button className="ghost xs" onClick={() => ask(`Delete the template “${t.name}”?`, { ok: "Delete", danger: true }).then((yes) => yes && onDelete(t))}>Delete</button>
                       </span>
                     )}
                   </div>

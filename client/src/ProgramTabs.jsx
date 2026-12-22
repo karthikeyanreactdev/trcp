@@ -2,6 +2,7 @@
 //  - Projects: what was already made from this program's sessions, with their finished videos.
 //  - Settings: the program's logos, sponsors, details, theme colours, and the style and speaker
 //    templates its videos use. Saved on this Mac (server/program-settings.js).
+import { ask } from "./dialog.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
 import { api, fmt } from "./api.js";
@@ -455,7 +456,7 @@ export function ProgramSettings({ id, event, project }) {
     setEditing(null);
   }
   async function removeTemplate(kind, t) {
-    if (!window.confirm(`Delete the template “${t.name}”? Programs that use it go back to the default.`)) return;
+    if (!(await ask(`Delete the template “${t.name}”? Programs that use it go back to the default.`, { ok: "Delete", danger: true }))) return;
     const key = kind === "style" ? "styles" : "speakers";
     await saveLib({ ...lib, [key]: lib[key].filter((x) => x.id !== t.id) });
     if (kind === "style" && s.style.template === t.id) set("style", { template: "corporate-event" });

@@ -1,3 +1,4 @@
+import { ask } from "./dialog.jsx";
 import { useEffect, useRef, useState } from "react";
 import { api, fmt, waitForJob } from "./api.js";
 import Icon from "./Icon.jsx";
@@ -42,7 +43,7 @@ export function ChapterStudio({ cfg, setCfg, engines, ollama, whisper, setError,
     }
   }
   async function remove(p) {
-    if (!confirm(`Delete the chapters for “${p.title}”? The video file itself is kept.`)) return;
+    if (!(await ask(`Delete the chapters for “${p.title}”? The video file itself is kept.`, { ok: "Delete", danger: true }))) return;
     await api.del(`/api/chapters/${p.id}`).catch((e) => setError(e.message));
     if (openId === p.id) setOpenId(null);
     refresh();
@@ -161,7 +162,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   }
   const transcribe = () => runJob("transcribe", `/api/chapters/${id}/transcribe`, { language: lang });
   async function generate() {
-    if (p.chapters.length && !confirm("Replace the current chapters with new ones from the AI?")) return;
+    if (p.chapters.length && !(await ask("Replace the current chapters with new ones from the AI?", { ok: "Replace" }))) return;
     const ok = await runJob("ai", `/api/chapters/${id}/generate`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, count: count || undefined });
     if (ok) {
       setTab("chapters");

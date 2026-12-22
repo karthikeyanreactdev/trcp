@@ -1,3 +1,4 @@
+import { ask, choose, askText } from "./dialog.jsx";
 import { Fragment, createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, fmt, waitForJob } from "./api.js";
@@ -81,7 +82,7 @@ export function SignalsStudio1({ cfg, setCfg, engines, ollama, whisper, setError
     }
   }
   async function remove(p) {
-    if (!confirm(`Delete the Shorts project “${p.title}” and its rendered Shorts? The source video is kept.`)) return;
+    if (!(await ask(`Delete the Shorts project “${p.title}” and its rendered Shorts? The source video is kept.`, { ok: "Delete", danger: true }))) return;
     await api.del(`/api/signals1/${p.id}`).catch((e) => setError(e.message));
     if (openId === p.id) setOpenId(null);
     refresh();
@@ -256,7 +257,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     }
   }
   async function draft() {
-    if (short.segments.length && !confirm("Replace the current clips and card text with the AI's picks? Logos and pictures you added are kept.")) return;
+    if (short.segments.length && !(await ask("Replace the current clips and card text with the AI's picks? Logos and pictures you added are kept.", { ok: "Replace" }))) return;
     const ok = await runJob("draft", `/api/signals1/${id}/draft`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, seconds, focus, mode, cuts: !!look.pickCuts, topicIds: topicIds.filter((t) => p.topics?.some((x) => x.id === t)) });
     if (!ok) return;
     // v4: straight after the pick, find who speaks in each clip, so every clip's picture shows
@@ -267,7 +268,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   // v4: stop the render that is running (its programs end, nothing is saved)
   const [stopping, setStopping] = useState(false);
   async function stopRender() {
-    if (!job?.id || !confirm("Stop making this Short? Nothing is saved; your clips stay as they are.")) return;
+    if (!job?.id || !(await ask("Stop making this Short? Nothing is saved; your clips stay as they are.", { ok: "Stop", danger: true }))) return;
     setStopping(true);
     try {
       await api.post(`/api/jobs/${job.id}/stop`, {});
@@ -328,7 +329,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
   }
   async function removeProject() {
     const n = p.renders?.length || 0;
-    if (!confirm(`Delete the project “${p.title}”${n ? ` and its ${n} finished Short${n === 1 ? "" : "s"}` : ""}? This can't be undone. The source video is kept.`)) return;
+    if (!(await ask(`Delete the project “${p.title}”${n ? ` and its ${n} finished Short${n === 1 ? "" : "s"}` : ""}? This can't be undone. The source video is kept.`, { ok: "Delete", danger: true }))) return;
     clearTimeout(saveTimer.current);
     saveTimer.current = null; // nothing left to save
     try {
@@ -361,7 +362,7 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
     }
   }
   async function removeRender(r) {
-    if (!confirm("Delete this Short?")) return;
+    if (!(await ask("Delete this Short?", { ok: "Delete", danger: true }))) return;
     setP(await api.del(`/api/signals1/${id}/renders/${r.id}`).catch((e) => (setError(e.message), p)));
   }
 
@@ -762,8 +763,9 @@ function Project({ id, onClose, onGone, cfg, setCfg, engines, ollama, whisper, s
             busy={busy} job={job}
             fillAI={async () => {
               const filled = ["openerTitle", "label", "tickerText", "endSub"].some((k) => String(look[k] || "").trim()); // v4: dateline and event are yours: never filled
-              const replace = filled && confirm("Replace the graphics text you already have? (Cancel fills only the empty fields.)");
-              const ok = await runJob("graphics", `/api/signals1/${id}/fill-graphics`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, replace });
+              const replace = filled ? await choose("Replace the graphics text you already have?", [{ label: "Fill the empty fields only", value: "empty" }, { label: "Replace all", value: "all" }], { body: "Or keep what you wrote and let the AI fill only the empty fields." }) : "empty";
+              if (replace === null) return;
+              const ok = await runJob("graphics", `/api/signals1/${id}/fill-graphics`, { engine: cfg.engine, ollamaModel: cfg.ollamaModel, replace: replace === "all" });
               if (ok) setNotice("The AI filled in the graphics text. Check it, then preview the style.");
             }}
           />
@@ -1704,7 +1706,7 @@ function Cards({ label, kind, list, onChange, now, upload, assetUrl, frameUrl, t
             l.splice(k + d, 0, x);
             onChange(l);
           }}
-          onRemove={() => confirm("Remove this card?") && onChange((l) => l.filter((x) => x.id !== c.id))}
+          onRemove={() => ask("Remove this card?", { ok: "Remove", danger: true }).then((yes) => yes && onChange((l) => l.filter((x) => x.id !== c.id)))}
         />
       ))}
     </section>
@@ -1752,7 +1754,7 @@ function CardBlock({ c, k, n, kind, now, upload, assetUrl, frameUrl, templates, 
         </select>
         <div className="tools">
           <button className="ghost xs" onClick={() => setChanging(!changing)}>Change design</button>
-          <button className="ghost xs" onClick={() => { const name = prompt("Save this design as a template for future Shorts. Name:", tpl && !tpl.builtin ? tpl.name : ""); if (name) tplActions.onSave(c, name, kind); }}>Save as template</button>
+          <button className="ghost xs" onClick={() => { askText("Save this design as a template for future Shorts. Name:", { value: tpl && !tpl.builtin ? tpl.name : "" }).then((name) => name && tplActions.onSave(c, name, kind)); }}>Save as template</button>
           <button className="ghost xs" onClick={check} disabled={checking} title="Render this card exactly as the video will show it">{checking ? "Rendering…" : "Check final look"}</button>
           <button className="iconbtn" onClick={() => onMove(-1)} disabled={k === 0} title="Move up"><Icon name="up" /></button>
           <button className="iconbtn" onClick={() => onMove(1)} disabled={k === n - 1} title="Move down"><Icon name="down" /></button>
@@ -2495,7 +2497,7 @@ function PieceEditor({ b, short, setShort, look, setLook, viewerAt, onSeek, cues
           : b.split
             ? <p className="pvinote">Captions of a clip cut into parts are edited in Moments.</p>
             : <CaptionLines cues={cues} start={seg.start} end={seg.end} captionText={seg.captionText} onChange={(v) => setSeg({ captionText: v })} onSeekTo={onSeekSrc} />}
-        <button type="button" className="pvdanger" onClick={() => confirm("Remove this clip from the Short?") && setShort((s) => ({ ...s, segments: s.segments.filter((x) => x.id !== b.sid) }))}>
+        <button type="button" className="pvdanger" onClick={() => ask("Remove this clip from the Short?", { ok: "Remove", danger: true }).then((yes) => yes && setShort((s) => ({ ...s, segments: s.segments.filter((x) => x.id !== b.sid) })))}>
           <Icon name="trash" size={14} /> Remove clip
         </button>
       </div>
@@ -4272,8 +4274,8 @@ function VideosCard({ p, id, setP, busy, job, run, setError }) {
     [ids[i], ids[i + d]] = [ids[i + d], ids[i]];
     return run("sources", () => api.put(`/api/signals1/${id}/sources/order`, { ids }));
   };
-  const remove = (v) => {
-    if (!confirm(`Remove “${v.title}” from this project? Its clips and Signals lines are removed, and the clips of the videos after it move up. The video file itself is kept.`)) return;
+  const remove = async (v) => {
+    if (!(await ask(`Remove “${v.title}” from this project? Its clips and Signals lines are removed, and the clips of the videos after it move up. The video file itself is kept.`, { ok: "Remove", danger: true }))) return;
     return run("sources", () => api.del(`/api/signals1/${id}/sources/${v.id}`));
   };
   const addFile = (m) => {
