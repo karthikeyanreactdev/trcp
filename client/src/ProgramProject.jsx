@@ -9,6 +9,9 @@ import { api, waitForJob } from "./api.js";
 import { replayLinks } from "./gftn/api.js";
 import SignalsPulse from "./SignalsPulse.jsx";
 import ChatPanel from "./ChatPanel.jsx";
+import ProjectGraphic from "./ProjectGraphic.jsx";
+import { LAYOUT_INFO } from "./SignalsGraphicVideo1.jsx";
+import { SHOW_GRAPHIC_TAB } from "./ui.js";
 import ProjectShorts from "./ProjectShorts.jsx";
 import { go } from "./route.js";
 import { Shell } from "./Portal.jsx";
@@ -728,6 +731,50 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
       notice(e.message);
     }
   };
+  // ---- Graphic Shorts: the graphic videos made (from Ask AI or the Graphic video tab), as cards ----
+  const [gvids, setGvids] = useState({ list: [], loading: true });
+  const loadGvids = () =>
+    api.get(`/api/signals1/${id}/graphic`).then((g) => setGvids({
+      loading: false,
+      list: (g.renders || []).filter((r) => !r.preview).map((r) => ({
+        id: r.id, title: r.title || `Graphic video · ${LAYOUT_INFO[r.layout]?.label || r.layout}`, aspect: r.aspect || "9:16", duration: r.duration, createdAt: r.createdAt, url: `${g.base}${r.file}`,
+        made: { ...(r.made || {}), kind: "graphic", layoutName: LAYOUT_INFO[r.layout]?.label || r.layout },
+      })),
+    })).catch(() => setGvids((x) => ({ ...x, loading: false })));
+  useEffect(() => void loadGvids(), [id, tab === "gshorts"]); // again when the tab opens (the Graphic video tab makes them too)
+  const deleteGvid = async (rid) => {
+    await api.del(`/api/signals1/${id}/graphic/renders/${rid}`);
+    await loadGvids();
+  };
+  // ---- Graphic video from Ask AI: a Short made here, planned and made in one job ----
+  const [graphics, setGraphics] = useState({}); // chat graphic card → { state, step, progress, url, error, jobId }
+  const putGfx = (key, patch) => setGraphics((x) => ({ ...x, [key]: { ...x[key], ...(typeof patch === "function" ? patch(x[key]) : patch) } }));
+  const followGraphic = (jobId, key, stage) => {
+    const stop = async () => {
+      if (await ask("Stop making this graphic video? What's done so far is thrown away.", { ok: "Stop", danger: true })) api.post(`/api/jobs/${jobId}/stop`, {}).catch(() => {});
+    };
+    putGfx(key, { state: "making", jobId, stage, step: "Starting…", progress: 0, error: "", onStop: stop });
+    waitForJob(jobId, (j) => putGfx(key, { step: j.step, progress: j.progress }))
+      .then((r) => (r?.planned ? putGfx(key, { state: "planned", scenes: r.scenes || [], source: r.source }) : (putGfx(key, { state: "done", url: r?.render ? `${r.base}${r.render.file}` : "", scenes: r?.scenes || undefined }), loadGvids())))
+      .catch((e) => putGfx(key, (g) => ({ state: stage === "render" && g?.scenes?.length ? "planned" : "error", error: /stopped/i.test(e.message) ? "Stopped." : e.message })));
+  };
+  // one still being made when the page opened (or after a refresh): its card is gone, so follow it here
+  useEffect(() => {
+    if (p?.job?.kind === "graphic-make" && !Object.values(graphics).some((g) => g.jobId === p.job.id)) followGraphic(p.job.id, "page");
+  }, [p?.job?.id]);
+  // stage "plan": the AI plans the scenes and the card shows them; "render": the video from those scenes
+  const makeGraphic = async ({ shortId, layout, title, pip, cut, show, bookends, brief, stage = "plan" }, key) => {
+    if (Object.values(graphics).some((g) => g.state === "making")) return notice("A graphic video is already being made for this project. Wait for it or stop it first.");
+    const now = stage === "render" ? null : await api.get(`/api/signals1/${id}/graphic`).catch(() => null);
+    if (SHOW_GRAPHIC_TAB && now?.scenes?.length && !(await ask(`Make a graphic video from "${title || "this Short"}"?`, { ok: "Make it", body: `The Graphic video tab has ${now.scenes.length} scenes now. The AI plans new ones from this Short and they replace them there. Videos already made are kept.` }))) return;
+    putGfx(key, { state: "making", stage, step: "Starting…", progress: 0, error: "" });
+    try {
+      const r = await api.post(`/api/signals1/${id}/make-graphic`, { shortId, layout, pip, cut, show, bookends, brief, stage, provider: (chatModel[0] || "claude:").split(":")[0] });
+      followGraphic(r.jobId, key, stage);
+    } catch (e) {
+      putGfx(key, { state: stage === "render" ? "planned" : "error", error: e.message });
+    }
+  };
   // the clean-up review: the changes approved go back to the job, which then cuts the video
   const answerReview = async (accept) => {
     await api.post(`/api/signals1/${id}/review`, { accept });
@@ -846,6 +893,10 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
             speakers={people.map((x) => x.name).filter(Boolean)}
             plans={plans}
             onCreate={createShort}
+            shorts={shorts.list}
+            graphics={graphics}
+            onMakeGraphic={makeGraphic}
+            onOpenGraphic={() => go(`/programs/${programId}/p/${id}/gshorts`)}
             chapters={p.chapters || []}
             onSaveChapters={saveChapters}
             facts={{
@@ -876,8 +927,10 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
             {[
               ["watch", "Watch", "play", `/programs/${programId}/p/${id}`],
               ["shorts", "Shorts", "film", `/programs/${programId}/p/${id}/shorts`, making && !making.error ? (making.review ? "Review" : "…") : shorts.list.length || ""],
+              ["gshorts", "Graphic Shorts", "image", `/programs/${programId}/p/${id}/gshorts`, Object.values(graphics).some((g) => g.state === "making") ? "…" : gvids.list.length || ""],
+              SHOW_GRAPHIC_TAB && ["graphic", "Graphic video", "sparkle", `/programs/${programId}/p/${id}/graphic`],
               ["settings", "Settings", "gear", `/programs/${programId}/p/${id}/settings`],
-            ].map(([k, label, icon, href, n]) => (
+            ].filter(Boolean).map(([k, label, icon, href, n]) => (
               <a key={k} href={href} className={tab === k ? "on" : ""} aria-current={tab === k ? "page" : undefined}>
                 <Icon name={icon} size={15} /> {label}
                 {n !== undefined && n !== "" && <span className="gqtabn">{n}</span>}
@@ -892,8 +945,13 @@ export default function ProgramProject({ programId, id, tab = "watch" }) {
         </>
       )}
       {p && tab === "shorts" && (
-        <ProjectShorts shorts={shorts.list} loading={shorts.loading} making={making} fresh={fresh} onStop={stopMaking} onReview={answerReview} onDelete={deleteShort} onAsk={() => setChat(true)} />
+        <ProjectShorts shorts={shorts.list} loading={shorts.loading} making={making} fresh={fresh} onStop={stopMaking} onReview={answerReview} onDelete={deleteShort} onAsk={() => setChat(true)} onGraphic={(s) => askChat(`Make a graphic video from the Short "${s.title || "Short"}" (${s.aspect}).`)} />
       )}
+      {p && tab === "gshorts" && (
+        <ProjectShorts shorts={gvids.list} loading={gvids.loading} onDelete={deleteGvid} onAsk={() => askChat("Make a graphic video from a Short.")} noun="graphic video" icon="image"
+          empty={{ title: "No graphic videos yet", text: shorts.list.length ? "A graphic video is a Short turned into animated scenes. Ask AI makes one from a Short: pick the Short, the layout and what's on screen, or describe the slides yourself." : "A graphic video is made from a Short, so make a Short first (in Ask AI), then turn it into a graphic video." }} />
+      )}
+      {p && tab === "graphic" && <ProjectGraphic id={id} p={p} provider={(chatModel[0] || "claude:").split(":")[0]} />}
       {p && tab === "settings" && <ProgramSettings id={programId} event={{ title: p.gftn?.eventTitle || ev.title }} project={id} />}
       {p && tab === "watch" && (
         <>

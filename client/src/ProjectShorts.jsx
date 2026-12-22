@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import CleanReview from "./CleanReview.jsx";
 import Icon from "./Icon.jsx";
 
-const KIND = { speaker: "Speaker", summary: "Summary", signals: "Signals", topic: "Topic", chapter: "Chapter", narrative: "Narrative", insights: "Boldest statements" };
+const KIND = { speaker: "Speaker", summary: "Summary", signals: "Signals", topic: "Topic", chapter: "Chapter", narrative: "Narrative", insights: "Boldest statements", graphic: "Graphic" };
 const BY = { claude: "Claude", grok: "Grok" };
 const clock = (s) => {
   s = Math.max(0, Math.round(s || 0));
@@ -120,10 +120,13 @@ function Steps({ log = [], live }) {
   );
 }
 
-export default function ProjectShorts({ shorts, loading, making, onStop, onDelete, onAsk, onReview, fresh }) {
+// The list of videos made for this project, as cards: the Shorts tab, and (the same cards) the
+// Graphic Shorts tab. noun / empty: the words for the kind of video.
+const SHORT_EMPTY = { title: "No Shorts yet", text: "Tell Ask AI what you want — the best Signals, a summary, a speaker, a length and shape — then press Create Short on its plan." };
+export default function ProjectShorts({ shorts, loading, making, onStop, onDelete, onAsk, onReview, onGraphic, fresh, noun = "Short", empty = SHORT_EMPTY, icon = "film" }) {
   const [busy, setBusy] = useState("");
   async function remove(s) {
-    if (!(await ask(`Delete "${s.title || "this Short"}" (${s.aspect})? The video file is removed and can't be brought back.`, { ok: "Delete", danger: true }))) return;
+    if (!(await ask(`Delete "${s.title || `this ${noun}`}" (${s.aspect})? The video file is removed and can't be brought back.`, { ok: "Delete", danger: true }))) return;
     setBusy(s.id);
     try {
       await onDelete(s.id);
@@ -156,11 +159,11 @@ export default function ProjectShorts({ shorts, loading, making, onStop, onDelet
 
       {!shorts.length && !making && (
         <div className="qshortsnone">
-          <Icon name="film" size={28} />
-          <b>{loading ? "Loading the Shorts…" : "No Shorts yet"}</b>
+          <Icon name={icon} size={28} />
+          <b>{loading ? `Loading the ${noun}s…` : empty.title}</b>
           {!loading && (
             <>
-              <p>Tell Ask AI what you want — the best Signals, a summary, a speaker, a length and shape — then press Create Short on its plan.</p>
+              <p>{empty.text}</p>
               <button type="button" onClick={onAsk}><Icon name="chat" size={15} /> Open Ask AI</button>
             </>
           )}
@@ -176,13 +179,13 @@ export default function ProjectShorts({ shorts, loading, making, onStop, onDelet
                 <b title={s.title}>{s.title || "Short"}</b>
                 <div className="qshorttags">
                   <span>{s.aspect}</span>
-                  <span>{clock(s.duration)}</span>
+                  {s.duration > 0 && <span>{clock(s.duration)}</span>}
                   {s.made?.kind && <span className="k">{KIND[s.made.kind] || s.made.kind}</span>}
                 </div>
                 {(() => {
                   const m = s.made || {};
-                  const about = m.kind === "speaker" ? m.speaker : m.kind === "topic" ? m.topic : m.kind === "chapter" && m.from != null ? `${clock(m.from)}–${clock(m.to)}` : "";
-                  const line = [about, m.focus].filter(Boolean).join(" · ");
+                  const about = m.kind === "speaker" ? m.speaker : m.kind === "topic" ? m.topic : m.kind === "chapter" && m.from != null ? `${clock(m.from)}–${clock(m.to)}` : m.kind === "graphic" ? m.layoutName : "";
+                  const line = [about, m.focus || (m.brief && `“${m.brief}”`)].filter(Boolean).join(" · ");
                   return line ? <p className="qshortfocus">{line}</p> : null;
                 })()}
                 <small>{[when(s.createdAt), s.made?.by && `planned by ${BY[s.made.by] || s.made.by}`].filter(Boolean).join(" · ")}</small>
@@ -190,7 +193,12 @@ export default function ProjectShorts({ shorts, loading, making, onStop, onDelet
                   <a className="btnlike" href={s.url} download={`${(s.title || "short").replace(/[^\w-]+/g, "-").slice(0, 60)}-${s.aspect.replace(":", "x")}.mp4`}>
                     <Icon name="download" size={14} /> Download
                   </a>
-                  <button type="button" className="iconbtn" title="Delete" aria-label={`Delete ${s.title || "Short"}`} disabled={busy === s.id} onClick={() => remove(s)}>
+                  {onGraphic && (
+                    <button type="button" className="ghost sm qshortgfx" title="Make a graphic video from this Short, in Ask AI" onClick={() => onGraphic(s)}>
+                      <Icon name="sparkle" size={14} /> Graphic
+                    </button>
+                  )}
+                  <button type="button" className="iconbtn" title="Delete" aria-label={`Delete ${s.title || noun}`} disabled={busy === s.id} onClick={() => remove(s)}>
                     <Icon name="trash" size={14} />
                   </button>
                 </div>

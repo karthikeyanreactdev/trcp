@@ -3654,7 +3654,7 @@ img, video { max-width: 100%; }
 .chip.sig .sigpulse { color: inherit; }
 
 /* ---------- the AI chat docked on the right of a project (ChatPanel.jsx) ---------- */
-.gq { --chatw: 400px; }
+.gq { --chatw: 470px; }
 .gq.withside { padding-right: var(--chatw); }
 .qchat {
   position: fixed; top: 0; right: 0; bottom: 0; z-index: 70; width: var(--chatw); display: flex; flex-direction: column;
@@ -4054,3 +4054,80 @@ button.qdw { display: inline; white-space: normal; text-align: left; }
 .qdlgacts button:focus-visible { outline: 2px solid var(--gq-cyan); outline-offset: 2px; }
 .qdlgacts button { flex: none; width: auto; min-width: 84px; }
 .qdlgacts button { margin: 0; }
+
+/* a project's Graphic video tab (the Signals studio's Graphic video, reused) */
+.qgraphic { display: flex; flex-direction: column; gap: 12px; }
+.qgfxai { display: inline-flex; align-items: center; gap: 8px; color: var(--gq-muted); font-size: 13px; }
+.qgfxseg { display: inline-flex; padding: 3px; border-radius: 999px; border: 1px solid var(--gq-edge-strong); background: var(--gq-field); }
+.qgfxseg button { height: 28px; padding: 0 14px; border-radius: 999px; border: 0; background: none; color: var(--gq-text); font: 600 12.5px var(--gq-body); box-shadow: none; cursor: pointer; }
+.qgfxseg button.on { background: var(--gq-lime); color: #10142e; }
+.qgfxmsg { display: flex; align-items: center; gap: 8px; margin: 0; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--gq-edge-strong); background: var(--gq-surface); color: var(--gq-text); font-size: 13px; }
+.qgfxmsg.err { border-color: var(--err); color: var(--err); background: var(--err-bg); }
+.qgfxmsg span { flex: 1; }
+.qgfxmsg .iconbtn { width: 26px; height: 26px; padding: 0; display: grid; place-items: center; background: none; border: 0; box-shadow: none; color: inherit; }
+/* The reused Graphic video screen takes the Programs colours and fonts: its own variables point at the
+   Programs ones here, so the screen itself is not copied or changed. */
+.gq .qgraphic, .gq .qgfxplan {
+  --card: var(--gq-surface); --panelhead: var(--gq-surface-2); --field: var(--gq-field);
+  --text: var(--gq-text); --muted: var(--gq-muted); --faint: var(--gq-faint);
+  --line: var(--gq-edge); --line-strong: var(--gq-edge-strong);
+  --accent: var(--gq-lime); --accent-soft: rgba(var(--gq-ink-rgb), 0.08); --accent-ink: #10142e;
+  --ai: var(--gq-cyan-ink); --ai-soft: rgba(var(--gq-cyan-rgb), 0.14);
+  --sans: var(--gq-body); --cond: var(--gq-head); --r: 10px;
+  color: var(--gq-text); font-family: var(--gq-body);
+}
+.gq .qgraphic .card { background: var(--gq-surface); border: 1px solid var(--gq-edge); border-radius: 16px; box-shadow: none; padding: 0 18px 18px; }
+.gq .qgraphic .card > .chstephead:first-child, .gq .qgraphic .card > h3:first-child { margin: 0 -18px 14px; padding: 14px 18px; background: none; border-bottom: 1px solid var(--gq-edge); border-radius: 16px 16px 0 0; }
+.gq .qgraphic .chstephead h3 { font: 700 15px var(--gq-head); letter-spacing: 0; text-transform: none; color: var(--gq-strong); }
+.gq .qgraphic .snum { display: inline-grid; place-items: center; min-width: 24px; height: 24px; border: 0; border-radius: 999px; background: var(--gq-lime); color: #10142e; font: 800 12px var(--gq-head); }
+.gq .qgraphic b, .gq .qgraphic .sgclip b { font-family: var(--gq-head); color: var(--gq-strong); }
+.gq .qgraphic .sgflow.on { box-shadow: none; }
+.gq .qgraphic .sgsource .seg button.on { color: #10142e; }
+/* Ask AI: the graphic video card (the Short plan card's look) */
+.qgfxplan select { width: 100%; }
+.qgfxnone { margin: 0; color: var(--gq-muted); font-size: 12.5px; line-height: 1.4; }
+.qgfxabout { color: var(--gq-muted); font-size: 12px; }
+.qgfxjob { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--gq-text); }
+.qgfxjob i { display: block; height: 4px; border-radius: 999px; background: rgba(var(--gq-ink-rgb), 0.12); position: relative; overflow: hidden; }
+.qgfxjob i::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--p, 0%); background: var(--gq-lime); border-radius: inherit; transition: width 0.4s var(--gq-ease); }
+.qgfxvideo { display: block; width: 100%; max-height: 380px; border-radius: 10px; background: #000; object-fit: contain; }
+.qgfxvideo.land { max-height: 220px; }
+.qplango:disabled { opacity: 0.5; cursor: default; }
+.qshortacts .qshortgfx { white-space: nowrap; flex: none; }
+/* the shared layout picker inside Ask AI's narrow card */
+.gq .qgfxplan .sglayouts { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.gq .qgfxplan .sglayout { padding: 8px 4px; gap: 4px; border-radius: 10px; background: var(--gq-surface); border-color: var(--gq-edge); }
+.gq .qgfxplan .sglayout.on { border-color: var(--gq-lime); box-shadow: inset 0 0 0 1px var(--gq-lime); }
+.gq .qgfxplan .sglayout b { font: 600 11px var(--gq-head); line-height: 1.2; color: var(--gq-strong); }
+.gq .qgfxplan .sglayout small { display: none; }
+.gq .qgfxplan .sgthumb { transform: scale(0.8); }
+.gq .qgfxplan .sgpip { grid-template-columns: 1fr; gap: 12px; margin-top: 10px; justify-items: center; }
+.gq .qgfxplan .sgpipctl { width: 100%; display: flex; flex-direction: column; gap: 8px; font-size: 12.5px; }
+.gq .qgfxplan .sgpipctl .row.wrap { display: flex; flex-wrap: wrap; gap: 4px; }
+.gq .qgfxplan .sgpipctl .ghost.sm { height: 26px; padding: 0 8px; font-size: 11.5px; }
+.gq .qgfxplan .sgpipctl input[type="range"] { width: 100%; height: auto; padding: 0; border: 0; background: none; }
+.gq .qgfxplan .sgpipctl input[type="checkbox"] { width: auto; height: auto; }
+.gq .qgfxplan .sgpipctl select { height: 30px; }
+.gq .qgfxplan .sgpipctl label { font: 400 12.5px/1.35 var(--gq-body); letter-spacing: 0; text-transform: none; color: var(--gq-text); }
+.gq .qgfxplan .sgpipctl label.row { display: flex; flex-direction: row; align-items: flex-start; gap: 8px; }
+.gq .qgfxplan .sgpipctl label.row input { margin-top: 2px; flex: none; }
+.gq .qgfxplan .sgpipctl label.row span { display: flex; flex-direction: column; gap: 2px; }
+.gq .qgfxplan .sgpipctl .sgslider > span { display: flex; justify-content: space-between; color: var(--gq-muted); font-size: 12px; }
+.gq .qgfxplan .sgpipctl .sgslider em { font-style: normal; color: var(--gq-strong); }
+.gq .qgfxplan .sgpipctl .field > span { color: var(--gq-muted); font-size: 12px; }
+.gq .qgfxplan .sgpipctl input[type="checkbox"] { width: 16px; min-width: 16px; height: 16px; flex: none; accent-color: var(--gq-lime); }
+.gq .qgfxplan b, .gq .qgraphic .sgfollow b { font-family: var(--gq-head); }
+.gq .qgfxplan .sgpipctl label.row { flex-wrap: nowrap; } .gq .qgfxplan .sgpipctl label.row > span { flex: 1; min-width: 0; }
+.qplan textarea.qgfxbrief { width: 100%; min-height: 64px; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--gq-edge); background: var(--gq-surface); color: var(--gq-strong); font: 13px/1.4 var(--gq-body); resize: vertical; }
+.qgfxsetup { margin: 2px 0 0; padding: 8px 10px; border-radius: 9px; background: rgba(var(--gq-ink-rgb), 0.05); border: 1px solid var(--gq-edge); color: var(--gq-text); font-size: 12.5px; line-height: 1.45; }
+.qgfxsetup b { display: block; color: var(--gq-muted); font: 600 10.5px var(--gq-head); letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 2px; }
+/* Ask AI: the scenes planned for a graphic video */
+.qgfxscenes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 340px; overflow-y: auto; }
+.qgfxscenes li { display: flex; gap: 10px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--gq-edge); background: var(--gq-surface); }
+.qgfxscenes .qgfxsat { flex: none; min-width: 34px; color: var(--gq-lime-ink); font: 700 11.5px var(--gq-head); padding-top: 2px; }
+.qgfxscenes li > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.qgfxscenes b { font: 700 13px var(--gq-head); color: var(--gq-strong); }
+.qgfxscenes em { font-style: normal; font-size: 11.5px; color: var(--gq-muted); }
+.qgfxscenes small { font-size: 12px; color: var(--gq-text); }
+.qgfxitems { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.qgfxitems i { font-style: normal; font-size: 11.5px; padding: 2px 7px; border-radius: 999px; background: rgba(var(--gq-ink-rgb), 0.07); color: var(--gq-text); }

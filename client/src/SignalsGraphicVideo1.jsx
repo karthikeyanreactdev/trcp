@@ -9,7 +9,7 @@ import Icon from "./Icon.jsx";
 import { AiChip, JobStatus } from "./App.jsx";
 import "./signals1-graphic.css";
 
-const TYPE_INFO = {
+export const TYPE_INFO = {
   slide: { label: "Slide", hint: "A presentation slide: pick its layout below" },
   live: { label: "Live", hint: "Built from what is said: each graphic comes in on its word" },
   session: { label: "Event intro", hint: "The session, its date and its speakers' photos" },
@@ -22,7 +22,7 @@ const TYPE_INFO = {
   speed: { label: "Speed", hint: "Fast, real time" },
   features: { label: "Features", hint: "Two capabilities and what they rest on" },
 };
-const LAYOUT_INFO = {
+export const LAYOUT_INFO = {
   graphics: { label: "Graphics only", hint: "Full-screen scenes, the speaker's voice" },
   inset: { label: "Corner inset", hint: "Scenes full screen, the speaker in a corner" },
   split: { label: "Split screen", hint: "Speaker on top, scenes below" },
@@ -30,7 +30,7 @@ const LAYOUT_INFO = {
   cutout: { label: "Speaker cut-out", hint: "The speaker without their background, in front of the scenes (made by Concat)" },
 };
 const PIP_SHAPES = { rounded: ["Rounded", 1], circle: ["Circle", 1], square: ["Square", 1], wide: ["Wide 16:9", 16 / 9], tall: ["Tall 3:4", 3 / 4] };
-const PIP_PRESETS = {
+export const PIP_PRESETS = {
   "Top right": { x: 0.92, y: 0.04 }, "Top left": { x: 0.08, y: 0.04 }, "Middle": { x: 0.5, y: 0.5 },
   "Bottom right": { x: 0.92, y: 0.86 }, "Bottom left": { x: 0.08, y: 0.86 },
 };
@@ -87,7 +87,7 @@ function PipPreview({ id, pip, cutout = false, src = "", land = false, onSize })
   );
 }
 const ITEM_TYPES = { cards: 4, orbit: 6, checklist: 4, features: 2 };
-const SLIDE_LAYOUTS = {
+export const SLIDE_LAYOUTS = {
   hero: "Hero: one big idea", bullets: "List", steps: "Steps (in order)", options: "Choices (radio, one answer)", bar: "Bar chart", donut: "Donut chart",
   stats: "Number tiles", compare: "This vs that", analysis: "Pros and cons", icons: "Icon grid", quote: "Quote with the speaker's photo",
 };
@@ -113,8 +113,90 @@ function LayoutThumb({ kind }) {
   );
 }
 
-export function SignalsGraphicVideo1({ id, p, cfg, setCfg, engines, ollama, setError, setNotice, outerBusy }) {
+// The layouts as picture tiles, and for "Your own" and "Speaker cut-out" where the speaker goes
+// (position, shape, size, zoom, follow the face), with a live picture. Used by the Graphic video
+// tab and by Ask AI's graphic video card. place: { pip, cut }; onPlace(key, patch).
+export function LayoutPicker({ id, layout, onLayout, place = {}, onPlace, aspect, srcUrl = "", locked = false, concatInstalled = false, concatModels = {} }) {
   const [vidSize, setVidSize] = useState(null); // the source video's size, for how far the picture can be aimed
+  return (
+    <>
+        <div className={`sglayouts${aspect === "16:9" ? " land" : ""}`} role="radiogroup">
+          {Object.entries(LAYOUT_INFO).map(([v, l]) => (
+            <button key={v} role="radio" aria-checked={layout === v} className={`sglayout${layout === v ? " on" : ""}`} onClick={() => onLayout(v)} disabled={locked}>
+              <LayoutThumb kind={v} />
+              <b>{l.label}</b>
+              <small>{l.hint}</small>
+            </button>
+          ))}
+        </div>
+        {(layout === "custom" || layout === "cutout") && (() => {
+          const key = layout === "custom" ? "pip" : "cut";
+          const pl = place[key];
+          const setPip = (patch) => onPlace(key, patch);
+          if (!pl) return null;
+          return (
+          <div className="sgpip">
+            <PipPreview id={id} pip={pl} cutout={key === "cut"} src={srcUrl} land={aspect === "16:9"} onSize={setVidSize} />
+            <div className="sgpipctl">
+              {key === "cut" && (
+                <p className={`hint${concatInstalled && concatModels?.cutout ? "" : " warn"}`}>
+                  {!concatInstalled
+                    ? "Needs Concat (free, concatapp.com)."
+                    : concatModels?.cutout
+                    ? "Concat's AI cuts the speaker out of their background, so they stand in front of the scenes. Place the box around them."
+                    : "Download the cut-out model once in Concat › Settings (AI models). Until then the speaker keeps their background."}
+                </p>
+              )}
+              <div className="row wrap">
+                {Object.entries(key === "cut" ? { "Bottom right": { x: 1, y: 1 }, "Bottom left": { x: 0, y: 1 }, "Bottom middle": { x: 0.5, y: 1 } } : PIP_PRESETS).map(([k, v]) => (
+                  <button key={k} className="ghost sm" onClick={() => setPip(v)} disabled={locked}>{k}</button>
+                ))}
+              </div>
+              {key === "pip" && (
+                <label className="field">
+                  <span>Shape</span>
+                  <select value={pl.shape} onChange={(e) => setPip({ shape: e.target.value })} disabled={locked}>
+                    {Object.entries(PIP_SHAPES).map(([v, [l]]) => <option key={v} value={v}>{l}</option>)}
+                  </select>
+                </label>
+              )}
+              <label className="row sgfollow">
+                <input type="checkbox" checked={pl.follow !== false} onChange={(e) => setPip({ follow: e.target.checked })} disabled={locked} />
+                <span><b>Follow the speaker's face</b> <small className="hint">The picture finds each speaker's face and keeps their whole head in it. Off: aim it yourself.</small></span>
+              </label>
+              {[
+                ["size", "Size", 0.15, 1, (v) => `${Math.round(v * 100)}% of the ${aspect === "16:9" ? "height" : "width"}`],
+                ["x", "Left ↔ right", 0, 1, (v) => `${Math.round(v * 100)}%`],
+                ["y", "Top ↕ bottom", 0, 1, (v) => `${Math.round(v * 100)}%`],
+                ["zoom", "Zoom into the video", 1, 3, (v) => `${v.toFixed(1)}×`],
+                ["focusX", "Aim left ↔ right", 0, 1, (v) => `${Math.round(v * 100)}%`],
+                ["focusY", "Aim up ↕ down", 0, 1, (v) => `${Math.round(v * 100)}%`],
+              ].filter(([k]) => !(pl.follow !== false && k.startsWith("focus"))).map(([k, label, min, max, show]) => {
+                const room = aimRoom(vidSize, pl);
+                const stuck = (k === "focusX" && room.x < 0.01) || (k === "focusY" && room.y < 0.01);
+                return (
+                  <label key={k} className={`field sgslider${stuck ? " stuck" : ""}`}>
+                    <span>{label} <em>{stuck ? "nothing to aim at" : show(pl[k])}</em></span>
+                    <input type="range" min={min} max={max} step="0.01" value={pl[k]} onChange={(e) => setPip({ [k]: Number(e.target.value) })} disabled={locked || stuck} />
+                    {stuck && <small className="hint">The picture already shows the video's whole {k === "focusX" ? "width" : "height"}. Zoom in{k === "focusX" ? " or pick a wider shape" : ""} to aim {k === "focusX" ? "left or right" : "up or down"}.</small>}
+                  </label>
+                );
+              })}
+              {key === "pip" && (
+                <label className="row">
+                  <input type="checkbox" checked={pl.border} onChange={(e) => setPip({ border: e.target.checked })} disabled={locked} /> White edge
+                </label>
+              )}
+              <span className="hint">Hover the picture to play the video. {pl.follow !== false ? "This picture shows the shape and size; the face-following is in the preview." : ""} Make a preview to see it with the scenes.</span>
+            </div>
+          </div>
+          );
+        })()}
+    </>
+  );
+}
+
+export function SignalsGraphicVideo1({ id, p, cfg, setCfg, engines, ollama, setError, setNotice, outerBusy, aiPicker }) {
   const [g, setG] = useState(null);
   const [playing, setPlaying] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false); // is the player running right now
@@ -354,7 +436,7 @@ export function SignalsGraphicVideo1({ id, p, cfg, setCfg, engines, ollama, setE
         ) : (
           <p className="hint">Tip: pick this video's session from the event data in step 1 (Source), and the scenes get the speakers' real names, photos and an event intro.</p>
         )}
-        <AiChip cfg={cfg} engines={engines} ollama={ollama} />
+        {aiPicker || <AiChip cfg={cfg} engines={engines} ollama={ollama} />}
         <div className="row wrap">
           <button onClick={plan} disabled={locked || !p.transcript}>
             <Icon name="wand" /> {busy === "plan" ? "Planning…" : scenes.length ? "Plan again with AI" : "Plan scenes with AI"}
@@ -565,78 +647,8 @@ export function SignalsGraphicVideo1({ id, p, cfg, setCfg, engines, ollama, setE
             ))}
           </div>
         </div>
-        <div className={`sglayouts${g.aspect === "16:9" ? " land" : ""}`} role="radiogroup">
-          {Object.entries(LAYOUT_INFO).map(([v, l]) => (
-            <button key={v} role="radio" aria-checked={g.layout === v} className={`sglayout${g.layout === v ? " on" : ""}`} onClick={() => setLayout(v)} disabled={locked}>
-              <LayoutThumb kind={v} />
-              <b>{l.label}</b>
-              <small>{l.hint}</small>
-            </button>
-          ))}
-        </div>
-        {(g.layout === "custom" || g.layout === "cutout") && (() => {
-          const key = g.layout === "custom" ? "pip" : "cut";
-          const pl = g[key];
-          const setPip = (patch) => setPlace(key, patch);
-          if (!pl) return null;
-          return (
-          <div className="sgpip">
-            <PipPreview id={id} pip={pl} cutout={key === "cut"} src={g.source?.url || ""} land={g.aspect === "16:9"} onSize={setVidSize} />
-            <div className="sgpipctl">
-              {key === "cut" && (
-                <p className={`hint${g.concatInstalled && g.concatModels?.cutout ? "" : " warn"}`}>
-                  {!g.concatInstalled
-                    ? "Needs Concat (free, concatapp.com)."
-                    : g.concatModels?.cutout
-                    ? "Concat's AI cuts the speaker out of their background, so they stand in front of the scenes. Place the box around them."
-                    : "Download the cut-out model once in Concat › Settings (AI models). Until then the speaker keeps their background."}
-                </p>
-              )}
-              <div className="row wrap">
-                {Object.entries(key === "cut" ? { "Bottom right": { x: 1, y: 1 }, "Bottom left": { x: 0, y: 1 }, "Bottom middle": { x: 0.5, y: 1 } } : PIP_PRESETS).map(([k, v]) => (
-                  <button key={k} className="ghost sm" onClick={() => setPip(v)} disabled={locked}>{k}</button>
-                ))}
-              </div>
-              {key === "pip" && (
-                <label className="field">
-                  <span>Shape</span>
-                  <select value={pl.shape} onChange={(e) => setPip({ shape: e.target.value })} disabled={locked}>
-                    {Object.entries(PIP_SHAPES).map(([v, [l]]) => <option key={v} value={v}>{l}</option>)}
-                  </select>
-                </label>
-              )}
-              <label className="row sgfollow">
-                <input type="checkbox" checked={pl.follow !== false} onChange={(e) => setPip({ follow: e.target.checked })} disabled={locked} />
-                <span><b>Follow the speaker's face</b> <small className="hint">The picture finds each speaker's face and keeps their whole head in it. Off: aim it yourself.</small></span>
-              </label>
-              {[
-                ["size", "Size", 0.15, 1, (v) => `${Math.round(v * 100)}% of the ${g.aspect === "16:9" ? "height" : "width"}`],
-                ["x", "Left ↔ right", 0, 1, (v) => `${Math.round(v * 100)}%`],
-                ["y", "Top ↕ bottom", 0, 1, (v) => `${Math.round(v * 100)}%`],
-                ["zoom", "Zoom into the video", 1, 3, (v) => `${v.toFixed(1)}×`],
-                ["focusX", "Aim left ↔ right", 0, 1, (v) => `${Math.round(v * 100)}%`],
-                ["focusY", "Aim up ↕ down", 0, 1, (v) => `${Math.round(v * 100)}%`],
-              ].filter(([k]) => !(pl.follow !== false && k.startsWith("focus"))).map(([k, label, min, max, show]) => {
-                const room = aimRoom(vidSize, pl);
-                const stuck = (k === "focusX" && room.x < 0.01) || (k === "focusY" && room.y < 0.01);
-                return (
-                  <label key={k} className={`field sgslider${stuck ? " stuck" : ""}`}>
-                    <span>{label} <em>{stuck ? "nothing to aim at" : show(pl[k])}</em></span>
-                    <input type="range" min={min} max={max} step="0.01" value={pl[k]} onChange={(e) => setPip({ [k]: Number(e.target.value) })} disabled={locked || stuck} />
-                    {stuck && <small className="hint">The picture already shows the video's whole {k === "focusX" ? "width" : "height"}. Zoom in{k === "focusX" ? " or pick a wider shape" : ""} to aim {k === "focusX" ? "left or right" : "up or down"}.</small>}
-                  </label>
-                );
-              })}
-              {key === "pip" && (
-                <label className="row">
-                  <input type="checkbox" checked={pl.border} onChange={(e) => setPip({ border: e.target.checked })} disabled={locked} /> White edge
-                </label>
-              )}
-              <span className="hint">Hover the picture to play the video. {pl.follow !== false ? "This picture shows the shape and size; the face-following is in the preview." : ""} Make a preview to see it with the scenes.</span>
-            </div>
-          </div>
-          );
-        })()}
+        <LayoutPicker id={id} layout={g.layout} onLayout={setLayout} place={{ pip: g.pip, cut: g.cut }} onPlace={setPlace} aspect={g.aspect} srcUrl={g.source?.url || ""}
+          locked={locked} concatInstalled={g.concatInstalled} concatModels={g.concatModels} />
       </section>
 
       <section className="card chstep">

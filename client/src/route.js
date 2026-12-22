@@ -41,7 +41,7 @@ function tidy() {
   if (h.startsWith("#/forum/") && m) return go(`/forums/${m[1]}${m[2] || ""}`, { replace: true });
   if (m) return go(toolPath(m[1]) + (m[2] || ""), { replace: true });
   // new UI, step 1: every other page is hidden, so every address shows Programs
-  if (PROGRAMS_ONLY && !/^\/programs(\/[\w-]+(\/(projects|settings|p\/[\w-]+(\/(settings|shorts))?))?)?$/.test(location.pathname)) return go("/programs", { replace: true });
+  if (PROGRAMS_ONLY && !/^\/programs(\/[\w-]+(\/(projects|settings|p\/[\w-]+(\/(settings|shorts|graphic|gshorts))?))?)?$/.test(location.pathname)) return go("/programs", { replace: true });
   if (h === "#/" || !PAGE.test(location.pathname)) go("/forums", { replace: true });
 }
 

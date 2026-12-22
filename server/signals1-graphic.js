@@ -713,7 +713,10 @@ Make about ${want} slides, in order, covering the whole talk. A slide is one poi
 - "icon" (slide and items): one of ${BEAT_ICONS.join(", ")}.
 - Short on-screen words, never whole sentences (except a quote). Write in the language the speaker uses.
 
-${eventBrief(p)}Caption lines:
+${eventBrief(p)}${ai?.brief ? `THE USER'S DIRECTION for these slides (follow it: what to show, how many slides, which layouts, the tone and wording; but only facts, words and numbers from the talk, never invented ones):
+${String(ai.brief).slice(0, 1500)}
+
+` : ""}Caption lines:
 ${numbered}
 
 Answer with JSON only: {"scenes": [{"line": 0, "layout": "bullets", "kicker": "", "title": "...", "sub": "", "icon": "bulb", "left": "", "right": "", "prefix": "", "suffix": "", "answer_line": 0, "answer_word": "", "speaker": "", "items": [{"line": 0, "word": "...", "text": "...", "sub": "", "value": 0, "icon": "star", "ok": true, "on": false}]}]}`;
@@ -1157,4 +1160,47 @@ export function openInConcat(folder) {
   if (!fs.existsSync(folder)) throw new Error("That Concat project is gone.");
   spawn(bin, ["--project", folder], { detached: true, stdio: "ignore" }).unref();
   return { ok: true };
+}
+
+// Ask AI's Graphic video: from a Short made here, in one go. The Graphic video tab is set to that
+// Short, its scenes are planned by the AI, then the final video is made in the layout asked for.
+// What it leaves is the tab's own state, so the result can be opened and changed there.
+// stage: "plan" stops once the scenes are planned (Ask AI shows them), "render" makes the video from
+// the scenes planned (with the layout and what's on screen as set now), "all" does both.
+export async function makeGraphic(p, dir, { shortId, layout = "split", pip, cut, show, bookends, brief = "", engine, stage = "all" } = {}, update) {
+  const r = madeShorts(p, dir).find((x) => x.id === shortId);
+  if (!r) throw new Error("That Short isn't in this project any more. Pick another one, or make it again.");
+  if (!LAYOUTS[layout]) throw new Error("Pick a layout.");
+  let shown = 0; // the bar only goes forward (the render's own steps start again from 0)
+  const part = (a, b) => (u) => update(u && typeof u.progress === "number" ? { ...u, progress: (shown = Math.max(shown, a + (b - a) * u.progress)) } : u);
+  const look = { layout, ...(pip && typeof pip === "object" ? { pip } : {}), ...(cut && typeof cut === "object" ? { cut } : {}),
+    ...(show && typeof show === "object" ? { show: { straps: show.straps !== false, speakers: show.speakers === true } } : {}),
+    ...(bookends && typeof bookends === "object" ? { bookends: { opener: bookends.opener !== false, closer: bookends.closer !== false } } : {}) };
+  brief = String(brief || "").trim().slice(0, 1500);
+  const [from, to] = stage === "plan" ? [0.02, 1] : stage === "render" ? [0, 0] : [0.02, 0.35];
+  if (stage !== "render") {
+    setGraphic(p, dir, { source: "short", shortId: r.id, aspect: r.aspect === "16:9" ? "16:9" : "9:16", ...look });
+    if (brief) update({ log: `Your direction for the scenes: ${brief}` });
+    update({ step: "Planning the scenes from the Short…", progress: from, log: `Graphic video from the Short "${r.title || "Short"}" (${r.aspect || "9:16"}), ${LAYOUTS[layout].toLowerCase()}` });
+    await planScenes(p, dir, { engine, brief }, part(from, to));
+    update({ log: `${loadGraphic(dir).scenes?.length || 0} scenes planned`, progress: to });
+    if (stage === "plan") return { ...graphicView(p, dir), planned: true };
+  } else {
+    // the scenes planned for this Short must still be the tab's (not replaced in the meantime)
+    const g = loadGraphic(dir);
+    if (g.source !== "short" || g.shortId !== r.id || !g.scenes?.length) throw new Error("The scenes planned for this Short were changed in the Graphic video tab. Plan them again here.");
+    setGraphic(p, dir, look);
+  }
+  const out = await renderGraphic(p, dir, { layout }, part(to, 1));
+  // its card in Graphic Shorts: the Short's title, the length, and how it was made
+  const made = out.render;
+  if (made) {
+    const info = await probe(path.join(gdir(dir), made.file)).catch(() => ({}));
+    const fresh = loadGraphic(dir);
+    const tag = { title: r.title || "Graphic video", duration: info.duration || null, made: { kind: "graphic", layout, short: r.id, brief, by: engine === "grok-cli" ? "grok" : "claude" } };
+    fresh.renders = (fresh.renders || []).map((x) => (x.id === made.id ? { ...x, ...tag } : x));
+    saveGraphic(dir, fresh);
+    return { ...graphicView(p, dir), render: { ...made, ...tag } };
+  }
+  return out;
 }

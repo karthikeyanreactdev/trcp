@@ -10,7 +10,8 @@ import path from "node:path";
 import express from "express";
 import { createShortsStore, syncTranscript, draftShort, findTopics, fillGraphics, renderShort, previewCard, previewStrap, previewStyle, frameAt, rewriteClipText, findClipSpeakers, polishClips, findMoment, checkSpeakers, proposeEdges, placeQuotes, tidyShort, musicLibrary, previewMusic, findFraming, readFraming, MUSIC_LIB, applyEvent, cachedSilence, silenceMap } from "./signals1.js";
 import { createEventStore } from "./signals1-events.js";
-import { graphicView, setGraphic, planScenes, addSessionScene, exportToConcat, openInConcat, loadGraphic, renderGraphic, removeGraphicRender, LAYOUTS, SCENE_TYPES } from "./signals1-graphic.js";
+import { graphicView, setGraphic, planScenes, addSessionScene, exportToConcat, openInConcat, loadGraphic, renderGraphic, removeGraphicRender, makeGraphic, LAYOUTS, SCENE_TYPES } from "./signals1-graphic.js";
+const ENGINES_OF = { claude: "claude-cli", grok: "grok-cli" }; // Ask AI's provider → the CLI that plans
 import { parseSrt } from "./srt.js";
 import { sourcesOf, makeSource, setSources, videoRef, refExists, joinedSrt } from "./signals1-sources.js";
 import { transcribeMovie } from "./transcribe.js";
@@ -329,6 +330,11 @@ export function mountSignals1(app, { root, jobs, startJob, chapterRoute, cardTem
   app.post(`${B}/:id/graphic/plan`, chapterRoute((req) => {
     const p = store.load(req.params.id);
     return start(p.id, "graphic-plan", (update) => planScenes(p, store.dirOf(p.id), { engine: req.body?.engine, ollamaModel: req.body?.ollamaModel }, update));
+  }));
+  // Ask AI: a graphic video from a Short made here, planned and made in one job
+  app.post(`${B}/:id/make-graphic`, express.json(), chapterRoute((req) => {
+    const p = store.load(req.params.id);
+    return start(p.id, "graphic-make", (update) => makeGraphic(p, store.dirOf(p.id), { shortId: String(req.body?.shortId || ""), layout: req.body?.layout, pip: req.body?.pip, cut: req.body?.cut, show: req.body?.show, bookends: req.body?.bookends, brief: req.body?.brief, stage: ["plan", "render"].includes(req.body?.stage) ? req.body.stage : "all", engine: ENGINES_OF[req.body?.provider] || "claude-cli" }, update));
   }));
   app.post(`${B}/:id/graphic/render`, chapterRoute((req) => {
     const p = store.load(req.params.id);

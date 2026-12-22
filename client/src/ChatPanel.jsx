@@ -6,6 +6,8 @@
 import { useEffect, useRef, useState } from "react";
 import Icon from "./Icon.jsx";
 import { api } from "./api.js";
+import { SHOW_GRAPHIC_TAB } from "./ui.js";
+import { LayoutPicker, LAYOUT_INFO, PIP_PRESETS, SLIDE_LAYOUTS, TYPE_INFO } from "./SignalsGraphicVideo1.jsx";
 
 // the kinds of Short, as suggestions: [kind, name, what it is, what is asked]
 const IDEAS = [
@@ -114,7 +116,7 @@ const LENGTHS = [15, 30, 45, 60, 90, 120, 180];
 function pieces(text) {
   const out = [];
   let from = 0;
-  for (const m of text.matchAll(/<(short-plan|chapters-plan|options)>([\s\S]*?)(<\/\1>|$)/g)) {
+  for (const m of text.matchAll(/<(short-plan|chapters-plan|graphic-plan|options)>([\s\S]*?)(<\/\1>|$)/g)) {
     if (m.index > from) out.push({ text: text.slice(from, m.index) });
     let plan = null;
     if (m[3]) {
@@ -130,6 +132,11 @@ function pieces(text) {
       const groups = (plan?.groups || []).map((g) => ({ label: String(g.label || "").slice(0, 40), options: (g.options || []).map(String).filter(Boolean).slice(0, 8), suggest: g.suggest, many: !!g.many })).filter((g) => g.label && g.options.length);
       if (m[3] && groups.length) out.push({ options: groups });
       else if (!m[3]) out.push({ pending: "options" });
+      from = m.index + m[0].length;
+      continue;
+    }
+    if (m[1] === "graphic-plan") {
+      out.push(m[3] ? (plan ? { graphic: plan } : { text: "(The plan didn't come through. Ask again.)" }) : { pending: "graphic" });
       from = m.index + m[0].length;
       continue;
     }
@@ -343,6 +350,181 @@ function PlanCard({ plan: first, signals, speakers = [], chapters = [], state, o
   );
 }
 
+// A graphic video from a Short made here: which Short and the layout, then Make graphic video. The
+// card follows the job (its step and progress) and shows the video when it is made.
+// The speaker box ("Your own" or the cut-out) from the AI's plan: its place, size, shape, zoom,
+// whether it follows the face and has a white edge. Anything the plan leaves out stays as saved.
+// the tab's starting set-up (server/signals1-graphic.js PIP_DEFAULT, CUT_DEFAULT), when none is saved yet
+const BOX_DEFAULT = {
+  pip: { x: 0.92, y: 0.04, size: 0.32, shape: "rounded", zoom: 1, focusX: 0.5, focusY: 0.15, border: true, follow: true },
+  cut: { x: 1, y: 1, size: 0.62, shape: "tall", zoom: 1.15, focusX: 0.5, focusY: 0.1, border: false, follow: true },
+};
+const CUT_PLACES = { "Bottom right": { x: 1, y: 1 }, "Bottom left": { x: 0, y: 1 }, "Bottom middle": { x: 0.5, y: 1 } };
+const BOX_SIZES = { pip: { small: 0.24, medium: 0.34, large: 0.5 }, cut: { small: 0.45, medium: 0.6, large: 0.8 } };
+const BOX_SHAPES = { rounded: "Rounded", circle: "Circle", square: "Square", wide: "Wide 16:9", tall: "Tall 3:4" };
+function boxFrom(plan, saved, key) {
+  const box = { ...BOX_DEFAULT[key], ...(saved || {}), ...((key === "cut" ? CUT_PLACES : PIP_PRESETS)[plan.place] || {}) };
+  const size = BOX_SIZES[key][String(plan.size || "").toLowerCase()];
+  if (size) box.size = size;
+  if (key === "pip" && BOX_SHAPES[plan.shape]) box.shape = plan.shape;
+  const zoom = parseFloat(plan.zoom);
+  if (zoom >= 1 && zoom <= 3) box.zoom = zoom;
+  if (typeof plan.follow === "boolean") box.follow = plan.follow;
+  if (key === "pip" && typeof plan.edge === "boolean") box.border = plan.edge;
+  return box;
+}
+// the box's whole set-up in one line, e.g. "Top right · 34% wide · Rounded · 1× · follows the face · white edge"
+function boxLine(box, key) {
+  if (!box) return "";
+  const places = key === "cut" ? CUT_PLACES : PIP_PRESETS;
+  const at = Object.entries(places).find(([, v]) => Math.abs(v.x - box.x) < 0.03 && Math.abs(v.y - box.y) < 0.03)?.[0] || `${Math.round(box.x * 100)}% across, ${Math.round(box.y * 100)}% down`;
+  return [at, `${Math.round((box.size || 0) * 100)}% wide`, key === "pip" && BOX_SHAPES[box.shape], `${Number(box.zoom || 1).toFixed(1).replace(/\.0$/, "")}× zoom`,
+    box.follow !== false ? "follows the face" : "fixed framing", key === "pip" && (box.border ? "white edge" : "no edge")].filter(Boolean).join(" · ");
+}
+// The scenes the AI planned, one line each: when it comes in, what kind of slide, its words.
+function SceneList({ scenes = [] }) {
+  return (
+    <ol className="qgfxscenes">
+      {scenes.map((s, i) => {
+        const kind = s.type === "slide" ? (SLIDE_LAYOUTS[s.layout] || s.layout || "Slide").split(":")[0] : TYPE_INFO[s.type]?.label || s.type;
+        const items = (s.items || []).map((it) => (it.value ? `${s.prefix || ""}${it.value}${s.suffix || ""} ${it.text || ""}`.trim() : it.text)).filter(Boolean);
+        return (
+          <li key={i}>
+            <span className="qgfxsat">{mss(s.start || 0)}</span>
+            <div>
+              <b>{s.title || s.kicker || kind}</b>
+              <em>{kind}{s.speaker ? ` · ${String(s.speaker).split(",")[0]}` : ""}</em>
+              {s.sub && <small>{s.sub}</small>}
+              {items.length > 0 && <span className="qgfxitems">{items.map((t, k) => <i key={k}>{t}</i>)}</span>}
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function GraphicCard({ projectId, plan: first, shorts = [], job, onMake, onOpen }) {
+  const [shortId, setShortId] = useState(() => (shorts.some((s) => s.id === first.short) ? first.short : shorts[0]?.id || ""));
+  const [layout, setLayout] = useState(() => (LAYOUT_INFO[first.layout] ? first.layout : "split"));
+  const [gfx, setGfx] = useState(null); // the Graphic video tab's saved placement, and whether Concat is there
+  const [place, setPlace] = useState(() => ({ pip: boxFrom(first, null, "pip"), cut: boxFrom(first, null, "cut") }));
+  // what is on screen: from the AI's plan, else as the Graphic video tab has it
+  const pick = (k, saved) => (typeof first[k] === "boolean" ? first[k] : saved);
+  const [screen, setScreen] = useState(() => ({ strap: pick("strap", true), opener: pick("opener", true), closer: pick("closer", true), speakers: pick("speakers", false) }));
+  const [own, setOwn] = useState(() => !!String(first.brief || "").trim()); // the user's own prompt for the slides, or the app's default
+  const [brief, setBrief] = useState(() => String(first.brief || ""));
+  useEffect(() => {
+    api.get(`/api/signals1/${projectId}/graphic`).then((g) => {
+      setGfx(g);
+      setScreen((x) => ({ strap: pick("strap", g.show?.straps !== false), opener: pick("opener", g.bookends?.opener !== false), closer: pick("closer", g.bookends?.closer !== false), speakers: pick("speakers", !!g.show?.speakers), ...(x.touched ? x : {}) }));
+      // the speaker box as the AI's plan set it up (place, size, shape, zoom, face, edge), over the tab's saved one
+      setPlace({ pip: boxFrom(first, g.pip, "pip"), cut: boxFrom(first, g.cut, "cut") });
+    }).catch(() => {}); // not saved / not reachable: the defaults above stay
+  }, [projectId]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!shortId && shorts[0]) setShortId(shorts.some((s) => s.id === first.short) ? first.short : shorts[0].id);
+  }, [shorts.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  const state = job?.state;
+  const locked = state === "making" || state === "done";
+  const short = shorts.find((s) => s.id === shortId);
+  // the scenes belong to the Short and the prompt they were planned from: change either, plan again
+  const planKey = `${shortId}|${own ? brief.trim() : ""}`;
+  const [plannedFor, setPlannedFor] = useState("");
+  const stale = state === "planned" && plannedFor && plannedFor !== planKey;
+  const scenes = job?.scenes || [];
+  // everything the card is set to, for the plan and for the video
+  const settings = () => ({ shortId, layout, title: short?.title, show: { straps: screen.strap, speakers: screen.speakers }, bookends: { opener: screen.opener, closer: screen.closer },
+    brief: own ? brief.trim() : "", ...(layout === "custom" ? { pip: place.pip } : layout === "cutout" ? { cut: place.cut } : {}) });
+  const onPlace = (key, patch) => setPlace((x) => ({ ...x, [key]: { ...x[key], ...patch } }));
+  return (
+    <div className={`qplan qgfxplan${state ? ` ${state}` : ""}`}>
+      <div className="qplanhead">
+        <Icon name="sparkle" size={14} />
+        <span>Graphic video</span>
+        {short && <em>{short.aspect}</em>}
+      </div>
+      <div className="qplanrow">
+        <label>From the Short</label>
+        {shorts.length ? (
+          <select value={shortId} disabled={locked} aria-label="The Short it is made from" onChange={(e) => setShortId(e.target.value)}>
+            {shorts.map((s) => (
+              <option key={s.id} value={s.id}>{s.title || "Short"} · {s.aspect} · {Math.round(s.duration || 0)} s</option>
+            ))}
+          </select>
+        ) : (
+          <p className="qgfxnone">No Short is made yet. Make a Short first, then turn it into a graphic video.</p>
+        )}
+      </div>
+      <div className="qplanrow">
+        <label>Layout · {LAYOUT_INFO[layout]?.label}</label>
+        {(layout === "custom" || layout === "cutout") && place[layout === "custom" ? "pip" : "cut"] && (
+          <p className="qgfxsetup"><b>Speaker box</b> {boxLine(place[layout === "custom" ? "pip" : "cut"], layout === "custom" ? "pip" : "cut")}</p>
+        )}
+        <div className="qgfxlayout">
+          <LayoutPicker id={projectId} layout={layout} onLayout={setLayout} place={place} onPlace={onPlace} aspect={short?.aspect === "16:9" ? "16:9" : "9:16"} srcUrl={short?.url || ""}
+            locked={locked} concatInstalled={!!gfx?.concatInstalled} concatModels={gfx?.concatModels || {}} />
+        </div>
+        <small className="qgfxabout">{LAYOUT_INFO[layout]?.hint}</small>
+      </div>
+      <div className="qplanrow">
+        <label>On screen</label>
+        <div className="qplanseg">
+          {[["strap", "Name strap", "The speaker's name and title when they start talking"], ["opener", "Opener", "An animated title before the video"], ["closer", "Closer", "An end card after the video"], ["speakers", "Speaker card", "The speakers' photos and names at the start"]].map(([k, name, about]) => (
+            <button key={k} type="button" title={about} disabled={locked} className={screen[k] ? "on" : ""} aria-pressed={!!screen[k]} onClick={() => setScreen((x) => ({ ...x, [k]: !x[k], touched: true }))}>{name}</button>
+          ))}
+        </div>
+      </div>
+      <div className="qplanrow">
+        <label>Graphics</label>
+        <div className="qplanseg">
+          <button type="button" disabled={locked} className={!own ? "on" : ""} aria-pressed={!own} onClick={() => setOwn(false)}>App's default</button>
+          <button type="button" disabled={locked} className={own ? "on" : ""} aria-pressed={own} onClick={() => setOwn(true)}>My own prompt</button>
+        </div>
+        {own ? (
+          <textarea className="qgfxbrief" rows={3} value={brief} disabled={locked} maxLength={1500} aria-label="Your prompt for the slides"
+            placeholder="Describe the slides: e.g. 4 slides, numbers as big stat tiles, end on his quote, bold and short words" onChange={(e) => setBrief(e.target.value)} />
+        ) : (
+          <small className="qgfxabout">The app designs a slide for each point, from what is said.</small>
+        )}
+      </div>
+      {scenes.length > 0 && (state === "planned" || state === "done" || (state === "making" && job.stage === "render")) && (
+        <div className="qplanrow">
+          <label>Planned scenes · {scenes.length}</label>
+          <SceneList scenes={scenes} />
+          {state === "planned" && <small className="qgfxabout">{stale ? "You changed the Short or the prompt: plan the scenes again." : `Happy with them? Make the video, or plan them again${SHOW_GRAPHIC_TAB ? ", or change them one by one in the Graphic video tab" : ""}.`}</small>}
+        </div>
+      )}
+      {state === "making" && (
+        <div className="qgfxjob" role="status">
+          <span>{job.stage === "render" ? "Making the video: " : ""}{job.step || "Starting…"}</span>
+          <i style={{ "--p": `${Math.round((job.progress || 0) * 100)}%` }} />
+        </div>
+      )}
+      {state === "done" && job.url && <video className={`qgfxvideo${short?.aspect === "16:9" ? " land" : ""}`} src={job.url} controls playsInline preload="metadata" />}
+      <div className="qplanfoot">
+        {state === "making" ? (
+          <button type="button" className="ghost sm" onClick={job.onStop}><Icon name="stop" size={13} /> Stop</button>
+        ) : state === "done" ? (
+          <button type="button" className="ghost sm" onClick={onOpen}><Icon name="check" size={14} /> Made · Open Graphic Shorts</button>
+        ) : state === "planned" && !stale ? (
+          <>
+            <button type="button" className="qplango" onClick={() => onMake({ ...settings(), stage: "render" })}>
+              <Icon name="film" size={14} /> Make graphic video
+            </button>
+            <button type="button" className="ghost sm" onClick={() => (setPlannedFor(planKey), onMake({ ...settings(), stage: "plan" }))}>Plan again</button>
+          </>
+        ) : (
+          <button type="button" className="qplango" disabled={!short || (own && !brief.trim())} onClick={() => (setPlannedFor(planKey), onMake({ ...settings(), stage: "plan" }))}>
+            <Icon name="sparkle" size={14} /> {state === "planned" ? "Plan the scenes again" : "Plan the scenes"}
+          </button>
+        )}
+        {state === "error" && <small>{job.error || "Didn't work. Try again."}</small>}
+      </div>
+    </div>
+  );
+}
+
 // The AIs the chat can use (server/project-chat.js): [{ id, label, installed, models: [{ id, name, note }] }].
 // A choice is "provider:model", e.g. "claude:sonnet" or "grok:" (Grok's own default).
 let providersCache = null;
@@ -408,7 +590,7 @@ function Answer({ text, onSeek }) {
   return blocks.map((b, i) => (b.ul ? <ul key={i}>{b.ul.map((x, j) => <li key={j}>{x}</li>)}</ul> : <p key={i}>{b.p}</p>));
 }
 
-export default function ChatPanel({ projectId, src, title, onSeek, onClose, chat, model: pick, signals = [], speakers = [], chapters = [], plans = {}, onCreate, onOpenShorts, onSaveChapters, send, onSent, facts }) {
+export default function ChatPanel({ projectId, src, title, onSeek, onClose, chat, model: pick, signals = [], speakers = [], chapters = [], plans = {}, onCreate, onOpenShorts, onSaveChapters, send, onSent, facts, shorts = [], graphics = {}, onMakeGraphic, onOpenGraphic }) {
   const own = useState([]);
   const ownModel = useState("claude:");
   const [model, setModel] = pick || ownModel;
@@ -492,7 +674,7 @@ export default function ChatPanel({ projectId, src, title, onSeek, onClose, chat
         <span className="qchatmark" aria-hidden="true"><Icon name="chat" size={16} /></span>
         <span className="qchattitle">
           <b>Ask AI</b>
-          <small>Shorts and chapters from this session</small>
+          <small>Shorts, chapters and graphic videos</small>
         </span>
         {msgs.length > 0 && (
           <button type="button" className="iconbtn" title="New chat" aria-label="New chat" disabled={busy} onClick={() => setMsgs([])}>
@@ -529,6 +711,13 @@ export default function ChatPanel({ projectId, src, title, onSeek, onClose, chat
                 <small>Split the session into parts: by topic, speaker, question or story</small>
               </span>
             </button>
+            <button type="button" className="qchatchapters" onClick={() => ask("Make a graphic video from a Short.")}>
+              <Icon name="sparkle" size={16} />
+              <span>
+                <b>Graphic video</b>
+                <small>{shorts.length ? `Turn a Short into animated scenes · ${shorts.length} Short${shorts.length > 1 ? "s" : ""} made` : "Animated scenes from a Short: make a Short first"}</small>
+              </span>
+            </button>
           </div>
         )}
         {msgs.map((m, i) =>
@@ -540,12 +729,14 @@ export default function ChatPanel({ projectId, src, title, onSeek, onClose, chat
                 pieces(m.text).map((x, j) =>
                   x.plan ? (
                     <PlanCard key={j} plan={x.plan} signals={signals} speakers={speakers} chapters={chapters} state={plans[`${m.at || i}-${j}`]} onCreate={(plan) => onCreate?.(plan, `${m.at || i}-${j}`)} onOpen={onOpenShorts} />
+                  ) : x.graphic ? (
+                    <GraphicCard key={j} projectId={projectId} plan={x.graphic} shorts={shorts} job={graphics[`${m.at || i}-${j}`]} onMake={(g) => onMakeGraphic?.(g, `${m.at || i}-${j}`)} onOpen={onOpenGraphic} />
                   ) : x.chapters?.chapters ? (
                     <ChaptersCard key={j} block={x.chapters} saved={chapters.length} state={plans[`${m.at || i}-${j}`]} onSave={(list, style) => onSaveChapters?.(list, style, `${m.at || i}-${j}`)} />
                   ) : Array.isArray(x.options) ? (
                     <Choices key={j} groups={x.options} done={i < msgs.length - 1 || busy} onSend={(t) => ask(t)} />
                   ) : x.pending ? (
-                    <p key={j} className="qplanwait"><span className="qloader" aria-hidden="true" /> {x.pending === "chapters" ? "Writing the chapters…" : x.pending === "options" ? "Writing the choices…" : "Writing the plan…"}</p>
+                    <p key={j} className="qplanwait"><span className="qloader" aria-hidden="true" /> {x.pending === "chapters" ? "Writing the chapters…" : x.pending === "graphic" ? "Writing the graphic video plan…" : x.pending === "options" ? "Writing the choices…" : "Writing the plan…"}</p>
                   ) : (
                     <Answer key={j} text={x.text} onSeek={onSeek} />
                   ),
@@ -556,6 +747,11 @@ export default function ChatPanel({ projectId, src, title, onSeek, onClose, chat
               {m.text && !m.error && <small className="qmsgby">{pickName(providers, m.model)}</small>}
             </div>
           ),
+        )}
+        {graphics.page && (
+          <div className="qmsg ai">
+            <GraphicCard projectId={projectId} plan={{}} shorts={shorts} job={graphics.page} onMake={() => {}} onOpen={onOpenGraphic} />
+          </div>
         )}
         {chapForm && (
           <div className="qchapform">
@@ -574,6 +770,9 @@ export default function ChatPanel({ projectId, src, title, onSeek, onClose, chat
           <div className="qchatchips" aria-label="Kinds of Short">
             <button type="button" className="chap" title="Split the session into chapters" disabled={busy} onClick={() => setChapForm(true)}>
               <Icon name="list" size={12} /> Chapters
+            </button>
+            <button type="button" className="chap" title="Turn a Short made here into an animated graphic video" disabled={busy} onClick={() => ask("Make a graphic video from a Short.")}>
+              <Icon name="sparkle" size={12} /> Graphic video
             </button>
             {ranked.map(({ x: [k, name, about, q], why, best, thin }) => (
               <button key={k} type="button" className={`${best ? "best" : ""}${thin ? " thin" : ""}`} title={`${about}${why ? ` · ${why}` : ""}`} disabled={busy} onClick={() => ask(q)}>
