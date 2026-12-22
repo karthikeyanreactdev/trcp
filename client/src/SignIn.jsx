@@ -6,7 +6,7 @@
 // key), shown in an iframe; the page posts {type: token|error|expired} back to this window.
 import { useEffect, useRef, useState } from "react";
 import { signIn, useToken as signInWithToken } from "./gftn/session.js";
-import QuantumField from "./QuantumField.jsx";
+import QuantumField, { QuantumOrbit } from "./QuantumField.jsx";
 
 function pageTheme() {
   const t = document.documentElement.dataset.theme;
@@ -201,6 +201,7 @@ export function SignIn({ config, onSignedIn, onClose }) {
             <Waves />
           </section>
           <div className="gqcardwrap">
+            <QuantumOrbit />
             {form}
           </div>
         </main>
